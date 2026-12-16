@@ -1,0 +1,30 @@
+[package]
+name = "palinex"
+version = "0.1.0"
+edition = "2021"
+description = "Local-first AI programming intelligence & verifiable environment reconstruction"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5.0"
+mime_guess = "2.0"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+toml = "0.8"
+walkdir = "2.5"
+webbrowser = "1.0"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

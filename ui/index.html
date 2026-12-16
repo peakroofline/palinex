@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script>
+    (() => {
+      let saved;
+      try {
+        saved = localStorage.getItem("palinex-theme");
+      } catch {}
+
+      const preferred = matchMedia("(prefers-color-scheme: dark)")
+        .matches ? "dark" : "light";
+
+      document.documentElement.dataset.theme =
+        saved === "light" || saved === "dark"
+          ? saved
+          : preferred;
+    })();
+  </script>
+  <title>Palinex</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' font-family='Segoe UI,Arial' font-size='16' font-weight='600' fill='white' text-anchor='middle'%3EP%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/vendor/echarts.min.js"></script>
+  <script src="/app.js"></script>
+  <script defer src="/vendor/alpine.min.js"></script>
+</head>
+<body x-data="palinexApp()" @keydown.window="onGlobalKeydown($event)">
+  <svg xmlns="http://www.w3.org/2000/svg" class="icon-sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-overview" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+      <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+      <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+      <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+    </symbol>
+    <symbol id="i-projects" viewBox="0 0 24 24">
+      <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h5l2 2h8A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"></path>
+    </symbol>
+    <symbol id="i-sessions" viewBox="0 0 24 24">
+      <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 4v-4H5.5A1.5 1.5 0 0 1 4 14.5z"></path>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="11" cy="11" r="6.5"></circle>
+      <path d="m16 16 4.5 4.5"></path>
+    </symbol>
+    <symbol id="i-sources" viewBox="0 0 24 24">
+      <ellipse cx="12" cy="6" rx="7" ry="3"></ellipse>
+      <path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"></path>
+      <path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"></path>
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4"></circle>
+      <path d="M12 2.5v2M12 19.5v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M2.5 12h2M19.5 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"></path>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20 15.2A8.5 8.5 0 0 1 8.8 4 8.5 8.5 0 1 0 20 15.2z"></path>
+    </symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24">
+      <path d="m6 9 6 6 6-6"></path>
+    </symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24">
+      <path d="m9 6 6 6-6 6"></path>
+    </symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24">
+      <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+      <path d="M9 4v16"></path>
+    </symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24">
+      <path d="M4 7h16M4 12h16M4 17h16"></path>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M20 12a8 8 0 1 1-2.3-5.6"></path>
+      <path d="M20 4v5h-5"></path>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24">
+      <path d="m6 6 12 12M18 6 6 18"></path>
+    </symbol>
+    <symbol id="i-back" viewBox="0 0 24 24">
+      <path d="M19 12H5M11 6l-6 6 6 6"></path>
+    </symbol>
+  </svg>
+
+  <div class="app" :class="{ 'sidebar-collapsed': sidebarCollapsed, 'mobile-sidebar-open': sidebarMobileOpen }">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-header">
+        <a class="brand" href="#/overview" @click="closeMobileSidebar()">Palinex</a>
+        <button
+          class="icon-btn collapse-btn"
+          type="button"
+          @click="toggleSidebar()"
+          :aria-label="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          :title="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+        >
+          <svg class="icon"><use href="#i-sidebar"></use></svg>
+        </button>
+      </div>
+
+      <div class="sidebar-search">
+        <button class="sidebar-action" type="button" @click="openPalette()" :aria-label="'Search sessions (' + shortcutLabel + ')'" title="Search sessions">
+          <svg class="icon"><use href="#i-search"></use></svg>
+          <span class="sidebar-label">Search</span>
+          <kbd class="sidebar-label sidebar-kbd" x-text="shortcutLabel"></kbd>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Workspace">
+        <a class="nav-item" href="#/overview" :class="{ active: view === 'overview' }" :aria-current="view === 'overview' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-overview"></use></svg>
+          <span class="sidebar-label">Overview</span>
+        </a>
+        <a class="nav-item" href="#/projects" :class="{ active: view === 'projects' }" :aria-current="view === 'projects' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-projects"></use></svg>
+          <span class="sidebar-label">Projects</span>
+        </a>
+        <a class="nav-item" href="#/sessions" :class="{ active: view === 'sessions' }" :aria-current="view === 'sessions' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-sessions"></use></svg>
+          <span class="sidebar-label">Sessions</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-section-header">
+          <span class="sidebar-section-title">Projects</span>
+          <button class="link-btn" type="button" @click="projectsExpanded = !projectsExpanded" :aria-expanded="projectsExpanded ? 'true' : 'false'" x-text="projectsExpanded ? 'Collapse' : 'Expand'"></button>
+        </div>
+        <div class="project-list" role="list">
+          <template x-for="p in sidebarProjects" :key="p.id">
+            <button
+              class="project-row"
+              type="button"
+              role="listitem"
+              :class="{ active: view === 'sessions' && sessionFilter.projectId === p.id }"
+              :title="p.root_path"
+              @click="openProjectSessions(p.id)"
+            >
+              <svg class="icon project-icon"><use href="#i-projects"></use></svg>
+              <span class="project-row-name" x-text="p.name"></span>
+            </button>
+          </template>
+          <div class="project-empty" x-show="projectsLoaded && projects.length === 0">No projects indexed</div>
+          <button class="project-more link-btn" type="button" x-show="projects.length > sidebarProjectLimit" @click="projectsExpanded = !projectsExpanded" x-text="projectsExpanded ? 'Show fewer' : ('Show all ' + projects.length)"></button>
+        </div>
+      </div>
+
+      <div class="sidebar-spacer"></div>
+
+      <div class="sidebar-footer">
+        <nav class="sidebar-nav sidebar-nav-footer" aria-label="Sources">
+          <a class="nav-item" href="#/sources" :class="{ active: view === 'sources' }" :aria-current="view === 'sources' ? 'page' : null" @click="closeMobileSidebar()">
+            <svg class="icon"><use href="#i-sources"></use></svg>
+            <span class="sidebar-label">Sources</span>
+          </a>
+        </nav>
+        <div class="theme-control" role="group" aria-label="Appearance">
+          <button
+            class="theme-option"
+            type="button"
+            :class="{ active: theme === 'light' }"
+            :aria-pressed="theme === 'light' ? 'true' : 'false'"
+            aria-label="Light theme"
+            title="Light theme"
+            @click="setTheme('light')"
+          >
+            <svg class="icon"><use href="#i-sun"></use></svg>
+            <span class="sidebar-label">Light</span>
+          </button>
+          <button
+            class="theme-option"
+            type="button"
+            :class="{ active: theme === 'dark' }"
+            :aria-pressed="theme === 'dark' ? 'true' : 'false'"
+            aria-label="Dark theme"
+            title="Dark theme"
+            @click="setTheme('dark')"
+          >
+            <svg class="icon"><use href="#i-moon"></use></svg>
+            <span class="sidebar-label">Dark</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="sidebar-backdrop" x-show="sidebarMobileOpen" x-cloak @click="closeMobileSidebar()"></div>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu-btn" type="button" @click="sidebarMobileOpen = true" aria-label="Open navigation">
+            <svg class="icon"><use href="#i-menu"></use></svg>
+          </button>
+          <div class="breadcrumb">
+            <template x-if="view === 'sessions' && selectedSessionId">
+              <span class="crumb-group">
+                <button class="crumb-link" type="button" @click="backToSessionList()">Sessions</button>
+                <span class="crumb-sep" aria-hidden="true">/</span>
+                <span class="crumb-current" x-text="selectedSession?.session?.title || selectedSessionId"></span>
+              </span>
+            </template>
+            <template x-if="!(view === 'sessions' && selectedSessionId)">
+              <h1 class="page-title" x-text="pageTitle()"></h1>
+            </template>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="scan-status" x-show="scanning" role="status">Scanning local data…</span>
+          <span class="indexed-time" x-show="status && !scanning" x-text="lastIndexedLabel()"></span>
+          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning" aria-label="Rescan local data">
+            <svg class="icon"><use href="#i-refresh"></use></svg>
+            <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content" id="main-content">
+        <!-- Overview -->
+        <section class="view view-overview" x-show="view === 'overview'" x-cloak>
+          <div class="view-inner">
+            <div class="overview-controls">
+              <div class="scope-note" x-text="overviewScopeNote()"></div>
+              <div class="segmented" role="group" aria-label="Overview date range">
+                <button class="seg-btn" type="button" :class="{ active: overviewRange === '7d' }" :aria-pressed="overviewRange === '7d' ? 'true' : 'false'" @click="setOverviewRange('7d')">7D</button>
+                <button class="seg-btn" type="button" :class="{ active: overviewRange === '30d' }" :aria-pressed="overviewRange === '30d' ? 'true' : 'false'" @click="setOverviewRange('30d')">30D</button>
+                <button class="seg-btn" type="button" :class="{ active: overviewRange === '90d' }" :aria-pressed="overviewRange === '90d' ? 'true' : 'false'" @click="setOverviewRange('90d')">90D</button>
+                <button class="seg-btn" type="button" :class="{ active: overviewRange === 'all' }" :aria-pressed="overviewRange === 'all' ? 'true' : 'false'" @click="setOverviewRange('all')">All</button>
+              </div>
+            </div>
+            <div class="summary-strip" aria-label="Summary">
+              <div class="summary-item">
+                <div class="summary-label">Sessions</div>
+                <div class="summary-value" x-text="overview ? fmtNum(overview.total_sessions) : '—'"></div>
+              </div>
+              <div class="summary-item">
+                <div class="summary-label">Projects</div>
+                <div class="summary-value" x-text="overview ? fmtNum(overview.total_projects) : '—'"></div>
+              </div>
+              <div class="summary-item">
+                <div class="summary-label">Models</div>
+                <div class="summary-value" x-text="overview ? fmtNum(overview.total_models) : '—'"></div>
+              </div>
+              <div class="summary-item">
+                <div class="summary-label">Tokens</div>
+                <div class="summary-value" x-text="overview ? fmtCompact((overview.total_input_tokens || 0) + (overview.total_output_tokens || 0)) : '—'"></div>
+              </div>
+              <div class="summary-item">
+                <div class="summary-label">Est. cost</div>
+                <div class="summary-value" x-text="overview ? fmtUsd(overview.estimated_cost_usd) : '—'"></div>
+              </div>
+            </div>
+            <div class="summary-meta" x-show="overview">
+              <span>Tool calls <strong x-text="fmtNum(overview?.total_tool_calls)"></strong></span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span>Correction signals <strong x-text="fmtNum(overview?.total_corrections)"></strong></span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span>Tool errors <strong x-text="fmtNum(overview?.total_errors)"></strong></span>
+            </div>
+            <div class="section-divider"></div>
+
+            <template x-if="overviewError">
+              <div class="state state-error" role="alert">
+                <span x-text="overviewError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadOverview()">Retry</button>
+              </div>
+            </template>
+            <template x-if="overviewLoading && !overview">
+              <div class="state">Loading overview…</div>
+            </template>
+
+            <template x-if="overview">
+              <div>
+                <section class="section">
+                  <div class="section-header">
+                    <h2 class="section-title">Usage</h2>
+                    <div class="usage-controls">
+                      <div class="segmented" role="group" aria-label="Chart display mode">
+                        <button class="seg-btn" type="button" :class="{ active: chartMode === 'total' }" :aria-pressed="chartMode === 'total' ? 'true' : 'false'" @click="setChartMode('total')">Total</button>
+                        <button class="seg-btn" type="button" :class="{ active: chartMode === 'model' }" :aria-pressed="chartMode === 'model' ? 'true' : 'false'" @click="setChartMode('model')">By model</button>
+                      </div>
+                      <div class="segmented" role="group" aria-label="Usage metric">
+                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'tokens' }" :aria-pressed="usageMetric === 'tokens' ? 'true' : 'false'" @click="setUsageMetric('tokens')">Tokens</button>
+                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'cost' }" :aria-pressed="usageMetric === 'cost' ? 'true' : 'false'" @click="setUsageMetric('cost')">Est. cost</button>
+                      </div>
+                    </div>
+                  </div>
+                  <template x-if="dailyUsageRows().length === 0">
+                    <div class="state">No usage data indexed yet.</div>
+                  </template>
+                  <template x-if="dailyUsageRows().length > 0">
+                    <div>
+                      <div class="chart-wrap">
+                        <div id="chart-daily" class="usage-chart" role="img" aria-label="Usage over time by model. A textual data table is available below."></div>
+                      </div>
+                      <div class="chart-legend-row" x-show="chartMode === 'model'">
+                        <div class="chart-legend" aria-label="Models">
+                          <template x-for="item in chartLegend()" :key="item.name">
+                            <button
+                              class="legend-item legend-button"
+                              type="button"
+                              :class="{ dimmed: !isChartModelVisible(item.name) }"
+                              :aria-pressed="isChartModelVisible(item.name) ? 'true' : 'false'"
+                              @click="toggleChartModel(item.name)"
+                            >
+                              <span class="legend-swatch" :style="'background:' + item.color"></span>
+                              <span class="legend-name" x-text="item.name"></span>
+                            </button>
+                          </template>
+                        </div>
+                        <button class="link-btn legend-reset" type="button" x-show="hasHiddenChartModels()" @click="resetChartModels()">Reset</button>
+                      </div>
+                      <details class="data-details">
+                        <summary>Usage data table</summary>
+                        <div class="table-scroll">
+                          <table class="data-table compact">
+                            <thead>
+                              <tr>
+                                <th scope="col">Day</th>
+                                <th scope="col" class="num">Tokens (in + out)</th>
+                                <th scope="col" class="num">Est. cost</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <template x-for="row in dailyTotals()" :key="row.day">
+                                <tr>
+                                  <td class="mono" x-text="row.day"></td>
+                                  <td class="num" x-text="fmtNum(row.tokens)"></td>
+                                  <td class="num" x-text="fmtUsd(row.cost_usd)"></td>
+                                </tr>
+                              </template>
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    </div>
+                  </template>
+                </section>
+
+                <div class="overview-grid">
+                  <section class="section">
+                    <div class="section-header">
+                      <h2 class="section-title">Models</h2>
+                      <div class="models-controls">
+                        <div class="segmented" role="group" aria-label="Sort models by">
+                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'cost' }" :aria-pressed="modelSort === 'cost' ? 'true' : 'false'" @click="setModelSort('cost')">Est. cost</button>
+                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'tokens' }" :aria-pressed="modelSort === 'tokens' ? 'true' : 'false'" @click="setModelSort('tokens')">Tokens</button>
+                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'sessions' }" :aria-pressed="modelSort === 'sessions' ? 'true' : 'false'" @click="setModelSort('sessions')">Sessions</button>
+                        </div>
+                        <label class="sr-only" for="model-family-filter">Filter models by family</label>
+                        <select id="model-family-filter" class="select-input select-compact" x-model="modelFamilyFilter" @change="setModelFamilyFilter(modelFamilyFilter)">
+                          <option value="all">All</option>
+                          <option value="claude">Claude</option>
+                          <option value="gemini">Gemini</option>
+                          <option value="openai">OpenAI</option>
+                          <option value="deepseek">DeepSeek</option>
+                          <option value="open">Open</option>
+                          <option value="other">Other</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="family-share" x-show="familyShare().length > 0">
+                      <div class="family-share-bar" role="img" :aria-label="'Model family token share: ' + familyShare().map(f => f.label + ' ' + Math.round(f.share) + '%').join(', ')">
+                        <template x-for="f in familyShare()" :key="f.family">
+                          <span class="family-share-segment" :style="'width:' + f.share + '%; background:' + f.color" :title="f.label + ': ' + Math.round(f.share) + '%'"></span>
+                        </template>
+                      </div>
+                      <div class="family-share-legend">
+                        <template x-for="f in familyShare()" :key="f.family + '-legend'">
+                          <span class="family-share-item">
+                            <span class="family-share-dot" :style="'background:' + f.color"></span>
+                            <span x-text="f.label + ' ' + Math.round(f.share) + '%'"></span>
+                          </span>
+                        </template>
+                      </div>
+                    </div>
+                    <template x-if="overview.top_models.length === 0">
+                      <div class="state">No model usage indexed yet.</div>
+                    </template>
+                    <template x-if="overview.top_models.length > 0 && sortedFilteredModels().length === 0">
+                      <div class="state state-sm">No models match this family filter.</div>
+                    </template>
+                    <template x-if="sortedFilteredModels().length > 0">
+                      <div>
+                        <div class="table-scroll">
+                          <table class="data-table compact">
+                            <thead>
+                              <tr>
+                                <th scope="col">Model</th>
+                                <th scope="col" class="num">Sessions</th>
+                                <th scope="col" class="num">Turns</th>
+                                <th scope="col" class="num">Input</th>
+                                <th scope="col" class="num">Output</th>
+                                <th scope="col" class="num">Est. cost</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <template x-for="m in visibleModels()" :key="m.model">
+                                <tr>
+                                  <td class="cell-main">
+                                    <div class="model-cell">
+                                      <span class="model-dot" :style="'background:' + modelColor(m.model)"></span>
+                                      <span class="mono model-name-text" x-text="m.model"></span>
+                                      <span class="family-tag" x-text="familyLabel(m.model_family || modelFamily(m.model))"></span>
+                                    </div>
+                                  </td>
+                                  <td class="num" x-text="fmtNum(m.sessions)"></td>
+                                  <td class="num" x-text="fmtNum(m.turns)"></td>
+                                  <td class="num" x-text="fmtCompact(m.input_tokens)"></td>
+                                  <td class="num" x-text="fmtCompact(m.output_tokens)"></td>
+                                  <td class="num" x-text="fmtUsd(m.estimated_cost_usd)"></td>
+                                </tr>
+                              </template>
+                            </tbody>
+                          </table>
+                        </div>
+                        <button class="link-btn models-expand" type="button" x-show="sortedFilteredModels().length > 8" @click="toggleModelsExpanded()" x-text="modelsExpanded ? 'Show fewer models' : ('Show all ' + sortedFilteredModels().length + ' models')"></button>
+                      </div>
+                    </template>
+                  </section>
+
+                  <section class="section">
+                    <div class="section-header">
+                      <h2 class="section-title">Tools</h2>
+                    </div>
+                    <template x-if="overview.top_tools.length === 0">
+                      <div class="state">No tool activity indexed yet.</div>
+                    </template>
+                    <template x-if="overview.top_tools.length > 0">
+                      <div class="table-scroll">
+                        <table class="data-table compact">
+                          <thead>
+                            <tr>
+                              <th scope="col">Tool</th>
+                              <th scope="col" class="num">Calls</th>
+                              <th scope="col" class="num">Error signals</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <template x-for="t in overview.top_tools.slice(0, 10)" :key="t.tool_name">
+                              <tr>
+                                <td class="cell-main">
+                                  <span class="mono" x-text="t.tool_name"></span>
+                                </td>
+                                <td class="num">
+                                  <span x-text="fmtNum(t.calls)"></span>
+                                  <div class="bar-track bar-track-right" aria-hidden="true"><span class="bar-fill" :style="'width:' + barWidth(t.calls, maxToolCalls()) + '%'"></span></div>
+                                </td>
+                                <td class="num" x-text="fmtNum(t.errors)"></td>
+                              </tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                    </template>
+                  </section>
+                </div>
+
+                <section class="section">
+                  <div class="section-header">
+                    <h2 class="section-title">Projects</h2>
+                    <a class="link-btn" href="#/projects">All projects</a>
+                  </div>
+                  <template x-if="overview.top_projects.length === 0">
+                    <div class="state">No projects indexed yet.</div>
+                  </template>
+                  <template x-if="overview.top_projects.length > 0">
+                    <div class="table-scroll">
+                      <table class="data-table compact">
+                        <thead>
+                          <tr>
+                            <th scope="col">Project</th>
+                            <th scope="col" class="num">Sessions</th>
+                            <th scope="col" class="num">Tokens</th>
+                            <th scope="col" class="num">Est. cost</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <template x-for="p in overview.top_projects.slice(0, 8)" :key="p.id">
+                            <tr class="clickable" @click="openProjectSessions(p.id)">
+                              <td class="cell-main">
+                                <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
+                              </td>
+                              <td class="num" x-text="fmtNum(p.sessions)"></td>
+                              <td class="num" x-text="fmtCompact(p.total_tokens)"></td>
+                              <td class="num" x-text="fmtUsd(p.estimated_cost_usd)"></td>
+                            </tr>
+                          </template>
+                        </tbody>
+                      </table>
+                    </div>
+                  </template>
+                </section>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Projects -->
+        <section class="view view-projects" x-show="view === 'projects'" x-cloak>
+          <div class="view-inner">
+            <div class="view-toolbar">
+              <h2 class="section-title">Projects</h2>
+              <input class="input filter-input" type="search" placeholder="Filter projects…" aria-label="Filter projects" x-model="projectFilterQuery" />
+            </div>
+            <template x-if="projectsError">
+              <div class="state state-error" role="alert">
+                <span x-text="projectsError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadProjects()">Retry</button>
+              </div>
+            </template>
+            <template x-if="projectsLoading && projects.length === 0">
+              <div class="state">Loading projects…</div>
+            </template>
+            <template x-if="!projectsLoading && !projectsError && filteredProjects().length === 0">
+              <div class="state" x-text="projects.length === 0 ? 'No projects indexed yet.' : 'No projects match this filter.'"></div>
+            </template>
+            <template x-if="filteredProjects().length > 0">
+              <div class="table-scroll">
+                <table class="data-table sortable">
+                  <thead>
+                    <tr>
+                      <th scope="col" :aria-sort="ariaSort('name')"><button class="th-sort" type="button" @click="sortProjects('name')">Project<span class="sort-mark" x-text="sortMark('name')"></span></button></th>
+                      <th scope="col" :aria-sort="ariaSort('primary_language')"><button class="th-sort" type="button" @click="sortProjects('primary_language')">Language<span class="sort-mark" x-text="sortMark('primary_language')"></span></button></th>
+                      <th scope="col" class="num" :aria-sort="ariaSort('sessions')"><button class="th-sort" type="button" @click="sortProjects('sessions')">Sessions<span class="sort-mark" x-text="sortMark('sessions')"></span></button></th>
+                      <th scope="col" class="num" :aria-sort="ariaSort('total_tokens')"><button class="th-sort" type="button" @click="sortProjects('total_tokens')">Tokens<span class="sort-mark" x-text="sortMark('total_tokens')"></span></button></th>
+                      <th scope="col" class="num" :aria-sort="ariaSort('estimated_cost_usd')"><button class="th-sort" type="button" @click="sortProjects('estimated_cost_usd')">Est. cost<span class="sort-mark" x-text="sortMark('estimated_cost_usd')"></span></button></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template x-for="p in filteredProjects()" :key="p.id">
+                      <tr class="clickable" @click="openProjectSessions(p.id)">
+                        <td class="cell-main">
+                          <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
+                          <div class="cell-sub mono" :title="p.root_path" x-text="p.root_path"></div>
+                          <div class="cell-sub" x-show="p.has_agents_md || p.has_claude_md">
+                            <span x-show="p.has_agents_md">AGENTS.md</span>
+                            <span x-show="p.has_agents_md && p.has_claude_md" aria-hidden="true"> · </span>
+                            <span x-show="p.has_claude_md">CLAUDE.md</span>
+                          </div>
+                        </td>
+                        <td x-text="p.primary_language || '—'"></td>
+                        <td class="num" x-text="fmtNum(p.sessions)"></td>
+                        <td class="num" x-text="fmtCompact(p.total_tokens)"></td>
+                        <td class="num" x-text="fmtUsd(p.estimated_cost_usd)"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Sessions -->
+        <section class="view view-sessions" :class="{ 'mobile-detail': !!selectedSessionId }" x-show="view === 'sessions'" x-cloak>
+          <div class="sessions-split">
+            <aside class="session-list-pane" aria-label="Sessions">
+              <div class="pane-header">
+                <div class="pane-header-row">
+                  <h2 class="pane-title">Sessions</h2>
+                  <span class="pane-count" x-show="!sessionsLoading" x-text="sessionsCountLabel()"></span>
+                </div>
+                <div class="filter-row">
+                  <label class="sr-only" for="session-source-filter">Source</label>
+                  <select id="session-source-filter" class="select-input" x-model="sessionFilter.source" @change="onSourceFilterChange()">
+                    <option value="">All sources</option>
+                    <template x-for="src in (status?.sources || [])" :key="src.name">
+                      <option :value="src.name" x-text="src.display_name || src.name"></option>
+                    </template>
+                  </select>
+                  <button class="filter-chip" type="button" x-show="sessionFilter.projectId" @click="clearProjectFilter()" :title="'Clear project filter: ' + activeProjectName()">
+                    <span class="filter-chip-name" x-text="activeProjectName()"></span>
+                    <svg class="icon icon-sm"><use href="#i-close"></use></svg>
+                    <span class="sr-only">Clear project filter</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="session-list" id="session-list" ref="sessionList">
+                <template x-if="sessionsError">
+                  <div class="state state-error state-pad" role="alert">
+                    <span x-text="sessionsError"></span>
+                    <button class="btn btn-secondary btn-sm" type="button" @click="loadSessions()">Retry</button>
+                  </div>
+                </template>
+                <template x-if="sessionsLoading && sessions.length === 0">
+                  <div class="state state-pad">Loading sessions…</div>
+                </template>
+                <template x-if="!sessionsLoading && !sessionsError && sessions.length === 0">
+                  <div class="state state-pad">No sessions match these filters.</div>
+                </template>
+                <template x-for="s in sessions" :key="s.id">
+                  <button
+                    class="session-row"
+                    type="button"
+                    :class="{ selected: selectedSessionId === s.id }"
+                    :aria-current="selectedSessionId === s.id ? 'true' : null"
+                    @click="selectSession(s.id)"
+                    @keydown.down.prevent="selectAdjacentSession(1)"
+                    @keydown.up.prevent="selectAdjacentSession(-1)"
+                  >
+                    <span class="session-row-main">
+                      <span class="session-row-title" x-text="s.title || s.id"></span>
+                      <span class="session-row-meta">
+                        <span x-text="s.project_name || 'No project'"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="formatShortDate(s.started_at)"></span>
+                        <span aria-hidden="true">·</span>
+                        <span class="model-inline">
+                          <span class="model-dot" :style="'background:' + modelColor(s.primary_model)"></span>
+                          <span class="mono" x-text="s.primary_model || 'unknown'"></span>
+                        </span>
+                      </span>
+                    </span>
+                    <span class="session-row-side">
+                      <span class="session-row-cost" x-text="fmtUsd(s.estimated_cost_usd)"></span>
+                      <span class="session-row-source" x-text="sourceLabel(s.source_name)"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+
+              <div class="pagination">
+                <button class="btn btn-ghost btn-sm" type="button" @click="prevPage()" :disabled="sessionOffset === 0 || sessionsLoading">Previous</button>
+                <span class="pagination-info" x-text="paginationLabel()"></span>
+                <button class="btn btn-ghost btn-sm" type="button" @click="nextPage()" :disabled="!hasMore || sessionsLoading">Next</button>
+              </div>
+            </aside>
+
+            <section class="session-detail-pane" aria-label="Session detail">
+              <template x-if="!selectedSessionId">
+                <div class="empty-detail">Select a session to inspect its transcript.</div>
+              </template>
+              <template x-if="selectedSessionId">
+                <div class="detail-shell">
+                  <div class="detail-header">
+                    <button class="icon-btn mobile-back-btn" type="button" @click="backToSessionList()" aria-label="Back to session list">
+                      <svg class="icon"><use href="#i-back"></use></svg>
+                    </button>
+                    <div class="detail-header-main">
+                      <template x-if="sessionDetailLoading && !selectedSession">
+                        <div class="state state-sm">Loading session…</div>
+                      </template>
+                      <template x-if="sessionDetailError">
+                        <div class="state state-error state-sm" role="alert">
+                          <span x-text="sessionDetailError"></span>
+                          <button class="btn btn-secondary btn-sm" type="button" @click="retrySessionDetail()">Retry</button>
+                        </div>
+                      </template>
+                      <template x-if="selectedSession">
+                        <div>
+                          <h2 class="detail-title" x-text="selectedSession.session.title || selectedSession.session.id"></h2>
+                          <div class="detail-meta">
+                            <span class="model-inline">
+                              <span class="model-dot" :style="'background:' + modelColor(selectedSession.session.primary_model)"></span>
+                              <span x-text="selectedSession.session.primary_model || 'unknown model'"></span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span x-text="selectedSession.session.project_name || 'No project'"></span>
+                            <span aria-hidden="true">·</span>
+                            <span x-text="formatFullDate(selectedSession.session.started_at)"></span>
+                            <span aria-hidden="true">·</span>
+                            <span x-text="fmtUsd(selectedSession.session.estimated_cost_usd)"></span>
+                          </div>
+                          <div class="detail-path mono" :title="selectedSession.cwd || ''" x-text="selectedSession.cwd || 'No working directory recorded'"></div>
+                        </div>
+                      </template>
+                    </div>
+                  </div>
+
+                  <div class="transcript-nav" x-show="sessionEventTotal > sessionEventLimit">
+                    <span class="transcript-range" x-text="transcriptRangeLabel()"></span>
+                    <div class="transcript-actions">
+                      <button class="btn btn-ghost btn-sm" type="button" @click="prevTranscriptPage()" :disabled="sessionEventOffset === 0 || sessionDetailLoading">Previous</button>
+                      <button class="btn btn-ghost btn-sm" type="button" @click="nextTranscriptPage()" :disabled="!sessionEventsHasMore || sessionDetailLoading">Next</button>
+                      <button class="btn btn-secondary btn-sm" type="button" x-show="sessionEventsHasMore" @click="jumpToTranscriptEnd()">Jump to end</button>
+                      <button class="btn btn-ghost btn-sm" type="button" x-show="sessionEventOffset > 0" @click="loadSessionEventPage(0, 'top')">Jump to start</button>
+                    </div>
+                  </div>
+
+                  <div class="event-stream" id="event-stream" ref="eventStream" x-show="selectedSession && !sessionDetailLoading && !sessionDetailError">
+                    <template x-for="ev in (selectedSession?.events || [])" :key="ev.seq">
+                      <article class="event-item" :class="['event-' + ev.role, ev.event_type === 'message' && ev.role === 'user' ? 'event-user-turn' : '', ev.is_error ? 'event-error' : '']">
+                        <template x-if="isToolEvent(ev)">
+                          <div class="tool-event">
+                            <button
+                              class="tool-toggle"
+                              type="button"
+                              @click="toggleEvent(ev.seq)"
+                              :aria-expanded="isEventExpanded(ev.seq) ? 'true' : 'false'"
+                              :aria-controls="'ev-body-' + ev.seq"
+                            >
+                              <svg class="icon tool-chevron" :class="{ open: isEventExpanded(ev.seq) }"><use href="#i-chevron-right"></use></svg>
+                              <template x-if="ev.tool_name">
+                                <span class="tool-label-group">
+                                  <span class="tool-name mono" x-text="ev.tool_name"></span>
+                                  <span class="tool-kind" x-text="ev.event_type === 'tool_use' ? 'call' : 'result'"></span>
+                                </span>
+                              </template>
+                              <template x-if="!ev.tool_name">
+                                <span class="tool-name" x-text="ev.event_type === 'tool_use' ? 'Tool call' : 'Tool result'"></span>
+                              </template>
+                              <span class="event-error-label" x-show="ev.is_error">error</span>
+                              <span class="tool-preview" x-show="!isEventExpanded(ev.seq)" x-text="eventPreview(ev)"></span>
+                              <span class="event-time" x-text="formatTime(ev.timestamp)"></span>
+                            </button>
+                            <template x-if="isEventExpanded(ev.seq)">
+                              <pre class="event-body tool-body" :id="'ev-body-' + ev.seq" x-text="ev.content || '(no content)'"></pre>
+                            </template>
+                          </div>
+                        </template>
+                        <template x-if="!isToolEvent(ev)">
+                          <div class="message-event">
+                            <div class="event-header">
+                              <span class="event-role" x-text="roleLabel(ev.role)"></span>
+                              <span class="event-error-label" x-show="ev.is_error">error</span>
+                              <span class="event-time" x-text="formatTime(ev.timestamp)"></span>
+                            </div>
+                            <div class="event-content">
+                              <pre class="event-body prose" x-text="displayEventContent(ev)"></pre>
+                              <button class="link-btn" type="button" x-show="isLongEvent(ev)" @click="toggleEvent(ev.seq)" x-text="isEventExpanded(ev.seq) ? 'Show less' : 'Show more'"></button>
+                            </div>
+                          </div>
+                        </template>
+                      </article>
+                    </template>
+                    <div class="state state-sm" x-show="(selectedSession?.events || []).length === 0">This session has no indexed events.</div>
+                  </div>
+                </div>
+              </template>
+            </section>
+          </div>
+        </section>
+
+        <!-- Search -->
+        <section class="view view-search" x-show="view === 'search'" x-cloak>
+          <div class="view-inner">
+            <div class="search-view-header">
+              <h2 class="section-title">Search</h2>
+              <div class="search-field-wrap">
+                <svg class="icon search-field-icon"><use href="#i-search"></use></svg>
+                <input
+                  class="input search-view-input"
+                  type="search"
+                  placeholder="Search sessions…"
+                  aria-label="Search sessions"
+                  x-model="searchQuery"
+                  @input="onSearchInput()"
+                  @keydown.down.prevent="moveSearchSelection(1)"
+                  @keydown.up.prevent="moveSearchSelection(-1)"
+                  @keydown.enter.prevent="openSelectedSearchResult()"
+                />
+                <button class="icon-btn clear-btn" type="button" x-show="searchQuery" @click="clearSearch()" aria-label="Clear search">
+                  <svg class="icon"><use href="#i-close"></use></svg>
+                </button>
+              </div>
+            </div>
+
+            <template x-if="searchState === 'initial'">
+              <div class="state">Type a query to search across indexed session events.</div>
+            </template>
+            <template x-if="searchState === 'searching'">
+              <div class="state">Searching…</div>
+            </template>
+            <template x-if="searchState === 'error'">
+              <div class="state state-error" role="alert">
+                <span x-text="searchError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="runSearch()">Retry</button>
+              </div>
+            </template>
+            <template x-if="searchState === 'empty'">
+              <div class="state">No results for “<span x-text="lastSearchQuery"></span>”.</div>
+            </template>
+            <template x-if="searchState === 'results'">
+              <div class="search-results" role="list">
+                <template x-for="(hit, idx) in searchResults" :key="hit.session_id + '-' + hit.seq">
+                  <button
+                    class="search-result"
+                    type="button"
+                    role="listitem"
+                    :class="{ selected: searchSelectedIndex === idx }"
+                    @click="jumpToSession(hit.session_id)"
+                  >
+                    <div class="search-result-head">
+                      <span class="search-result-title" x-text="hit.session_title || hit.session_id"></span>
+                      <span class="search-result-meta">
+                        <span x-text="sourceLabel(hit.source_name)"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="roleLabel(hit.role)"></span>
+                        <template x-if="hit.tool_name">
+                          <span>
+                            <span aria-hidden="true">·</span>
+                            <span class="mono" x-text="hit.tool_name"></span>
+                          </span>
+                        </template>
+                      </span>
+                    </div>
+                    <div class="search-result-snippet" x-text="hit.snippet"></div>
+                  </button>
+                </template>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Sources -->
+        <section class="view view-sources" x-show="view === 'sources'" x-cloak>
+          <div class="view-inner">
+            <div class="settings-section">
+              <div class="section-header">
+                <h2 class="section-title">Data sources</h2>
+                <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning">
+                  <svg class="icon"><use href="#i-refresh"></use></svg>
+                  <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
+                </button>
+              </div>
+              <template x-if="statusError">
+                <div class="state state-error" role="alert">
+                  <span x-text="statusError"></span>
+                  <button class="btn btn-secondary btn-sm" type="button" @click="loadStatus()">Retry</button>
+                </div>
+              </template>
+              <template x-if="statusLoading && !status">
+                <div class="state">Loading sources…</div>
+              </template>
+              <div class="source-list" x-show="status">
+                <template x-for="src in (status?.sources || [])" :key="src.name">
+                  <div class="source-item" :class="{ 'source-unavailable': !src.detected }">
+                    <div class="source-row">
+                      <div class="source-main">
+                        <div class="source-name" x-text="src.display_name || src.name"></div>
+                        <button class="link-btn source-path-toggle" type="button" @click="toggleSourcePath(src.name)" :aria-expanded="isSourcePathOpen(src.name) ? 'true' : 'false'" x-text="isSourcePathOpen(src.name) ? 'Hide path' : 'Show path'"></button>
+                      </div>
+                      <div class="source-status" x-text="src.detected ? 'Detected' : 'Not detected'"></div>
+                      <div class="source-scanned" x-text="src.detected ? formatRelative(src.last_scanned_at) : '—'"></div>
+                    </div>
+                    <div class="source-path mono" x-show="isSourcePathOpen(src.name)" x-text="src.root_path"></div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <h2 class="section-title">Application</h2>
+              <dl class="info-list">
+                <div class="info-row">
+                  <dt>Version</dt>
+                  <dd class="mono" x-text="status?.version ? 'v' + status.version : '—'"></dd>
+                </div>
+                <div class="info-row">
+                  <dt>Local database</dt>
+                  <dd class="mono path-value" x-text="status?.db_path || '—'"></dd>
+                </div>
+                <div class="info-row">
+                  <dt>Fireworks AI</dt>
+                  <dd x-text="status ? (status.fireworks_configured ? 'Configured' : 'Not configured (local only)') : '—'"></dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" x-show="scanNotice" x-cloak :class="{ 'toast-error': scanNoticeIsError }" role="status" aria-live="polite">
+    <span class="toast-text" x-text="scanNotice"></span>
+    <button class="icon-btn icon-btn-sm" type="button" @click="scanNotice = ''" aria-label="Dismiss notification">
+      <svg class="icon"><use href="#i-close"></use></svg>
+    </button>
+  </div>
+
+  <div class="palette-backdrop" x-show="searchPaletteOpen" x-cloak @click.self="closePalette()">
+    <div class="palette" role="dialog" aria-modal="true" aria-label="Search sessions">
+      <div class="palette-input-row">
+        <svg class="icon palette-icon"><use href="#i-search"></use></svg>
+        <input
+          class="palette-input"
+          type="search"
+          placeholder="Search sessions…"
+          aria-label="Search sessions"
+          x-ref="paletteInput"
+          x-model="paletteQuery"
+          @input="onPaletteInput()"
+          @keydown.down.prevent="movePaletteSelection(1)"
+          @keydown.up.prevent="movePaletteSelection(-1)"
+          @keydown.enter.prevent="openSelectedPaletteResult()"
+          @keydown.escape.prevent="closePalette()"
+        />
+        <button class="icon-btn icon-btn-sm" type="button" x-show="paletteQuery" @click="clearPalette()" aria-label="Clear search">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+        <kbd class="palette-kbd">Esc</kbd>
+      </div>
+      <div class="palette-body">
+        <template x-if="paletteState === 'initial'">
+          <div class="state state-sm">Type to search indexed session events.</div>
+        </template>
+        <template x-if="paletteState === 'searching'">
+          <div class="state state-sm">Searching…</div>
+        </template>
+        <template x-if="paletteState === 'error'">
+          <div class="state state-error state-sm" role="alert">
+            <span x-text="paletteError"></span>
+            <button class="btn btn-secondary btn-sm" type="button" @click="runPaletteSearch()">Retry</button>
+          </div>
+        </template>
+        <template x-if="paletteState === 'empty'">
+          <div class="state state-sm">No results for “<span x-text="lastPaletteQuery"></span>”.</div>
+        </template>
+        <template x-if="paletteState === 'results'">
+          <div class="palette-results" role="listbox" aria-label="Search results">
+            <template x-for="(hit, idx) in paletteResults" :key="hit.session_id + '-' + hit.seq">
+              <button
+                class="palette-result"
+                type="button"
+                role="option"
+                :aria-selected="paletteSelectedIndex === idx ? 'true' : 'false'"
+                :class="{ selected: paletteSelectedIndex === idx }"
+                @mouseenter="paletteSelectedIndex = idx"
+                @click="jumpToSessionFromPalette(hit.session_id)"
+              >
+                <div class="search-result-head">
+                  <span class="search-result-title" x-text="hit.session_title || hit.session_id"></span>
+                  <span class="search-result-meta">
+                    <span x-text="sourceLabel(hit.source_name)"></span>
+                    <span aria-hidden="true">·</span>
+                    <span x-text="roleLabel(hit.role)"></span>
+                  </span>
+                </div>
+                <div class="search-result-snippet" x-text="hit.snippet"></div>
+              </button>
+            </template>
+          </div>
+        </template>
+      </div>
+      <div class="palette-footer">
+        <span>↑↓ navigate · Enter open · Esc close</span>
+        <button class="link-btn" type="button" @click="openSearchViewFromPalette()">Open search page</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

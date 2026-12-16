@@ -1,0 +1,47 @@
+# Palinex example configuration.
+# Copy this file to the platform config directory as config.toml
+# (or point PALINEX_CONFIG_PATH at your copy).
+#
+# All built-in sources are enabled by default with cross-platform paths.
+# Set enabled = false to disable a source, or list custom paths to override
+# the default discovery locations for that source. "~" expands to your home directory.
+
+[sources.deepseek_dsh]
+enabled = true
+# paths = ["~/.dsh/sessions", "~/.dsh/session-query.sqlite"]
+
+[sources.hermes]
+enabled = true
+# paths = ["~/.hermes"]
+
+[sources.cursor]
+enabled = true
+# paths = ["~/.config/Cursor/User"]
+
+[sources.claude_code]
+enabled = true
+# paths = ["~/.claude/projects"]
+
+[sources.codex_cli]
+enabled = true
+# paths = ["~/.codex/sessions"]
+
+[sources.opencode]
+enabled = true
+# paths = ["~/.local/share/opencode/opencode.db"]
+
+[sources.gemini_cli]
+enabled = true
+# paths = ["~/.gemini/tmp"]
+
+[sources.antigravity]
+enabled = true
+# paths = ["~/.gemini/antigravity/brain"]
+
+[sources.pi]
+enabled = true
+# paths = ["~/.pi/agent/sessions"]
+
+[sources.copilot_cli]
+enabled = true
+# paths = ["~/.copilot/session-state"]

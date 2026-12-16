@@ -1,0 +1,52 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local databases, session traces & runtime data (never commit personal traces!)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.vscdb
+*.vscdb-shm
+*.vscdb-wal
+*.jsonl
+*.jsonl.zst
+*.jsonl.zstd
+local-data/
+fixtures/private/
+private/
+transcripts/
+
+# Local exports and generated reports
+exports/
+export/
+reports/
+out/
+*.csv
+*.parquet
+*.ndjson
+*.bak
+*.tmp
+
+# Personal configuration (use config.example.toml as the template)
+config.toml
+.env
+.env.*
+!.env.example
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo

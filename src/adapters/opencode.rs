@@ -1,0 +1,939 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::{
+    fingerprint_changed, mark_fingerprint_indexed, normalize_model_name,
+    open_external_sqlite_readonly, persist_parsed_session, sql_text, sqlite_fingerprint,
+    table_columns, table_exists, truncate_event_content, ParsedEvent, ParsedSession, ScanSummary,
+};
+
+pub fn index_opencode_dir(
+    conn: &mut Connection,
+    root: &Path,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    let Some(db_path) = resolve_db_path(root) else {
+        return Ok(());
+    };
+    let key = db_path.to_string_lossy().to_string();
+    let (size, mtime) = sqlite_fingerprint(&db_path);
+    if !fingerprint_changed(conn, &key, size, mtime)? {
+        summary.files_skipped += 1;
+        return Ok(());
+    }
+
+    let ext = open_external_sqlite_readonly(&db_path)?;
+    let mut sessions: BTreeMap<String, ParsedSession> = BTreeMap::new();
+
+    // Session metadata from either schema.
+    for table in ["session_v2", "session"] {
+        if !table_exists(&ext, table)? {
+            continue;
+        }
+        let cols = table_columns(&ext, table)?;
+        if !cols.iter().any(|c| c == "id") {
+            continue;
+        }
+        let mut stmt = ext.prepare(&format!("SELECT * FROM \"{}\"", table))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = sql_text(row, &["id", "session_id"]) else {
+                continue;
+            };
+            let mut s = ParsedSession::new(format!("opencode:{id}"), "opencode");
+            s.file_path = Some(key.clone());
+            s.title = sql_text(row, &["title", "name"]);
+            s.cwd = sql_text(row, &["directory", "cwd", "path", "project_path"]);
+            s.primary_model = sql_text(row, &["model", "model_id", "modelID"]);
+            s.started_at = sql_text(
+                row,
+                &["time_created", "timeCreated", "created_at", "createdAt"],
+            )
+            .map(|s| maybe_ms_to_iso(&s));
+            s.ended_at = sql_text(
+                row,
+                &["time_updated", "timeUpdated", "updated_at", "updatedAt"],
+            )
+            .map(|s| maybe_ms_to_iso(&s));
+            sessions.insert(id, s);
+        }
+    }
+
+    if table_exists(&ext, "session_message")? {
+        parse_v2(&ext, &key, &mut sessions)?;
+    } else if table_exists(&ext, "message")? {
+        parse_v1(&ext, &key, &mut sessions)?;
+    } else if table_exists(&ext, "session_part")? || table_exists(&ext, "part")? {
+        // v2 without session_message: still attempt parts.
+        parse_v2(&ext, &key, &mut sessions)?;
+    }
+
+    for (_, mut s) in sessions {
+        if s.events.is_empty() {
+            continue;
+        }
+        if s.title.is_none() {
+            s.title = s
+                .events
+                .iter()
+                .find(|e| e.role == "user" && !e.content.trim().is_empty())
+                .map(|e| {
+                    e.content
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect()
+                });
+        }
+        persist_parsed_session(conn, s, summary)?;
+    }
+    mark_fingerprint_indexed(conn, &key, "opencode", size, mtime)?;
+    summary.files_scanned += 1;
+    Ok(())
+}
+
+fn resolve_db_path(root: &Path) -> Option<PathBuf> {
+    if root.is_file() {
+        return Some(root.to_path_buf());
+    }
+    for name in ["opencode.db", "opencode.sqlite", "opencode.sqlite3"] {
+        let p = root.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn part_query_plan(ext: &Connection) -> Result<(Vec<String>, Vec<String>)> {
+    let mut link_tables = Vec::new();
+    let mut session_tables = Vec::new();
+    for part_table in ["session_part", "part"] {
+        if !table_exists(ext, part_table)? {
+            continue;
+        }
+        let pcols = table_columns(ext, part_table)?;
+        if let Some(col) = [
+            "message_id",
+            "session_message_id",
+            "sessionMessageId",
+            "messageId",
+            "message",
+        ]
+        .iter()
+        .find(|c| pcols.iter().any(|x| x == *c))
+        {
+            link_tables.push(format!(
+                "SELECT * FROM \"{}\" WHERE \"{}\" = ?1 ORDER BY rowid ASC",
+                part_table, col
+            ));
+        } else if let Some(col) = ["session_id", "sessionId"]
+            .iter()
+            .find(|c| pcols.iter().any(|x| x == *c))
+        {
+            session_tables.push(format!(
+                "SELECT * FROM \"{}\" WHERE \"{}\" = ?1 ORDER BY rowid ASC",
+                part_table, col
+            ));
+        }
+    }
+    Ok((link_tables, session_tables))
+}
+
+fn parse_v1(
+    ext: &Connection,
+    key: &str,
+    sessions: &mut BTreeMap<String, ParsedSession>,
+) -> Result<()> {
+    let msg_cols = table_columns(ext, "message")?;
+    let order_col = if msg_cols.iter().any(|c| c == "time_created") {
+        "time_created ASC, rowid ASC"
+    } else {
+        "rowid ASC"
+    };
+    let (link_queries, session_queries) = part_query_plan(ext)?;
+    let mut link_stmts = Vec::new();
+    for sql in &link_queries {
+        link_stmts.push(ext.prepare(sql)?);
+    }
+    let mut session_stmts = Vec::new();
+    for sql in &session_queries {
+        session_stmts.push(ext.prepare(sql)?);
+    }
+    let mut session_parts_done: BTreeSet<String> = BTreeSet::new();
+
+    let mut stmt = ext.prepare(&format!("SELECT * FROM message ORDER BY {}", order_col))?;
+    let mut rows = stmt.query([])?;
+    let mut seq_by_session: BTreeMap<String, i64> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let sid = sql_text(row, &["session_id", "sessionId", "session"])
+            .unwrap_or_else(|| "default".to_string());
+        let mid = sql_text(row, &["id"]).unwrap_or_default();
+        let data = row_json_or_value(row, &["role", "modelID", "model", "content", "text"]);
+        let role = data
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("assistant")
+            .to_string();
+        let model = extract_model(&data).or_else(|| sql_text(row, &["model"]));
+        let ts = sql_text(
+            row,
+            &["time_created", "timeCreated", "created_at", "timestamp"],
+        )
+        .map(|s| maybe_ms_to_iso(&s));
+        let (in_tok, out_tok, cr, cw) = extract_tokens(&data);
+
+        // Stream parts per message instead of loading the full part table into RAM.
+        let mut parts: Vec<Value> = Vec::new();
+        for pstmt in link_stmts.iter_mut() {
+            let mut prows = pstmt.query(params![mid])?;
+            while let Some(prow) = prows.next()? {
+                let part = row_json_or_value(
+                    prow,
+                    &["id", "type", "text", "tool", "state", "content", "error"],
+                );
+                parts.push(sanitize_part_value(part));
+            }
+        }
+        if link_stmts.is_empty() && session_parts_done.insert(sid.clone()) {
+            for pstmt in session_stmts.iter_mut() {
+                let mut prows = pstmt.query(params![sid])?;
+                while let Some(prow) = prows.next()? {
+                    let part = row_json_or_value(
+                        prow,
+                        &["id", "type", "text", "tool", "state", "content", "error"],
+                    );
+                    parts.push(sanitize_part_value(part));
+                }
+            }
+        }
+
+        let entry = sessions.entry(sid.clone()).or_insert_with(|| {
+            let mut s = ParsedSession::new(format!("opencode:{sid}"), "opencode");
+            s.file_path = Some(key.to_string());
+            s
+        });
+        let seq = seq_by_session.entry(sid).or_insert(0);
+        let mut usage = (in_tok, out_tok, cr, cw);
+        let mut emitted = false;
+
+        for part in &parts {
+            let before = entry.events.len();
+            append_part_events(
+                &mut entry.events,
+                seq,
+                part,
+                &role,
+                model.clone(),
+                ts.clone(),
+                &mut usage,
+                &mut emitted,
+            );
+            if entry.events.len() == before && !part_has_meaning(part) {
+                continue;
+            }
+        }
+        if !emitted {
+            let content = extract_content(data.get("content").or_else(|| data.get("text")));
+            *seq += 1;
+            let mut ev = ParsedEvent::new(
+                *seq,
+                &role,
+                if role == "tool" {
+                    "tool_result"
+                } else {
+                    "message"
+                },
+                content.chars().take(16_000).collect::<String>(),
+            );
+            ev.timestamp = ts;
+            ev.model = model;
+            ev.input_tokens = usage.0;
+            ev.output_tokens = usage.1;
+            ev.cache_read_tokens = usage.2;
+            ev.cache_write_tokens = usage.3;
+            entry.events.push(ev);
+        }
+    }
+    Ok(())
+}
+
+fn parse_v2(
+    ext: &Connection,
+    key: &str,
+    sessions: &mut BTreeMap<String, ParsedSession>,
+) -> Result<()> {
+    let mut seq_by_session: BTreeMap<String, i64> = BTreeMap::new();
+    let (link_queries, session_queries) = part_query_plan(ext)?;
+    let mut link_stmts = Vec::new();
+    for sql in &link_queries {
+        link_stmts.push(ext.prepare(sql)?);
+    }
+    let mut session_stmts = Vec::new();
+    for sql in &session_queries {
+        session_stmts.push(ext.prepare(sql)?);
+    }
+    let mut session_parts_done: BTreeSet<String> = BTreeSet::new();
+
+    if table_exists(ext, "session_message")? {
+        let cols = table_columns(ext, "session_message")?;
+        let order = if cols.iter().any(|c| c == "seq") {
+            "seq ASC, rowid ASC"
+        } else if cols.iter().any(|c| c == "time_created") {
+            "time_created ASC, rowid ASC"
+        } else {
+            "rowid ASC"
+        };
+        let mut stmt = ext.prepare(&format!("SELECT * FROM session_message ORDER BY {}", order))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sid = sql_text(row, &["session_id", "sessionId", "session"])
+                .unwrap_or_else(|| "default".to_string());
+            let mid = sql_text(row, &["id"]).unwrap_or_default();
+            let data = row_json_or_value(row, &["type", "role", "content", "text", "model"]);
+            let raw_type = data
+                .get("role")
+                .or_else(|| data.get("type"))
+                .or_else(|| data.get("kind"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| sql_text(row, &["type", "role"]))
+                .unwrap_or_else(|| "assistant".to_string());
+            let role = map_role(&raw_type);
+            let model = extract_model(&data);
+            let ts = data
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    sql_text(row, &["time_created", "timeCreated", "created_at"])
+                        .map(|s| maybe_ms_to_iso(&s))
+                });
+            let (in_tok, out_tok, cr, cw) = extract_tokens(&data);
+            let content = extract_content(
+                data.get("content")
+                    .or_else(|| data.get("text"))
+                    .or_else(|| data.get("message")),
+            );
+
+            let mut parts: Vec<Value> = Vec::new();
+            for pstmt in link_stmts.iter_mut() {
+                let mut prows = pstmt.query(params![mid])?;
+                while let Some(prow) = prows.next()? {
+                    let part = row_json_or_value(
+                        prow,
+                        &[
+                            "id",
+                            "type",
+                            "text",
+                            "tool",
+                            "state",
+                            "content",
+                            "error",
+                            "reasoning",
+                            "name",
+                        ],
+                    );
+                    parts.push(sanitize_part_value(part));
+                }
+            }
+            if link_stmts.is_empty() && session_parts_done.insert(sid.clone()) {
+                for pstmt in session_stmts.iter_mut() {
+                    let mut prows = pstmt.query(params![sid])?;
+                    while let Some(prow) = prows.next()? {
+                        let part = row_json_or_value(
+                            prow,
+                            &[
+                                "type",
+                                "text",
+                                "tool",
+                                "state",
+                                "content",
+                                "error",
+                                "reasoning",
+                                "name",
+                            ],
+                        );
+                        parts.push(sanitize_part_value(part));
+                    }
+                }
+            }
+
+            let entry = sessions.entry(sid.clone()).or_insert_with(|| {
+                let mut s = ParsedSession::new(format!("opencode:{sid}"), "opencode");
+                s.file_path = Some(key.to_string());
+                s
+            });
+            let seq = seq_by_session.entry(sid.clone()).or_insert(0);
+            let mut usage = (in_tok, out_tok, cr, cw);
+            let mut emitted = false;
+
+            for part in &parts {
+                append_part_events(
+                    &mut entry.events,
+                    seq,
+                    part,
+                    role,
+                    model.clone(),
+                    ts.clone(),
+                    &mut usage,
+                    &mut emitted,
+                );
+            }
+            if !emitted && (!content.trim().is_empty() || parts.is_empty()) {
+                *seq += 1;
+                let mut ev = ParsedEvent::new(
+                    *seq,
+                    role,
+                    if role == "tool" {
+                        "tool_result"
+                    } else {
+                        "message"
+                    },
+                    content.chars().take(16_000).collect::<String>(),
+                );
+                ev.timestamp = ts;
+                ev.model = model;
+                ev.input_tokens = usage.0;
+                ev.output_tokens = usage.1;
+                ev.cache_read_tokens = usage.2;
+                ev.cache_write_tokens = usage.3;
+                entry.events.push(ev);
+            }
+        }
+    } else {
+        // No session_message table: stream parts directly into per-session events.
+        let mut part_tables: Vec<String> = Vec::new();
+        for t in ["session_part", "part"] {
+            if table_exists(ext, t)? {
+                part_tables.push(t.to_string());
+            }
+        }
+        for table in part_tables {
+            let mut stmt =
+                ext.prepare(&format!("SELECT * FROM \"{}\" ORDER BY rowid ASC", table))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let sid = sql_text(row, &["session_id", "sessionId"])
+                    .unwrap_or_else(|| "default".to_string());
+                let part = row_json_or_value(
+                    row,
+                    &[
+                        "id",
+                        "type",
+                        "text",
+                        "tool",
+                        "state",
+                        "content",
+                        "error",
+                        "reasoning",
+                        "name",
+                    ],
+                );
+                let part = sanitize_part_value(part);
+                let entry = sessions.entry(sid.clone()).or_insert_with(|| {
+                    let mut s = ParsedSession::new(format!("opencode:{sid}"), "opencode");
+                    s.file_path = Some(key.to_string());
+                    s
+                });
+                let seq = seq_by_session.entry(sid).or_insert(0);
+                let mut usage = (0, 0, 0, 0);
+                let mut emitted = false;
+                append_part_events(
+                    &mut entry.events,
+                    seq,
+                    &part,
+                    "assistant",
+                    None,
+                    None,
+                    &mut usage,
+                    &mut emitted,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_part_value(mut v: Value) -> Value {
+    const HARD_LIMIT: usize = 256 * 1024;
+    fn scrub(v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                if s.starts_with("data:") && s.len() > 256 {
+                    *s = "[omitted data URI]".to_string();
+                } else if s.len() > HARD_LIMIT {
+                    *s = truncate_event_content(s);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    scrub(item);
+                }
+            }
+            Value::Object(map) => {
+                for (_, item) in map.iter_mut() {
+                    scrub(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    scrub(&mut v);
+    v
+}
+
+fn map_role(raw: &str) -> &'static str {
+    let l = raw.to_lowercase();
+    if l.contains("user") || l.contains("human") {
+        "user"
+    } else if l.contains("tool") || l.contains("function") || l.contains("result") {
+        "tool"
+    } else if l.contains("system") {
+        "system"
+    } else {
+        "assistant"
+    }
+}
+
+fn part_has_meaning(part: &Value) -> bool {
+    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    ptype == "tool" || part.get("tool").is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_part_events(
+    events: &mut Vec<ParsedEvent>,
+    seq: &mut i64,
+    part: &Value,
+    default_role: &str,
+    model: Option<String>,
+    ts: Option<String>,
+    usage: &mut (i64, i64, i64, i64),
+    emitted: &mut bool,
+) {
+    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+    let state = part.get("state");
+    match ptype {
+        "text" | "reasoning" | "thinking" | "message" => {
+            let text = part
+                .get("text")
+                .and_then(|v| v.as_str())
+                .or_else(|| part.get("reasoning").and_then(|v| v.as_str()))
+                .or_else(|| part.get("content").and_then(|v| v.as_str()))
+                .or_else(|| {
+                    state
+                        .and_then(|s| s.get("content").or_else(|| s.get("text")))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("");
+            if text.trim().is_empty() && *emitted {
+                return;
+            }
+            *seq += 1;
+            let role = if default_role == "user" && ptype == "text" {
+                "user"
+            } else {
+                "assistant"
+            };
+            let mut ev = ParsedEvent::new(
+                *seq,
+                role,
+                "message",
+                text.chars().take(16_000).collect::<String>(),
+            );
+            ev.timestamp = ts;
+            ev.model = model;
+            ev.input_tokens = usage.0;
+            ev.output_tokens = usage.1;
+            ev.cache_read_tokens = usage.2;
+            ev.cache_write_tokens = usage.3;
+            *usage = (0, 0, 0, 0);
+            *emitted = true;
+            events.push(ev);
+        }
+        "tool" | "tool_use" | "tool_call" => {
+            let name = part
+                .get("tool")
+                .or_else(|| part.get("name"))
+                .or_else(|| state.and_then(|s| s.get("tool").or_else(|| s.get("name"))))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let input = state
+                .and_then(|s| s.get("input").or_else(|| s.get("args")))
+                .or_else(|| part.get("input").or_else(|| part.get("args")))
+                .map(value_to_text)
+                .unwrap_or_default();
+            // Input/result live in the same part state; use the part id when
+            // available, otherwise a structural per-part identifier.
+            let call_id = part
+                .get("id")
+                .or_else(|| part.get("callID"))
+                .or_else(|| part.get("callId"))
+                .or_else(|| part.get("tool_call_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("opencode:part:{}", s))
+                .unwrap_or_else(|| format!("opencode:seq:{}", *seq + 1));
+            *seq += 1;
+            let mut ev = ParsedEvent::new(
+                *seq,
+                "assistant",
+                "tool_use",
+                input.chars().take(4_000).collect::<String>(),
+            );
+            ev.timestamp = ts.clone();
+            ev.model = model.clone();
+            ev.tool_name = Some(name);
+            ev.tool_call_id = Some(call_id.clone());
+            ev.input_tokens = usage.0;
+            ev.output_tokens = usage.1;
+            ev.cache_read_tokens = usage.2;
+            ev.cache_write_tokens = usage.3;
+            *usage = (0, 0, 0, 0);
+            *emitted = true;
+            events.push(ev);
+
+            let err = state
+                .and_then(|s| s.get("error"))
+                .map(|v| !v.is_null())
+                .unwrap_or(false)
+                || state
+                    .and_then(|s| s.get("status"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        let l = s.to_lowercase();
+                        l.contains("error") || l.contains("fail")
+                    })
+                    .unwrap_or(false)
+                || part.get("error").map(|v| !v.is_null()).unwrap_or(false);
+            let output = state
+                .and_then(|s| {
+                    s.get("output")
+                        .or_else(|| s.get("content"))
+                        .or_else(|| s.get("error"))
+                })
+                .or_else(|| part.get("content").or_else(|| part.get("error")))
+                .map(value_to_text)
+                .unwrap_or_default();
+            if !output.is_empty() || err {
+                *seq += 1;
+                let mut rev = ParsedEvent::new(
+                    *seq,
+                    "tool",
+                    "tool_result",
+                    output.chars().take(4_000).collect::<String>(),
+                );
+                rev.timestamp = ts;
+                rev.model = model;
+                rev.tool_result_for = Some(call_id);
+                rev.is_error = err;
+                events.push(rev);
+            }
+        }
+        "tool_result" | "toolResult" => {
+            let out = part
+                .get("content")
+                .or_else(|| part.get("text"))
+                .map(value_to_text)
+                .unwrap_or_default();
+            let err = part
+                .get("is_error")
+                .or_else(|| part.get("isError"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let result_for = part
+                .get("toolCallId")
+                .or_else(|| part.get("tool_call_id"))
+                .or_else(|| part.get("toolUseId"))
+                .or_else(|| part.get("callID"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("opencode:part:{}", s));
+            *seq += 1;
+            let mut ev = ParsedEvent::new(
+                *seq,
+                "tool",
+                "tool_result",
+                out.chars().take(4_000).collect::<String>(),
+            );
+            ev.timestamp = ts;
+            ev.model = model;
+            ev.tool_result_for = result_for;
+            ev.is_error = err;
+            *emitted = true;
+            events.push(ev);
+        }
+        _ => {}
+    }
+}
+
+fn row_to_value(row: &rusqlite::Row<'_>, text_cols: &[&str]) -> Value {
+    let mut map = serde_json::Map::new();
+    for col in text_cols {
+        if let Ok(v) = row.get::<_, rusqlite::types::Value>(*col) {
+            match v {
+                rusqlite::types::Value::Text(s) => {
+                    if *col == "state" || *col == "data" {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&s) {
+                            map.insert((*col).to_string(), parsed);
+                            continue;
+                        }
+                    }
+                    map.insert((*col).to_string(), Value::String(s));
+                }
+                rusqlite::types::Value::Integer(i) => {
+                    map.insert((*col).to_string(), json!(i));
+                }
+                rusqlite::types::Value::Real(f) => {
+                    map.insert((*col).to_string(), json!(f));
+                }
+                rusqlite::types::Value::Null => {}
+                _ => {}
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+fn row_json_or_value(row: &rusqlite::Row<'_>, fallback_cols: &[&str]) -> Value {
+    let data_val = row
+        .get::<_, rusqlite::types::Value>("data")
+        .ok()
+        .and_then(|v| match v {
+            rusqlite::types::Value::Text(s) => serde_json::from_str::<Value>(&s).ok(),
+            _ => None,
+        });
+    let mut base = row_to_value(row, fallback_cols);
+    if let Some(Value::Object(extra)) = data_val {
+        if let Value::Object(ref mut map) = base {
+            for (k, v) in extra {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
+    base
+}
+
+fn extract_model(data: &Value) -> Option<String> {
+    let m = data
+        .get("modelID")
+        .or_else(|| data.get("modelId"))
+        .or_else(|| data.get("model"));
+    let raw = match m {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(o)) => o
+            .get("modelID")
+            .or_else(|| o.get("modelId"))
+            .or_else(|| o.get("id"))
+            .or_else(|| o.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        _ => None,
+    };
+    raw.as_deref().and_then(normalize_model_name)
+}
+
+fn extract_tokens(data: &Value) -> (i64, i64, i64, i64) {
+    let Some(t) = data.get("tokens").or_else(|| data.get("usage")) else {
+        return (0, 0, 0, 0);
+    };
+    let input = t
+        .get("input")
+        .or_else(|| t.get("input_tokens"))
+        .or_else(|| t.get("inputTokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let output = t
+        .get("output")
+        .or_else(|| t.get("output_tokens"))
+        .or_else(|| t.get("outputTokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let cache = t.get("cache");
+    let cr = cache
+        .and_then(|c| c.get("read"))
+        .and_then(|v| v.as_i64())
+        .or_else(|| t.get("cache_read").and_then(|v| v.as_i64()))
+        .or_else(|| t.get("cache_read_tokens").and_then(|v| v.as_i64()))
+        .unwrap_or(0);
+    let cw = cache
+        .and_then(|c| c.get("write"))
+        .and_then(|v| v.as_i64())
+        .or_else(|| t.get("cache_write").and_then(|v| v.as_i64()))
+        .or_else(|| t.get("cache_write_tokens").and_then(|v| v.as_i64()))
+        .unwrap_or(0);
+    (input, output, cr, cw)
+}
+
+fn extract_content(v: Option<&Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = v.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                parts.push(s.to_string());
+            } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                parts.push(t.to_string());
+            }
+        }
+        return parts.join("\n");
+    }
+    if let Some(t) = v.get("text").and_then(|v| v.as_str()) {
+        return t.to_string();
+    }
+    if let Some(t) = v.get("content").and_then(|v| v.as_str()) {
+        return t.to_string();
+    }
+    String::new()
+}
+
+fn value_to_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn maybe_ms_to_iso(raw: &str) -> String {
+    if let Ok(n) = raw.parse::<i64>() {
+        let ms = if n < 10_000_000_000 { n * 1000 } else { n };
+        if let Some(dt) = DateTime::<Utc>::from_timestamp_millis(ms) {
+            return dt.to_rfc3339();
+        }
+    }
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::test_support::{count, memory_db};
+
+    #[test]
+    fn normalizes_raw_json_model_identifier() {
+        let data = serde_json::json!({
+            "modelID": "{\"id\":\"deepseek-v4-pro\",\"providerID\":\"deepseek\"}"
+        });
+        assert_eq!(extract_model(&data), Some("deepseek-v4-pro".to_string()));
+
+        let obj = serde_json::json!({
+            "model": {"id": "gemini-4-neon-medium", "providerID": "google"}
+        });
+        assert_eq!(
+            extract_model(&obj),
+            Some("gemini-4-neon-medium".to_string())
+        );
+    }
+
+    #[test]
+    fn indexes_synthetic_opencode_v1_sqlite() {
+        let dir =
+            std::env::temp_dir().join(format!("palinex_opencode_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("opencode.db");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, data TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session VALUES ('oc-1', '/tmp/synthetic-oc', 'Fix bug', 1767225600000, 1767225660000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message VALUES ('m1', 'oc-1', 1767225600000, ?1)",
+                [r#"{"role":"user","content":"Fix bug"}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message VALUES ('m2', 'oc-1', 1767225605000, ?1)",
+                [r#"{"role":"assistant","modelID":"claude-sonnet-4","tokens":{"input":120,"output":30,"cache":{"read":10,"write":5}}}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO part VALUES ('p1', 'm2', ?1)",
+                [r#"{"type":"text","text":"Let me check"}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO part VALUES ('p2', 'm2', ?1)",
+                [r#"{"type":"tool","tool":"read","state":{"input":{"path":"a"},"output":"ok","status":"completed"}}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message VALUES ('m3', 'oc-1', 1767225610000, ?1)",
+                [r#"{"role":"user","content":"No, that's wrong, try again"}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message VALUES ('m4', 'oc-1', 1767225615000, ?1)",
+                [r#"{"role":"assistant","modelID":"claude-sonnet-4","tokens":{"input":80,"output":20}}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO part VALUES ('p3', 'm4', ?1)",
+                [r#"{"type":"tool","tool":"shell","state":{"input":{"cmd":"cargo test"},"error":"exit 1"}}"#],
+            )
+            .unwrap();
+        }
+
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        index_opencode_dir(&mut conn, &dir, &mut summary).unwrap();
+
+        assert!(summary.errors.is_empty(), "errors: {:?}", summary.errors);
+        assert_eq!(summary.sessions_indexed, 1);
+        assert_eq!(count(&conn, "sessions"), 1);
+        assert!(count(&conn, "events") >= 5);
+        assert_eq!(count(&conn, "events_fts"), count(&conn, "events"));
+        assert_eq!(count(&conn, "tool_calls"), 2);
+        assert_eq!(count(&conn, "model_usage"), 1);
+
+        let (cwd, corr, err): (String, i64, i64) = conn
+            .query_row(
+                "SELECT cwd, correction_signals, error_signals FROM sessions WHERE id = 'opencode:oc-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cwd, "/tmp/synthetic-oc");
+        assert_eq!(corr, 1);
+        assert_eq!(err, 1);
+
+        let (read_err, shell_err): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT is_error FROM tool_calls WHERE tool_name = 'read'), (SELECT is_error FROM tool_calls WHERE tool_name = 'shell')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(read_err, 0);
+        assert_eq!(shell_err, 1);
+
+        // Re-scan skips unchanged DB.
+        let mut summary2 = ScanSummary::default();
+        index_opencode_dir(&mut conn, &dir, &mut summary2).unwrap();
+        assert_eq!(summary2.files_skipped, 1);
+        assert_eq!(summary2.sessions_indexed, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
