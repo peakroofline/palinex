@@ -216,6 +216,7 @@
       <div class="sidebar-spacer"></div>
 
       <div class="sidebar-footer">
+        <div class="demo-badge" x-show="isDemoMode()" x-cloak title="Running against synthetic demo workspace">Demo Mode</div>
         <nav class="sidebar-nav sidebar-nav-footer" aria-label="Sources and settings">
           <a class="nav-item" href="#/sources" :class="{ active: view === 'sources' }" :aria-current="view === 'sources' ? 'page' : null" @click="closeMobileSidebar()">
             <svg class="icon"><use href="#i-sources"></use></svg>
@@ -1885,6 +1886,9 @@
             <template x-if="optimizerNotice">
               <div class="state state-sm" :class="optimizerNoticeError ? 'state-error' : ''" role="status" x-text="optimizerNotice"></div>
             </template>
+            <template x-if="semanticStatus && !fireworksModelReady()">
+              <div class="state state-sm" role="status">Fireworks model is unconfigured (set FIREWORKS_MODEL alongside FIREWORKS_API_KEY for model-backed generation; deterministic local fallback remains available).</div>
+            </template>
             <template x-if="projectsLoaded && projects.length === 0">
               <div class="state">No projects indexed yet. Optimizer needs a local project with indexed sessions.</div>
             </template>
@@ -2318,6 +2322,9 @@
                       <button class="btn btn-primary btn-sm" type="button" :disabled="benchCreateBusy || !benchCreateDescription.trim()" @click="createBenchmarkFromDescription()" x-text="benchCreateBusy ? 'Generating…' : 'Generate benchmark'"></button>
                       <span class="scope-note">Natural-language generation calls the configured Fireworks model and stores validated task drafts.</span>
                     </div>
+                    <template x-if="semanticStatus && !fireworksModelReady()">
+                      <div class="state state-sm" role="status">Fireworks model is unconfigured. Set FIREWORKS_API_KEY and FIREWORKS_MODEL (for example, auto) to enable natural-language generation.</div>
+                    </template>
                   </div>
                 </template>
 
@@ -2434,6 +2441,87 @@
                   </div>
                   <template x-if="arenaStartError">
                     <div class="state state-error" role="alert" x-text="arenaStartError"></div>
+                  </template>
+                  <template x-if="semanticStatus && !fireworksModelReady()">
+                    <div class="state state-sm" role="status">Fireworks model is unconfigured. Set FIREWORKS_API_KEY and FIREWORKS_MODEL (for example, auto) before starting live arena runs.</div>
+                  </template>
+                </div>
+
+                <!-- Context A/B Comparison -->
+                <div class="ab-panel" x-show="benchmarks.length > 0">
+                  <div class="ab-header">
+                    <div>
+                      <h3 class="subsection-title">Context A/B Experiment</h3>
+                      <div class="scope-note">Compare baseline vs. an Optimizer artifact across the selected benchmark and models.</div>
+                    </div>
+                  </div>
+                  <div class="ab-controls">
+                    <label class="stack-field ab-artifact-select">
+                      <span>Optimizer artifact</span>
+                      <select class="select-input" x-model.number="abArtifactId" aria-label="Optimizer artifact for Context A/B">
+                        <option :value="null" disabled>Select generated artifact</option>
+                        <template x-for="art in abArtifacts" :key="art.id">
+                          <option :value="art.id" x-text="art.title + ' (' + art.artifact_type + ', ~' + fmtNum(art.token_estimate) + ' tok)'"></option>
+                        </template>
+                      </select>
+                    </label>
+                    <button class="btn btn-secondary btn-sm" type="button" :disabled="abStartBusy || !abArtifactId" @click="startContextAbRun()" x-text="abStartBusy ? 'Starting A/B…' : 'Run Context A/B'"></button>
+                  </div>
+                  <template x-if="abArtifacts.length === 0">
+                    <div class="scope-note">No Optimizer artifacts generated yet. Generate one in Improve → Optimizer first.</div>
+                  </template>
+                  <template x-if="abStartError">
+                    <div class="state state-error" role="alert" x-text="abStartError"></div>
+                  </template>
+                  <template x-if="abRuns.length > 0">
+                    <div class="ab-history">
+                      <label class="inline-field">
+                        <span>Saved A/B run</span>
+                        <select class="select-input" x-model.number="abActiveRunId" @change="loadAbRun(abActiveRunId, true)" aria-label="Saved Context A/B run">
+                          <template x-for="r in abRuns" :key="r.id">
+                            <option :value="r.id" x-text="'#' + r.id + ' · ' + (r.artifact_title || 'Context') + ' (' + r.status + ')'"></option>
+                          </template>
+                        </select>
+                      </label>
+                    </div>
+                  </template>
+                  <template x-if="abDetail">
+                    <div class="ab-result-stack">
+                      <div class="detail-meta">
+                        <span class="status-pill" :class="'status-' + abDetail.status" x-text="abDetail.status"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="'Baseline ' + Math.round((abDetail.baseline_pass_rate || 0) * 100) + '%'"></span>
+                        <span aria-hidden="true">→</span>
+                        <span x-text="'With Context ' + Math.round((abDetail.optimized_pass_rate || 0) * 100) + '%'"></span>
+                        <span class="ab-delta" :class="abDeltaClass(abDetail.pass_rate_delta)" x-text="formatDeltaPct(abDetail.pass_rate_delta)"></span>
+                      </div>
+                      <div class="table-scroll" x-show="(abDetail.models || []).length > 0">
+                        <table class="data-table compact">
+                          <thead>
+                            <tr>
+                              <th scope="col">Model</th>
+                              <th scope="col" class="num">Baseline</th>
+                              <th scope="col" class="num">With Context</th>
+                              <th scope="col" class="num">Δ Pass</th>
+                              <th scope="col" class="num">Δ Latency</th>
+                              <th scope="col" class="num">Δ Cost</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <template x-for="m in (abDetail.models || [])" :key="m.model">
+                              <tr>
+                                <td class="mono" x-text="m.model"></td>
+                                <td class="num" x-text="Math.round((m.baseline_pass_rate || 0) * 100) + '%'"></td>
+                                <td class="num" x-text="Math.round((m.optimized_pass_rate || 0) * 100) + '%'"></td>
+                                <td class="num" :class="abDeltaClass(m.pass_rate_delta)" x-text="formatDeltaPct(m.pass_rate_delta)"></td>
+                                <td class="num" x-text="formatDeltaMs(m.latency_delta_ms)"></td>
+                                <td class="num" x-text="formatDeltaUsd(m.cost_delta_usd)"></td>
+                              </tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
                   </template>
                 </div>
               </div>

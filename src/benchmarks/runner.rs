@@ -24,8 +24,12 @@ use crate::inference::{
 };
 use crate::pricing;
 
+use super::apply_ab_migration;
 use super::builder::get_full_tasks;
-use super::schema::{now_rfc3339, parse_constraints_json, BenchmarkTaskFull};
+use super::schema::{
+    now_rfc3339, parse_constraints_json, BenchmarkTaskFull, StartContextAbRequest,
+    StartContextAbResponse,
+};
 use super::verifiers::verify_task;
 
 fn active_tokens() -> &'static Mutex<HashMap<i64, CancellationToken>> {
@@ -121,6 +125,7 @@ pub struct ArenaRequest {
     pub task_id: i64,
     pub model: String,
     pub prompt: String,
+    pub system_context: Option<String>,
     pub max_output_tokens: u32,
     pub task_key: String,
 }
@@ -205,7 +210,12 @@ impl ArenaProvider for FireworksArenaProvider {
     }
 
     fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
-        let prompt_tokens = estimate_tokens(request.prompt.chars().count() + 300);
+        let context_chars = request
+            .system_context
+            .as_deref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let prompt_tokens = estimate_tokens(request.prompt.chars().count() + context_chars + 300);
         let output_tokens = request.max_output_tokens as i64;
         let price = pricing::estimate_cost_usd(&request.model, prompt_tokens, output_tokens, 0, 0);
         if price.cost_usd.is_some() {
@@ -224,12 +234,22 @@ impl ArenaProvider for FireworksArenaProvider {
         Box::pin(async move {
             let started = Instant::now();
             let schema = arena_response_schema();
+            let base_instruction = "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences.";
+            let system_content = match request
+                .system_context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ctx) => format!("{ctx}\n\n{base_instruction}"),
+                None => base_instruction.to_string(),
+            };
             let completion = CompletionRequest {
                 model: request.model.clone(),
                 messages: vec![
                     ChatMessage {
                         role: "system".to_string(),
-                        content: "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences.".to_string(),
+                        content: system_content,
                     },
                     ChatMessage {
                         role: "user".to_string(),
@@ -287,9 +307,13 @@ impl ArenaProvider for FireworksArenaProvider {
 pub struct MockArenaProvider {
     answers: HashMap<String, HashMap<String, String>>,
     default_answers: HashMap<String, String>,
+    context_answers: HashMap<String, HashMap<String, String>>,
+    context_default_answers: HashMap<String, String>,
     fail_models: HashSet<String>,
     delay_ms: u64,
+    context_delay_ms: Option<u64>,
     cost_per_request_usd: f64,
+    context_cost_per_request_usd: Option<f64>,
     input_tokens: i64,
     output_tokens: i64,
     calls: AtomicUsize,
@@ -310,9 +334,13 @@ impl MockArenaProvider {
         Self {
             answers: HashMap::new(),
             default_answers: HashMap::new(),
+            context_answers: HashMap::new(),
+            context_default_answers: HashMap::new(),
             fail_models: HashSet::new(),
             delay_ms: 0,
+            context_delay_ms: None,
             cost_per_request_usd: 0.0,
+            context_cost_per_request_usd: None,
             input_tokens: 10,
             output_tokens: 10,
             calls: AtomicUsize::new(0),
@@ -331,6 +359,18 @@ impl MockArenaProvider {
             .insert(model.to_string(), answer.to_string());
         self
     }
+    pub fn with_context_answer(mut self, model: &str, prompt: &str, answer: &str) -> Self {
+        self.context_answers
+            .entry(model.to_string())
+            .or_default()
+            .insert(prompt.to_string(), answer.to_string());
+        self
+    }
+    pub fn with_context_model_default(mut self, model: &str, answer: &str) -> Self {
+        self.context_default_answers
+            .insert(model.to_string(), answer.to_string());
+        self
+    }
     pub fn with_fail_model(mut self, model: &str) -> Self {
         self.fail_models.insert(model.to_string());
         self
@@ -339,8 +379,16 @@ impl MockArenaProvider {
         self.delay_ms = delay_ms;
         self
     }
+    pub fn with_context_delay(mut self, delay_ms: u64) -> Self {
+        self.context_delay_ms = Some(delay_ms);
+        self
+    }
     pub fn with_cost_per_request(mut self, cost_usd: f64) -> Self {
         self.cost_per_request_usd = cost_usd;
+        self
+    }
+    pub fn with_context_cost_per_request(mut self, cost_usd: f64) -> Self {
+        self.context_cost_per_request_usd = Some(cost_usd);
         self
     }
     pub fn with_tokens(mut self, input_tokens: i64, output_tokens: i64) -> Self {
@@ -354,6 +402,9 @@ impl MockArenaProvider {
     pub fn request_count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
+    pub fn recorded_requests(&self) -> Vec<ArenaRequest> {
+        self.requests.lock().unwrap().clone()
+    }
 }
 
 #[cfg(test)]
@@ -364,8 +415,20 @@ impl ArenaProvider for MockArenaProvider {
     fn is_mock(&self) -> bool {
         true
     }
-    fn estimate_cost_usd(&self, _request: &ArenaRequest) -> Option<f64> {
-        Some(self.cost_per_request_usd)
+    fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+        let has_context = request
+            .system_context
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_context {
+            Some(
+                self.context_cost_per_request_usd
+                    .unwrap_or(self.cost_per_request_usd),
+            )
+        } else {
+            Some(self.cost_per_request_usd)
+        }
     }
     fn generate<'a>(
         &'a self,
@@ -375,10 +438,26 @@ impl ArenaProvider for MockArenaProvider {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.requests.lock().unwrap().push(request.clone());
-            if self.delay_ms > 0 {
+            let has_context = request
+                .system_context
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let delay_ms = if has_context {
+                self.context_delay_ms.unwrap_or(self.delay_ms)
+            } else {
+                self.delay_ms
+            };
+            let cost_usd = if has_context {
+                self.context_cost_per_request_usd
+                    .unwrap_or(self.cost_per_request_usd)
+            } else {
+                self.cost_per_request_usd
+            };
+            if delay_ms > 0 {
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)) => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                 }
             }
             if cancel.is_cancelled() {
@@ -387,10 +466,20 @@ impl ArenaProvider for MockArenaProvider {
             if self.fail_models.contains(&request.model) {
                 return Err(anyhow!("mock provider failure for model {}", request.model));
             }
-            let response_text = self
-                .answers
-                .get(&request.model)
-                .and_then(|m| m.get(&request.prompt))
+            let context_override = if has_context {
+                self.context_answers
+                    .get(&request.model)
+                    .and_then(|m| m.get(&request.prompt))
+                    .or_else(|| self.context_default_answers.get(&request.model))
+            } else {
+                None
+            };
+            let response_text = context_override
+                .or_else(|| {
+                    self.answers
+                        .get(&request.model)
+                        .and_then(|m| m.get(&request.prompt))
+                })
                 .or_else(|| self.default_answers.get(&request.model))
                 .cloned()
                 .unwrap_or_else(|| {
@@ -404,8 +493,8 @@ impl ArenaProvider for MockArenaProvider {
                 response_text,
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
-                latency_ms: self.delay_ms as i64,
-                cost_usd: Some(self.cost_per_request_usd),
+                latency_ms: delay_ms as i64,
+                cost_usd: Some(cost_usd),
                 model: request.model,
             })
         })
@@ -642,12 +731,28 @@ pub fn cancel_run(conn: &Connection, run_id: i64) -> Result<bool> {
 
 /// Execute a previously created run. Each completed (task, model, attempt)
 /// result is inserted into `arena_results` immediately.
+#[allow(dead_code)] // public runner entry point kept for callers without system context
 pub async fn execute_run(
     db: Arc<Mutex<Connection>>,
     provider: Arc<dyn ArenaProvider>,
     run_id: i64,
     cancel: CancellationToken,
 ) -> Result<()> {
+    execute_run_with_context(db, provider, run_id, None, cancel).await
+}
+
+/// Execute a previously created run with optional extra system context
+/// prepended to each task evaluation.
+pub async fn execute_run_with_context(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    run_id: i64,
+    system_context: Option<String>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let system_context = system_context
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let (run, tasks) = {
         let conn = db.lock().unwrap();
         let Some(run) = get_run(&conn, run_id)? else {
@@ -719,6 +824,7 @@ pub async fn execute_run(
                 task_id: job.task.id,
                 model: job.model.clone(),
                 prompt,
+                system_context: system_context.clone(),
                 max_output_tokens: run.max_output_tokens as u32,
                 task_key: format!(
                     "arena:{}:{}:{}:{}",
@@ -911,32 +1017,41 @@ pub async fn run_arena(
     req: StartArenaRequest,
     cancel: CancellationToken,
 ) -> Result<ArenaRunDetail> {
+    run_arena_with_context(db, provider, req, None, cancel).await
+}
+
+#[cfg(test)]
+pub async fn run_arena_with_context(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    req: StartArenaRequest,
+    system_context: Option<String>,
+    cancel: CancellationToken,
+) -> Result<ArenaRunDetail> {
     let run_id = {
         let conn = db.lock().unwrap();
         create_run(&conn, &req)?
     };
-    execute_run(db.clone(), provider, run_id, cancel).await?;
+    execute_run_with_context(db.clone(), provider, run_id, system_context, cancel).await?;
     let conn = db.lock().unwrap();
     get_run_detail(&conn, run_id)?.ok_or_else(|| anyhow!("arena run not found after execution"))
 }
 
-pub async fn start_arena_run(
+fn spawn_created_run(
     db: Arc<Mutex<Connection>>,
     provider: Arc<dyn ArenaProvider>,
-    req: StartArenaRequest,
+    run_id: i64,
+    system_context: Option<String>,
     cancel: CancellationToken,
-) -> Result<i64> {
-    let run_id = {
-        let conn = db.lock().unwrap();
-        create_run(&conn, &req)?
-    };
+) {
     active_tokens()
         .lock()
         .unwrap()
         .insert(run_id, cancel.clone());
     let db2 = db.clone();
     tokio::spawn(async move {
-        let result = execute_run(db2.clone(), provider, run_id, cancel).await;
+        let result =
+            execute_run_with_context(db2.clone(), provider, run_id, system_context, cancel).await;
         if let Err(e) = result {
             let conn = db2.lock().unwrap();
             let now = now_rfc3339();
@@ -948,7 +1063,713 @@ pub async fn start_arena_run(
         }
         active_tokens().lock().unwrap().remove(&run_id);
     });
+}
+
+pub async fn start_arena_run(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    req: StartArenaRequest,
+    cancel: CancellationToken,
+) -> Result<i64> {
+    start_arena_run_with_context(db, provider, req, None, cancel).await
+}
+
+pub async fn start_arena_run_with_context(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    req: StartArenaRequest,
+    system_context: Option<String>,
+    cancel: CancellationToken,
+) -> Result<i64> {
+    let run_id = {
+        let conn = db.lock().unwrap();
+        create_run(&conn, &req)?
+    };
+    spawn_created_run(db, provider, run_id, system_context, cancel);
     Ok(run_id)
+}
+
+#[derive(Debug)]
+pub enum AbRunError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for AbRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AbRunError::BadRequest(msg) | AbRunError::NotFound(msg) => write!(f, "{msg}"),
+            AbRunError::Internal(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for AbRunError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbModelComparison {
+    pub model: String,
+    pub baseline_attempts: i64,
+    pub baseline_passed: i64,
+    pub optimized_attempts: i64,
+    pub optimized_passed: i64,
+    pub baseline_pass_rate: f64,
+    pub optimized_pass_rate: f64,
+    pub pass_rate_delta: f64,
+    pub baseline_median_latency_ms: Option<f64>,
+    pub optimized_median_latency_ms: Option<f64>,
+    pub latency_delta_ms: Option<f64>,
+    pub baseline_cost_usd: f64,
+    pub optimized_cost_usd: f64,
+    pub cost_delta_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbTaskComparisonCell {
+    pub task_id: i64,
+    pub task_title: String,
+    pub category: Option<String>,
+    pub difficulty: Option<String>,
+    pub model: String,
+    pub baseline_attempts: i64,
+    pub baseline_passed: i64,
+    pub baseline_failed: i64,
+    pub baseline_errors: i64,
+    pub baseline_pass_rate: f64,
+    pub baseline_latest_status: Option<String>,
+    pub baseline_median_latency_ms: Option<f64>,
+    pub baseline_cost_usd: f64,
+    pub optimized_attempts: i64,
+    pub optimized_passed: i64,
+    pub optimized_failed: i64,
+    pub optimized_errors: i64,
+    pub optimized_pass_rate: f64,
+    pub optimized_latest_status: Option<String>,
+    pub optimized_median_latency_ms: Option<f64>,
+    pub optimized_cost_usd: f64,
+    pub pass_rate_delta: f64,
+    pub latency_delta_ms: Option<f64>,
+    pub cost_delta_usd: f64,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextAbRunSummary {
+    pub id: i64,
+    pub benchmark_id: i64,
+    pub benchmark_name: Option<String>,
+    pub baseline_run_id: i64,
+    pub optimized_run_id: i64,
+    pub artifact_id: Option<i64>,
+    pub artifact_title: Option<String>,
+    pub context_preview: Option<String>,
+    pub status: String,
+    pub models: Vec<String>,
+    pub baseline_pass_rate: f64,
+    pub optimized_pass_rate: f64,
+    pub pass_rate_delta: f64,
+    pub baseline_median_latency_ms: Option<f64>,
+    pub optimized_median_latency_ms: Option<f64>,
+    pub latency_delta_ms: Option<f64>,
+    pub baseline_cost_usd: f64,
+    pub optimized_cost_usd: f64,
+    pub cost_delta_usd: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextAbRunDetail {
+    pub id: i64,
+    pub benchmark_id: i64,
+    pub benchmark_name: Option<String>,
+    pub artifact_id: Option<i64>,
+    pub artifact_title: Option<String>,
+    pub context_preview: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub baseline_run: ArenaRun,
+    pub optimized_run: ArenaRun,
+    pub baseline_pass_rate: f64,
+    pub optimized_pass_rate: f64,
+    pub pass_rate_delta: f64,
+    pub baseline_cost_usd: f64,
+    pub optimized_cost_usd: f64,
+    pub cost_delta_usd: f64,
+    pub models: Vec<AbModelComparison>,
+    pub tasks: Vec<ArenaTaskInfo>,
+    pub matrix: Vec<AbTaskComparisonCell>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedAbRun {
+    pub response: StartContextAbResponse,
+    pub system_context: String,
+}
+
+struct AbRowMeta {
+    id: i64,
+    benchmark_id: i64,
+    benchmark_name: Option<String>,
+    baseline_run_id: i64,
+    optimized_run_id: i64,
+    artifact_id: Option<i64>,
+    artifact_title: Option<String>,
+    context_preview: Option<String>,
+    created_at: String,
+}
+
+struct SideStats {
+    attempts: i64,
+    passed: i64,
+    failed: i64,
+    errors: i64,
+    pass_rate: f64,
+    median_latency_ms: Option<f64>,
+    cost_usd: f64,
+    latest_status: Option<String>,
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+    } else {
+        Some(sorted[mid])
+    }
+}
+
+fn summarize_side<'a, I>(rows: I) -> SideStats
+where
+    I: IntoIterator<Item = &'a ArenaResultRow>,
+{
+    let mut attempts = 0i64;
+    let mut passed = 0i64;
+    let mut failed = 0i64;
+    let mut errors = 0i64;
+    let mut latencies = Vec::new();
+    let mut cost_usd = 0.0f64;
+    let mut latest_status = None;
+
+    for r in rows {
+        if !matches!(r.status.as_str(), "passed" | "failed" | "error") {
+            continue;
+        }
+        attempts += 1;
+        latest_status = Some(r.status.clone());
+        cost_usd += r.cost_usd;
+        match r.status.as_str() {
+            "passed" => {
+                passed += 1;
+                latencies.push(r.latency_ms as f64);
+            }
+            "failed" => {
+                failed += 1;
+                latencies.push(r.latency_ms as f64);
+            }
+            "error" => {
+                errors += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let pass_rate = if attempts > 0 {
+        passed as f64 / attempts as f64
+    } else {
+        0.0
+    };
+
+    SideStats {
+        attempts,
+        passed,
+        failed,
+        errors,
+        pass_rate,
+        median_latency_ms: median_f64(&latencies),
+        cost_usd,
+        latest_status,
+    }
+}
+
+fn combined_ab_status(baseline: &str, optimized: &str) -> String {
+    if baseline == "running" || optimized == "running" {
+        return "running".to_string();
+    }
+    if baseline == "queued" && optimized == "queued" {
+        return "queued".to_string();
+    }
+    if baseline == "queued" || optimized == "queued" {
+        return "running".to_string();
+    }
+    if baseline == "completed" && optimized == "completed" {
+        return "completed".to_string();
+    }
+    if baseline == "failed" || optimized == "failed" {
+        return "failed".to_string();
+    }
+    if baseline == "cancelled" || optimized == "cancelled" {
+        return "cancelled".to_string();
+    }
+    baseline.to_string()
+}
+
+fn make_context_preview(content: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let trimmed = content.trim();
+    let count = trimmed.chars().count();
+    if count <= MAX_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(MAX_CHARS).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+fn load_run_results(conn: &Connection, run_id: i64) -> Result<Vec<ArenaResultRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, run_id, task_id, model, attempt, status, response_text, verifier_output_json,
+                input_tokens, output_tokens, latency_ms, cost_usd, error_message, created_at
+         FROM arena_results WHERE run_id = ?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id], row_to_result)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn ordered_ab_models(baseline: &ArenaRun, optimized: &ArenaRun) -> Vec<String> {
+    let mut models = Vec::new();
+    for m in baseline.models.iter().chain(optimized.models.iter()) {
+        if !models.iter().any(|existing| existing == m) {
+            models.push(m.clone());
+        }
+    }
+    models
+}
+
+fn delta_opt(baseline: Option<f64>, optimized: Option<f64>) -> Option<f64> {
+    match (baseline, optimized) {
+        (Some(b), Some(o)) => Some(o - b),
+        _ => None,
+    }
+}
+
+pub fn create_ab_run(
+    conn: &Connection,
+    req: &StartContextAbRequest,
+) -> std::result::Result<CreatedAbRun, AbRunError> {
+    apply_ab_migration(conn).map_err(AbRunError::Internal)?;
+
+    let custom_ctx = req
+        .optimized_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if req.artifact_id.is_none() && custom_ctx.is_none() {
+        return Err(AbRunError::BadRequest(
+            "either artifact_id or non-empty optimized_context is required".to_string(),
+        ));
+    }
+
+    let benchmark_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM benchmarks WHERE id = ?1",
+            params![req.benchmark_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| AbRunError::Internal(e.into()))?;
+    if benchmark_exists.is_none() {
+        return Err(AbRunError::NotFound(format!(
+            "benchmark {} not found",
+            req.benchmark_id
+        )));
+    }
+
+    let mut fetched_title: Option<String> = None;
+    let mut fetched_content: Option<String> = None;
+    if let Some(artifact_id) = req.artifact_id {
+        let has_artifacts_table: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='generated_artifacts' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !has_artifacts_table {
+            return Err(AbRunError::NotFound(format!(
+                "artifact {artifact_id} not found"
+            )));
+        }
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT title, content FROM generated_artifacts WHERE id = ?1",
+                params![artifact_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| AbRunError::Internal(e.into()))?;
+        let Some((title, content)) = row else {
+            return Err(AbRunError::NotFound(format!(
+                "artifact {artifact_id} not found"
+            )));
+        };
+        fetched_title = Some(title);
+        fetched_content = Some(content);
+    }
+
+    let artifact_ctx = fetched_content
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let system_context = custom_ctx.or(artifact_ctx).ok_or_else(|| {
+        AbRunError::BadRequest("artifact content and optimized_context are both empty".to_string())
+    })?;
+
+    if let Some(limit) = req.spend_limit_usd {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(AbRunError::BadRequest(
+                "spend_limit_usd must be a non-negative number".to_string(),
+            ));
+        }
+    }
+
+    let per_run_spend = req.spend_limit_usd.map(|v| v / 2.0);
+    let base_req = StartArenaRequest {
+        benchmark_id: req.benchmark_id,
+        models: req.models.clone(),
+        attempts_per_task: req.attempts_per_task,
+        concurrency: req.concurrency,
+        max_output_tokens: req.max_output_tokens,
+        spend_limit_usd: per_run_spend,
+    };
+
+    let artifact_title = req
+        .context_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(fetched_title);
+    let context_preview = make_context_preview(&system_context);
+    let now = now_rfc3339();
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| AbRunError::Internal(e.into()))?;
+    let baseline_run_id =
+        create_run(&tx, &base_req).map_err(|e| AbRunError::BadRequest(e.to_string()))?;
+    let optimized_run_id =
+        create_run(&tx, &base_req).map_err(|e| AbRunError::BadRequest(e.to_string()))?;
+
+    tx.execute(
+        "INSERT INTO arena_ab_runs (
+            benchmark_id, baseline_run_id, optimized_run_id, artifact_id,
+            artifact_title, context_preview, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            req.benchmark_id,
+            baseline_run_id,
+            optimized_run_id,
+            req.artifact_id,
+            artifact_title,
+            context_preview,
+            now
+        ],
+    )
+    .map_err(|e| AbRunError::Internal(e.into()))?;
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(|e| AbRunError::Internal(e.into()))?;
+
+    Ok(CreatedAbRun {
+        response: StartContextAbResponse {
+            id,
+            benchmark_id: req.benchmark_id,
+            baseline_run_id,
+            optimized_run_id,
+            artifact_id: req.artifact_id,
+            artifact_title,
+            status: "queued".to_string(),
+        },
+        system_context,
+    })
+}
+
+pub async fn start_ab_run(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    req: &StartContextAbRequest,
+) -> std::result::Result<StartContextAbResponse, AbRunError> {
+    let created = {
+        let conn = db.lock().unwrap();
+        create_ab_run(&conn, req)?
+    };
+    spawn_created_run(
+        db.clone(),
+        provider.clone(),
+        created.response.baseline_run_id,
+        None,
+        CancellationToken::new(),
+    );
+    spawn_created_run(
+        db,
+        provider,
+        created.response.optimized_run_id,
+        Some(created.system_context),
+        CancellationToken::new(),
+    );
+    Ok(created.response)
+}
+
+#[cfg(test)]
+pub async fn run_ab_comparison(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    req: &StartContextAbRequest,
+) -> std::result::Result<ContextAbRunDetail, AbRunError> {
+    let created = {
+        let conn = db.lock().unwrap();
+        create_ab_run(&conn, req)?
+    };
+    execute_run_with_context(
+        db.clone(),
+        provider.clone(),
+        created.response.baseline_run_id,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .map_err(AbRunError::Internal)?;
+    execute_run_with_context(
+        db.clone(),
+        provider,
+        created.response.optimized_run_id,
+        Some(created.system_context),
+        CancellationToken::new(),
+    )
+    .await
+    .map_err(AbRunError::Internal)?;
+    let conn = db.lock().unwrap();
+    get_ab_run_detail(&conn, created.response.id)
+        .map_err(AbRunError::Internal)?
+        .ok_or_else(|| AbRunError::Internal(anyhow!("arena ab run not found after execution")))
+}
+
+fn row_to_ab_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<AbRowMeta> {
+    Ok(AbRowMeta {
+        id: row.get(0)?,
+        benchmark_id: row.get(1)?,
+        benchmark_name: row.get(2)?,
+        baseline_run_id: row.get(3)?,
+        optimized_run_id: row.get(4)?,
+        artifact_id: row.get(5)?,
+        artifact_title: row.get(6)?,
+        context_preview: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+pub fn list_ab_runs(conn: &Connection) -> Result<Vec<ContextAbRunSummary>> {
+    apply_ab_migration(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT ab.id, ab.benchmark_id, b.name, ab.baseline_run_id, ab.optimized_run_id,
+                ab.artifact_id, ab.artifact_title, ab.context_preview, ab.created_at
+         FROM arena_ab_runs ab
+         LEFT JOIN benchmarks b ON b.id = ab.benchmark_id
+         ORDER BY ab.created_at DESC, ab.id DESC",
+    )?;
+    let metas = stmt
+        .query_map([], row_to_ab_meta)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut summaries = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let Some(baseline_run) = get_run(conn, meta.baseline_run_id)? else {
+            continue;
+        };
+        let Some(optimized_run) = get_run(conn, meta.optimized_run_id)? else {
+            continue;
+        };
+        let baseline_results = load_run_results(conn, meta.baseline_run_id)?;
+        let optimized_results = load_run_results(conn, meta.optimized_run_id)?;
+        let base_stats = summarize_side(baseline_results.iter());
+        let opt_stats = summarize_side(optimized_results.iter());
+        let status = combined_ab_status(&baseline_run.status, &optimized_run.status);
+        let models = ordered_ab_models(&baseline_run, &optimized_run);
+        summaries.push(ContextAbRunSummary {
+            id: meta.id,
+            benchmark_id: meta.benchmark_id,
+            benchmark_name: meta.benchmark_name,
+            baseline_run_id: meta.baseline_run_id,
+            optimized_run_id: meta.optimized_run_id,
+            artifact_id: meta.artifact_id,
+            artifact_title: meta.artifact_title,
+            context_preview: meta.context_preview,
+            status,
+            models,
+            baseline_pass_rate: base_stats.pass_rate,
+            optimized_pass_rate: opt_stats.pass_rate,
+            pass_rate_delta: opt_stats.pass_rate - base_stats.pass_rate,
+            baseline_median_latency_ms: base_stats.median_latency_ms,
+            optimized_median_latency_ms: opt_stats.median_latency_ms,
+            latency_delta_ms: delta_opt(base_stats.median_latency_ms, opt_stats.median_latency_ms),
+            baseline_cost_usd: base_stats.cost_usd,
+            optimized_cost_usd: opt_stats.cost_usd,
+            cost_delta_usd: opt_stats.cost_usd - base_stats.cost_usd,
+            created_at: meta.created_at,
+        });
+    }
+    Ok(summaries)
+}
+
+pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<ContextAbRunDetail>> {
+    apply_ab_migration(conn)?;
+    let meta: Option<AbRowMeta> = conn
+        .query_row(
+            "SELECT ab.id, ab.benchmark_id, b.name, ab.baseline_run_id, ab.optimized_run_id,
+                    ab.artifact_id, ab.artifact_title, ab.context_preview, ab.created_at
+             FROM arena_ab_runs ab
+             LEFT JOIN benchmarks b ON b.id = ab.benchmark_id
+             WHERE ab.id = ?1",
+            params![ab_id],
+            row_to_ab_meta,
+        )
+        .optional()?;
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+    let Some(baseline_run) = get_run(conn, meta.baseline_run_id)? else {
+        return Ok(None);
+    };
+    let Some(optimized_run) = get_run(conn, meta.optimized_run_id)? else {
+        return Ok(None);
+    };
+    let baseline_results = load_run_results(conn, meta.baseline_run_id)?;
+    let optimized_results = load_run_results(conn, meta.optimized_run_id)?;
+    let base_overall = summarize_side(baseline_results.iter());
+    let opt_overall = summarize_side(optimized_results.iter());
+
+    let mut task_stmt = conn.prepare(
+        "SELECT id, title, category, difficulty FROM benchmark_tasks WHERE benchmark_id = ?1 ORDER BY id ASC",
+    )?;
+    let tasks = task_stmt
+        .query_map(params![meta.benchmark_id], |r| {
+            Ok(ArenaTaskInfo {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                category: r.get(2)?,
+                difficulty: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let model_names = ordered_ab_models(&baseline_run, &optimized_run);
+    let mut models = Vec::with_capacity(model_names.len());
+    for model in &model_names {
+        let b_stats = summarize_side(baseline_results.iter().filter(|r| r.model == *model));
+        let o_stats = summarize_side(optimized_results.iter().filter(|r| r.model == *model));
+        models.push(AbModelComparison {
+            model: model.clone(),
+            baseline_attempts: b_stats.attempts,
+            baseline_passed: b_stats.passed,
+            optimized_attempts: o_stats.attempts,
+            optimized_passed: o_stats.passed,
+            baseline_pass_rate: b_stats.pass_rate,
+            optimized_pass_rate: o_stats.pass_rate,
+            pass_rate_delta: o_stats.pass_rate - b_stats.pass_rate,
+            baseline_median_latency_ms: b_stats.median_latency_ms,
+            optimized_median_latency_ms: o_stats.median_latency_ms,
+            latency_delta_ms: delta_opt(b_stats.median_latency_ms, o_stats.median_latency_ms),
+            baseline_cost_usd: b_stats.cost_usd,
+            optimized_cost_usd: o_stats.cost_usd,
+            cost_delta_usd: o_stats.cost_usd - b_stats.cost_usd,
+        });
+    }
+
+    let mut matrix = Vec::with_capacity(tasks.len() * model_names.len());
+    for task in &tasks {
+        for model in &model_names {
+            let b_stats = summarize_side(
+                baseline_results
+                    .iter()
+                    .filter(|r| r.task_id == task.id && r.model == *model),
+            );
+            let o_stats = summarize_side(
+                optimized_results
+                    .iter()
+                    .filter(|r| r.task_id == task.id && r.model == *model),
+            );
+            let pass_rate_delta = o_stats.pass_rate - b_stats.pass_rate;
+            let outcome = if b_stats.attempts == 0 || o_stats.attempts == 0 {
+                "pending"
+            } else if pass_rate_delta > 1e-9 {
+                "improved"
+            } else if pass_rate_delta < -1e-9 {
+                "regressed"
+            } else if o_stats.pass_rate > 0.0 {
+                "unchanged_pass"
+            } else {
+                "unchanged_fail"
+            };
+            matrix.push(AbTaskComparisonCell {
+                task_id: task.id,
+                task_title: task.title.clone(),
+                category: task.category.clone(),
+                difficulty: task.difficulty.clone(),
+                model: model.clone(),
+                baseline_attempts: b_stats.attempts,
+                baseline_passed: b_stats.passed,
+                baseline_failed: b_stats.failed,
+                baseline_errors: b_stats.errors,
+                baseline_pass_rate: b_stats.pass_rate,
+                baseline_latest_status: b_stats.latest_status,
+                baseline_median_latency_ms: b_stats.median_latency_ms,
+                baseline_cost_usd: b_stats.cost_usd,
+                optimized_attempts: o_stats.attempts,
+                optimized_passed: o_stats.passed,
+                optimized_failed: o_stats.failed,
+                optimized_errors: o_stats.errors,
+                optimized_pass_rate: o_stats.pass_rate,
+                optimized_latest_status: o_stats.latest_status,
+                optimized_median_latency_ms: o_stats.median_latency_ms,
+                optimized_cost_usd: o_stats.cost_usd,
+                pass_rate_delta,
+                latency_delta_ms: delta_opt(b_stats.median_latency_ms, o_stats.median_latency_ms),
+                cost_delta_usd: o_stats.cost_usd - b_stats.cost_usd,
+                outcome: outcome.to_string(),
+            });
+        }
+    }
+
+    let status = combined_ab_status(&baseline_run.status, &optimized_run.status);
+    Ok(Some(ContextAbRunDetail {
+        id: meta.id,
+        benchmark_id: meta.benchmark_id,
+        benchmark_name: meta.benchmark_name,
+        artifact_id: meta.artifact_id,
+        artifact_title: meta.artifact_title,
+        context_preview: meta.context_preview,
+        status,
+        created_at: meta.created_at,
+        baseline_run,
+        optimized_run,
+        baseline_pass_rate: base_overall.pass_rate,
+        optimized_pass_rate: opt_overall.pass_rate,
+        pass_rate_delta: opt_overall.pass_rate - base_overall.pass_rate,
+        baseline_cost_usd: base_overall.cost_usd,
+        optimized_cost_usd: opt_overall.cost_usd,
+        cost_delta_usd: opt_overall.cost_usd - base_overall.cost_usd,
+        models,
+        tasks,
+        matrix,
+    }))
 }
 
 #[cfg(test)]
@@ -1161,5 +1982,286 @@ mod tests {
         assert_eq!(detail.results.len(), 2);
         assert!(detail.results.iter().all(|r| r.status == "error"));
         assert!(detail.results.iter().all(|r| r.error_message.is_some()));
+    }
+
+    fn test_db_with_ab() -> Connection {
+        let conn = test_db();
+        conn.execute_batch(include_str!("../../migrations/006_optimizer_artifacts.sql"))
+            .unwrap();
+        crate::benchmarks::apply_ab_migration(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn context_ab_migration_is_idempotent() {
+        let conn = test_db();
+        crate::benchmarks::apply_ab_migration(&conn).unwrap();
+        crate::benchmarks::apply_ab_migration(&conn).unwrap();
+        let table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='arena_ab_runs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 1);
+
+        // Ensure arena_results UNIQUE(run_id, task_id, model, attempt) constraint remains intact.
+        let benchmark_id = benchmark_with_tasks(&conn);
+        let run_id = create_run(
+            &conn,
+            &StartArenaRequest {
+                benchmark_id,
+                models: vec!["m".to_string()],
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(64),
+                spend_limit_usd: None,
+            },
+        )
+        .unwrap();
+        let task_id: i64 = conn
+            .query_row(
+                "SELECT id FROM benchmark_tasks WHERE benchmark_id = ?1 LIMIT 1",
+                params![benchmark_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO arena_results (run_id, task_id, model, attempt, status, verifier_output_json, created_at)
+             VALUES (?1, ?2, 'm', 1, 'passed', '{}', '2026-01-01T00:00:00Z')",
+            params![run_id, task_id],
+        )
+        .unwrap();
+        let dup = conn.execute(
+            "INSERT INTO arena_results (run_id, task_id, model, attempt, status, verifier_output_json, created_at)
+             VALUES (?1, ?2, 'm', 1, 'failed', '{}', '2026-01-01T00:00:01Z')",
+            params![run_id, task_id],
+        );
+        assert!(dup.is_err());
+    }
+
+    #[tokio::test]
+    async fn context_ab_comparison_persists_runs_and_computes_deltas() {
+        let db = Arc::new(Mutex::new(test_db_with_ab()));
+        let (benchmark_id, task_one_prompt, task_two_prompt) = {
+            let conn = db.lock().unwrap();
+            let bid = benchmark_with_tasks(&conn);
+            let tasks = get_full_tasks(&conn, bid).unwrap();
+            let p1 = compose_prompt(&tasks[0]);
+            let p2 = compose_prompt(&tasks[1]);
+            conn.execute(
+                "INSERT INTO generated_artifacts (
+                    id, artifact_type, target_path, title, content, created_at
+                 ) VALUES (42, 'claude_md', 'CLAUDE.md', 'CLAUDE.md Optimization',
+                           'Always output exact numbers without extra prose.', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            (bid, p1, p2)
+        };
+
+        let provider = Arc::new(
+            MockArenaProvider::new()
+                // Baseline: model-a gets 1/2 (0.5), model-b gets 0/2 (0.0)
+                .with_model_default("model-a", "1")
+                .with_model_default("model-b", "wrong")
+                .with_delay(10)
+                .with_cost_per_request(0.02)
+                // With context: model-a gets 2/2 (1.0), model-b gets 1/2 (0.5)
+                .with_context_answer("model-a", &task_one_prompt, "1")
+                .with_context_answer("model-a", &task_two_prompt, "2")
+                .with_context_answer("model-b", &task_one_prompt, "1")
+                .with_context_answer("model-b", &task_two_prompt, "wrong")
+                .with_context_delay(25)
+                .with_context_cost_per_request(0.03),
+        );
+        let provider_trait: Arc<dyn ArenaProvider> = provider.clone();
+
+        let detail = run_ab_comparison(
+            db.clone(),
+            provider_trait,
+            &StartContextAbRequest {
+                benchmark_id,
+                models: vec!["model-a".to_string(), "model-b".to_string()],
+                artifact_id: Some(42),
+                optimized_context: None,
+                context_label: None,
+                attempts_per_task: Some(1),
+                concurrency: Some(2),
+                max_output_tokens: Some(128),
+                spend_limit_usd: Some(2.0),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(detail.status, "completed");
+        assert_eq!(detail.artifact_id, Some(42));
+        assert_eq!(
+            detail.artifact_title.as_deref(),
+            Some("CLAUDE.md Optimization")
+        );
+        assert_eq!(detail.baseline_run.spend_limit_usd, Some(1.0));
+        assert_eq!(detail.optimized_run.spend_limit_usd, Some(1.0));
+
+        // Verify baseline requests had no system_context and optimized requests received the artifact content.
+        let recorded = provider.recorded_requests();
+        assert_eq!(recorded.len(), 8);
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|r| r.system_context.is_none())
+                .count(),
+            4
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|r| r.system_context.as_deref()
+                    == Some("Always output exact numbers without extra prose."))
+                .count(),
+            4
+        );
+
+        // Overall deltas: baseline = 1/4 (0.25), optimized = 3/4 (0.75)
+        assert!((detail.baseline_pass_rate - 0.25).abs() < 1e-9);
+        assert!((detail.optimized_pass_rate - 0.75).abs() < 1e-9);
+        assert!((detail.pass_rate_delta - 0.50).abs() < 1e-9);
+        assert!((detail.baseline_cost_usd - 0.08).abs() < 1e-9);
+        assert!((detail.optimized_cost_usd - 0.12).abs() < 1e-9);
+        assert!((detail.cost_delta_usd - 0.04).abs() < 1e-9);
+
+        let model_a = detail.models.iter().find(|m| m.model == "model-a").unwrap();
+        assert!((model_a.baseline_pass_rate - 0.5).abs() < 1e-9);
+        assert!((model_a.optimized_pass_rate - 1.0).abs() < 1e-9);
+        assert!((model_a.pass_rate_delta - 0.5).abs() < 1e-9);
+        assert_eq!(model_a.baseline_median_latency_ms, Some(10.0));
+        assert_eq!(model_a.optimized_median_latency_ms, Some(25.0));
+        assert_eq!(model_a.latency_delta_ms, Some(15.0));
+        assert!((model_a.baseline_cost_usd - 0.04).abs() < 1e-9);
+        assert!((model_a.optimized_cost_usd - 0.06).abs() < 1e-9);
+        assert!((model_a.cost_delta_usd - 0.02).abs() < 1e-9);
+
+        let model_b = detail.models.iter().find(|m| m.model == "model-b").unwrap();
+        assert!((model_b.baseline_pass_rate - 0.0).abs() < 1e-9);
+        assert!((model_b.optimized_pass_rate - 0.5).abs() < 1e-9);
+        assert!((model_b.pass_rate_delta - 0.5).abs() < 1e-9);
+
+        // Matrix checks
+        assert_eq!(detail.matrix.len(), 4);
+        let task2_model_a = detail
+            .matrix
+            .iter()
+            .find(|c| c.task_title == "Task two" && c.model == "model-a")
+            .unwrap();
+        assert_eq!(task2_model_a.outcome, "improved");
+        assert!((task2_model_a.pass_rate_delta - 1.0).abs() < 1e-9);
+
+        let task1_model_a = detail
+            .matrix
+            .iter()
+            .find(|c| c.task_title == "Task one" && c.model == "model-a")
+            .unwrap();
+        assert_eq!(task1_model_a.outcome, "unchanged_pass");
+
+        let task2_model_b = detail
+            .matrix
+            .iter()
+            .find(|c| c.task_title == "Task two" && c.model == "model-b")
+            .unwrap();
+        assert_eq!(task2_model_b.outcome, "unchanged_fail");
+
+        // Verify persistence via list_ab_runs & direct SQL
+        let conn = db.lock().unwrap();
+        let summaries = list_ab_runs(&conn).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, detail.id);
+        assert!((summaries[0].pass_rate_delta - 0.50).abs() < 1e-9);
+        assert_eq!(summaries[0].latency_delta_ms, Some(15.0));
+        assert!((summaries[0].cost_delta_usd - 0.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn context_ab_validation_checks_inputs_and_missing_entities() {
+        let conn = test_db_with_ab();
+        let benchmark_id = benchmark_with_tasks(&conn);
+
+        // Missing both artifact_id and optimized_context -> BadRequest
+        let err = create_ab_run(
+            &conn,
+            &StartContextAbRequest {
+                benchmark_id,
+                models: vec!["model-a".to_string()],
+                artifact_id: None,
+                optimized_context: Some("   ".to_string()),
+                context_label: None,
+                attempts_per_task: None,
+                concurrency: None,
+                max_output_tokens: None,
+                spend_limit_usd: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AbRunError::BadRequest(_)));
+
+        // Missing benchmark -> NotFound
+        let err = create_ab_run(
+            &conn,
+            &StartContextAbRequest {
+                benchmark_id: 9999,
+                models: vec!["model-a".to_string()],
+                artifact_id: None,
+                optimized_context: Some("Use concise answers".to_string()),
+                context_label: None,
+                attempts_per_task: None,
+                concurrency: None,
+                max_output_tokens: None,
+                spend_limit_usd: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AbRunError::NotFound(_)));
+
+        // Missing artifact -> NotFound
+        let err = create_ab_run(
+            &conn,
+            &StartContextAbRequest {
+                benchmark_id,
+                models: vec!["model-a".to_string()],
+                artifact_id: Some(777),
+                optimized_context: None,
+                context_label: None,
+                attempts_per_task: None,
+                concurrency: None,
+                max_output_tokens: None,
+                spend_limit_usd: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AbRunError::NotFound(_)));
+
+        // Valid custom context with label succeeds
+        let created = create_ab_run(
+            &conn,
+            &StartContextAbRequest {
+                benchmark_id,
+                models: vec!["model-a".to_string()],
+                artifact_id: None,
+                optimized_context: Some("Always double check arithmetic.".to_string()),
+                context_label: Some("Custom hint".to_string()),
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(64),
+                spend_limit_usd: Some(0.5),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.response.status, "queued");
+        assert_eq!(
+            created.response.artifact_title.as_deref(),
+            Some("Custom hint")
+        );
+        assert_eq!(created.response.artifact_id, None);
     }
 }

@@ -106,14 +106,14 @@ pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
             src.detected,
             src.last_scanned_at,
             COUNT(s.id),
-            COALESCE(SUM(CASE WHEN s.project_id IS NOT NULL THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN s.started_at IS NULL OR s.started_at = '' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN {UNKNOWN_MODEL_SQL} THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN (s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens) = 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN s.tool_call_count = 0
+            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.project_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND (s.started_at IS NULL OR s.started_at = '') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND {UNKNOWN_MODEL_SQL} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND (s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens) = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.tool_call_count = 0
                               AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.session_id = s.id) THEN 1 ELSE 0 END), 0),
-            MIN(CASE WHEN s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END),
-            MAX(CASE WHEN s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END)
+            MIN(CASE WHEN s.id IS NOT NULL AND s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END),
+            MAX(CASE WHEN s.id IS NOT NULL AND s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END)
          FROM sources src
          LEFT JOIN sessions s ON s.source_name = src.name
          GROUP BY src.name
@@ -197,6 +197,7 @@ mod tests {
     fn reports_missing_metadata_and_incomplete_telemetry() {
         let conn = memory_db();
         conn.execute("INSERT INTO sources (name, root_path, detected, last_scanned_at) VALUES ('claude_code','/tmp/synthetic',1,'2026-07-01T10:00:00Z')", []).unwrap();
+        conn.execute("INSERT INTO sources (name, root_path, detected, last_scanned_at) VALUES ('pi','/tmp/synthetic-pi',0,NULL)", []).unwrap();
         conn.execute("INSERT INTO projects (id,name,root_path,created_at,updated_at) VALUES (1,'p','/tmp/synthetic/p','2026-01-01','2026-01-01')", []).unwrap();
         conn.execute(
             "INSERT INTO sessions (id, source_name, project_id, title, primary_model, started_at, input_tokens, output_tokens, tool_call_count) VALUES ('assoc','claude_code',1,'A','claude-opus-5-5','2026-07-01T10:00:00Z',100,20,1)",
@@ -233,8 +234,15 @@ mod tests {
         assert_eq!(q.parsing_failures, 1);
         assert_eq!(q.earliest_activity.as_deref(), Some("2026-07-01T10:00:00Z"));
         assert_eq!(q.latest_activity.as_deref(), Some("2026-07-02T10:00:00Z"));
-        assert_eq!(q.sources.len(), 1);
-        assert_eq!(q.sources[0].sessions, 3);
+        assert_eq!(q.sources.len(), 2);
+        let claude = q.sources.iter().find(|s| s.name == "claude_code").unwrap();
+        assert_eq!(claude.sessions, 3);
+        let pi = q.sources.iter().find(|s| s.name == "pi").unwrap();
+        assert_eq!(pi.sessions, 0);
+        assert_eq!(pi.missing_timestamps, 0);
+        assert_eq!(pi.unknown_models, 0);
+        assert_eq!(pi.sessions_missing_token_usage, 0);
+        assert_eq!(pi.sessions_missing_tool_telemetry, 0);
         assert_eq!(q.issues.len(), 1);
     }
 }

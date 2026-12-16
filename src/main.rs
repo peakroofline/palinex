@@ -5,6 +5,7 @@ mod benchmarks;
 mod config;
 mod database;
 mod date_range;
+mod demo_mode;
 mod discovery;
 mod environments;
 mod evolution;
@@ -39,6 +40,7 @@ USAGE:\n\
   palinex [OPTIONS]              Scan local data, start the local dashboard (127.0.0.1:8472), and open the browser\n\
   palinex scan [OPTIONS]         Run an incremental scan and exit\n\n\
 OPTIONS:\n\
+  --demo                         Seed a synthetic demo workspace in an isolated temp DB (skips local scan)\n\
   --port <PORT>                  Bind a specific loopback port (falls back to an OS-assigned port if busy)\n\
   --no-open                      Start the server without opening the browser\n\
   -h, --help                     Print this help and exit\n\
@@ -64,6 +66,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let scan_only = args.iter().any(|a| a == "scan");
+    let demo_flag = args.iter().any(|a| a == "--demo");
     let no_open = args.iter().any(|a| a == "--no-open");
     let port: u16 = args
         .windows(2)
@@ -78,25 +81,39 @@ async fn main() -> Result<()> {
         AppConfig::default()
     });
 
-    let db = Database::open_default()?;
+    let db = if demo_flag {
+        let demo_path = std::env::var("PALINEX_DB_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("palinex-demo.db"));
+        Database::open(&demo_path)?
+    } else {
+        Database::open_default()?
+    };
     println!("Database: {}", db.path.display());
 
     {
         let mut conn = db.conn.lock().unwrap();
-        let summary = run_full_scan(&mut conn, &config)?;
-        println!(
-            "Scan complete: {} source(s) detected, {} file(s) indexed, {} skipped, {} session(s), {} event(s).",
-            summary.sources_detected,
-            summary.files_scanned,
-            summary.files_skipped,
-            summary.sessions_indexed,
-            summary.events_indexed
-        );
-        if !summary.errors.is_empty() {
+        if demo_flag {
+            demo_mode::seed_demo_database(&mut conn)?;
+            println!("Demo mode active: synthetic workspace ready.");
+        } else {
+            let summary = run_full_scan(&mut conn, &config)?;
             println!(
-                "Warnings: {} file(s) skipped due to parse issues.",
-                summary.errors.len()
+                "Scan complete: {} source(s) detected, {} file(s) indexed, {} skipped, {} session(s), {} event(s).",
+                summary.sources_detected,
+                summary.files_scanned,
+                summary.files_skipped,
+                summary.sessions_indexed,
+                summary.events_indexed
             );
+            if !summary.errors.is_empty() {
+                println!(
+                    "Warnings: {} file(s) skipped due to parse issues.",
+                    summary.errors.len()
+                );
+            }
         }
     }
 

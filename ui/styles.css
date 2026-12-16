@@ -4072,3 +4072,67 @@ pre.mono {
   }
 }
 
+/* ===== Demo mode badge & Context A/B ===== */
+
+.demo-badge {
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.app.sidebar-collapsed .demo-badge {
+  display: none;
+}
+
+.ab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.ab-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ab-artifact-select {
+  flex: 1 1 280px;
+}
+
+.ab-history {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ab-result-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ab-delta {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ab-delta-pos {
+  color: var(--success);
+}
+
+.ab-delta-neg {
+  color: var(--danger);
+}
+

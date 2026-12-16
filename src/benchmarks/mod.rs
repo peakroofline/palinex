@@ -8,9 +8,20 @@
 //! - `leaderboard`: aggregation, workload-weighted pass rate, recommendations.
 //! - `api`: Axum sub-router (`routes()`).
 
+use anyhow::Result;
+use rusqlite::Connection;
+
 pub mod api;
 pub mod builder;
 pub mod leaderboard;
 pub mod runner;
 pub mod schema;
 pub mod verifiers;
+
+pub const CONTEXT_AB_MIGRATION: &str = include_str!("../../migrations/009_context_ab.sql");
+
+/// Apply the Context A/B Arena migration (`009_context_ab.sql`) idempotently.
+pub fn apply_ab_migration(conn: &Connection) -> Result<()> {
+    conn.execute_batch(CONTEXT_AB_MIGRATION)?;
+    Ok(())
+}

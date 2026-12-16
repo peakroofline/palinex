@@ -348,8 +348,17 @@ fn task_generation_schema(min_items: usize, max_items: usize) -> Value {
 fn benchmark_generation_system_prompt(schema: &Value) -> String {
     format!(
         "You design deterministic programming benchmark tasks for Palinex.\n\
-Each task must have a self-contained prompt, optional starter code, constraints, a deterministic verifier type and spec, and a reference solution.\n\
-Do not put the reference solution or hidden verification spec in the prompt. Verification types: exact_match, json_schema, json_compare, numeric_tolerance, text_transform, regex_match.\n\
+IMPORTANT: Palinex verifiers do NOT execute code—they evaluate the candidate model's literal string, JSON, or numeric response directly against verification_spec.\n\
+Rules for every task:\n\
+1. Make each task a concrete evaluation problem whose expected answer is a literal string, JSON object/array, number, or code snippet matching one of the 6 verification_type contracts:\n\
+   - \"json_compare\": reference_solution MUST be valid raw JSON (never Python/Rust source code). verification_spec MUST be {{\"expected\": <same JSON value>}}.\n\
+   - \"json_schema\": reference_solution MUST be valid raw JSON matching the schema. verification_spec MUST be a JSON Schema object (e.g. {{\"type\":\"object\",\"required\":[...],\"properties\":{{...}}}}).\n\
+   - \"exact_match\" or \"text_transform\": reference_solution is the exact expected output string. verification_spec MUST be {{\"expected\":\"...\",\"trim\":true}}.\n\
+   - \"numeric_tolerance\": reference_solution is a numeric string (e.g. \"42.5\"). verification_spec MUST be {{\"expected\":42.5,\"epsilon\":0.01}}.\n\
+   - \"regex_match\": reference_solution is a concrete code snippet or text matching all must_match patterns and avoiding must_not_match. verification_spec MUST be {{\"must_match\":[\"...\"],\"must_not_match\":[\"...\"]}}.\n\
+2. NEVER emit Python `def ...` or full source code as reference_solution when verification_type is \"json_compare\" or \"json_schema\".\n\
+3. starter_code may be empty or incomplete/broken starter text that MUST FAIL verification.\n\
+4. NEVER leak reference_solution verbatim inside prompt or starter_code.\n\
 Return only JSON matching this schema:\n{}",
         serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_string())
     )

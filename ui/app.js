@@ -367,6 +367,7 @@ function palinexApp() {
   let dataQualityReq = 0;
   let semanticJobTimer = null;
   let arenaPollTimer = null;
+  let abPollTimer = null;
   let hashHandler = null;
   let themeMql = null;
   let themeMqlHandler = null;
@@ -646,7 +647,7 @@ function palinexApp() {
     arenaCustomModel: "",
     arenaAttempts: 1,
     arenaConcurrency: 2,
-    arenaMaxTokens: 1024,
+    arenaMaxTokens: 2048,
     arenaSpendCap: 1,
     arenaRuns: [],
     arenaRunsLoading: false,
@@ -660,6 +661,13 @@ function palinexApp() {
     arenaCancelBusy: false,
     arenaInspect: null,
     arenaRunBenchmark: null,
+    abArtifacts: [],
+    abArtifactId: null,
+    abRuns: [],
+    abActiveRunId: null,
+    abDetail: null,
+    abStartBusy: false,
+    abStartError: "",
 
     leaderboardObjectiveOptions: [
       { key: "best_quality", label: "Highest quality" },
@@ -736,7 +744,7 @@ function palinexApp() {
         };
         if (themeMql.addEventListener) themeMql.addEventListener("change", themeMqlHandler);
       }
-      await Promise.all([this.loadStatus(), this.loadProjects()]);
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus()]);
       await this.applyRoute();
     },
 
@@ -753,6 +761,16 @@ function palinexApp() {
       if (paletteDebounce) clearTimeout(paletteDebounce);
       if (semanticJobTimer) clearInterval(semanticJobTimer);
       if (arenaPollTimer) clearInterval(arenaPollTimer);
+      if (abPollTimer) clearInterval(abPollTimer);
+    },
+
+    isDemoMode() {
+      return /(?:^|[\\/])palinex-demo\.db$/i.test(String(this.status?.db_path || ""));
+    },
+
+    fireworksModelReady() {
+      const m = String(this.semanticStatus?.model || "").trim();
+      return Boolean(this.semanticStatus?.fireworks_configured && m && m !== "unconfigured");
     },
 
     onGlobalKeydown(event) {
@@ -1357,9 +1375,13 @@ function palinexApp() {
         const tasks = [];
         if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
         if (this.benchTab === "create" && this.benchCreateMode === "session") tasks.push(this.loadBenchSessionOptions());
-        if (this.benchTab === "runs" || this.benchTab === "results") tasks.push(this.loadArenaRuns());
+        if (this.benchTab === "runs" || this.benchTab === "results") {
+          tasks.push(this.loadArenaRuns());
+          tasks.push(this.loadAbRuns());
+        }
         if (this.benchTab === "runs") {
           tasks.push(this.loadArenaModelsPool());
+          tasks.push(this.loadAbArtifacts());
           if (this.arenaActiveRunId) tasks.push(this.loadArenaRun(this.arenaActiveRunId, true));
         }
         const envParam = params.get("env");
@@ -3757,6 +3779,10 @@ function palinexApp() {
 
     async loadArenaModelsPool() {
       const pool = new Set(this.arenaAddedModels || []);
+      const configuredModel = String(this.semanticStatus?.model || "").trim();
+      if (configuredModel && configuredModel !== "unconfigured") {
+        pool.add(configuredModel);
+      }
       if (this.overview) {
         for (const m of (this.overview.top_models || [])) {
           if (m.model && !pool.has(m.model)) pool.add(m.model);
@@ -3902,6 +3928,140 @@ function palinexApp() {
 
     arenaFinishedRuns() {
       return (this.arenaRuns || []).filter((r) => ["completed", "cancelled", "failed"].includes(r.status));
+    },
+
+    async loadAbArtifacts() {
+      try {
+        const list = await fetchJson("/api/optimizer/artifacts?limit=50");
+        this.abArtifacts = Array.isArray(list) ? list : [];
+        if (!this.abArtifactId && this.abArtifacts.length > 0) {
+          this.abArtifactId = this.abArtifacts[0].id;
+        }
+      } catch {
+        this.abArtifacts = [];
+      }
+    },
+
+    async loadAbRuns() {
+      try {
+        const list = await fetchJson("/api/arena/ab-runs");
+        this.abRuns = Array.isArray(list) ? list : [];
+        if (!this.abActiveRunId && this.abRuns.length > 0) {
+          await this.loadAbRun(this.abRuns[0].id, false);
+        }
+      } catch {
+        this.abRuns = [];
+      }
+    },
+
+    async startContextAbRun() {
+      if (this.abStartBusy) return;
+      const models = this.selectedArenaModels();
+      if (!this.benchSelectedId) {
+        this.abStartError = "Select a benchmark first.";
+        return;
+      }
+      if (!models.length) {
+        this.abStartError = "Select at least one model.";
+        return;
+      }
+      if (!this.abArtifactId) {
+        this.abStartError = "Select an Optimizer artifact.";
+        return;
+      }
+      this.abStartBusy = true;
+      this.abStartError = "";
+      try {
+        const body = {
+          benchmark_id: Number(this.benchSelectedId),
+          models,
+          artifact_id: Number(this.abArtifactId),
+          attempts_per_task: Number(this.arenaAttempts) || 1,
+          concurrency: Number(this.arenaConcurrency) || 2,
+          max_output_tokens: Number(this.arenaMaxTokens) || 1024,
+          spend_limit_usd: Number(this.arenaSpendCap) > 0 ? Number(this.arenaSpendCap) : null,
+        };
+        const data = await fetchJson("/api/arena/ab-runs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        this.abActiveRunId = data.id;
+        await this.loadAbRuns();
+        await this.loadAbRun(data.id, true);
+      } catch (err) {
+        this.abStartError = err.message;
+      } finally {
+        this.abStartBusy = false;
+      }
+    },
+
+    async loadAbRun(id, startPolling = false) {
+      if (!id) return;
+      this.abActiveRunId = Number(id);
+      try {
+        const detail = await fetchJson("/api/arena/ab-runs/" + encodeURIComponent(id));
+        this.abDetail = detail;
+        if (startPolling && ["queued", "running"].includes(detail.status)) {
+          this.pollAbRun();
+        } else if (!["queued", "running"].includes(detail.status) && abPollTimer) {
+          clearInterval(abPollTimer);
+          abPollTimer = null;
+        }
+      } catch {
+        this.abDetail = null;
+      }
+    },
+
+    pollAbRun() {
+      if (abPollTimer) clearInterval(abPollTimer);
+      abPollTimer = setInterval(async () => {
+        const id = this.abActiveRunId;
+        if (!id) {
+          clearInterval(abPollTimer);
+          abPollTimer = null;
+          return;
+        }
+        try {
+          const detail = await fetchJson("/api/arena/ab-runs/" + encodeURIComponent(id));
+          this.abDetail = detail;
+          if (!["queued", "running"].includes(detail.status)) {
+            clearInterval(abPollTimer);
+            abPollTimer = null;
+            await this.loadAbRuns();
+          }
+        } catch {
+          clearInterval(abPollTimer);
+          abPollTimer = null;
+        }
+      }, 1000);
+    },
+
+    abDeltaClass(delta) {
+      const val = Number(delta || 0);
+      if (val > 0.0001) return "ab-delta-pos";
+      if (val < -0.0001) return "ab-delta-neg";
+      return "";
+    },
+
+    formatDeltaPct(delta) {
+      const pts = Math.round(Number(delta || 0) * 100);
+      if (pts > 0) return "+" + pts + " pp";
+      if (pts < 0) return pts + " pp";
+      return "0 pp";
+    },
+
+    formatDeltaMs(delta) {
+      if (delta === null || delta === undefined) return "—";
+      const ms = Math.round(Number(delta));
+      if (ms > 0) return "+" + ms + " ms";
+      return ms + " ms";
+    },
+
+    formatDeltaUsd(delta) {
+      const val = Number(delta || 0);
+      const sign = val > 0 ? "+" : val < 0 ? "-" : "";
+      return sign + this.fmtUsd(Math.abs(val));
     },
 
     arenaMatrixCell(taskId, model) {

@@ -1,0 +1,1987 @@
+//! Synthetic, zero-PII demo database seeder for Palinex.
+//!
+//! Populates a self-contained, judge-ready workspace inside a single SQLite
+//! transaction when the database has zero sessions:
+//! - 3 synthetic projects (`acme-api`, `py-billing`, `web-console`)
+//! - 42 synthetic sessions across 6 sources over the last 120 days, with a
+//!   source-mix shift toward `claude_code` demonstrating Simpson's paradox in
+//!   tool calls per session
+//! - Repeated file reads, recurring tool errors, fail->pass test transitions,
+//!   and populated `event_metadata` / `session_intervention_metrics`
+//! - 1 pre-generated `generated_artifacts` draft (`AGENTS.md` for `acme-api`)
+//! - 2 validated benchmarks (3 NL-synthetic Python/JSON tasks + 2 session-derived
+//!   Rust tasks)
+//! - 1 completed 3-model `arena_runs` + 9 `arena_results` rows
+//! - 2 `environments` rows (`ready` and `candidate`)
+//!
+//! Integration note: add `mod demo_mode;` in `src/main.rs` and call
+//! `crate::demo_mode::seed_demo_database(&mut conn)?` when demo mode is enabled.
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{Duration, NaiveDate, Utc};
+use rusqlite::{params, Connection, Transaction};
+use serde_json::json;
+
+use crate::adapters::ParsedEvent;
+use crate::benchmarks::verifiers::{validate_task_parts, verify};
+use crate::environments::discovery::CandidateSpec;
+use crate::environments::{
+    ChecklistItem, ChecklistStatus, ReadinessSummary, ORIGIN_DERIVED, ORIGIN_RECONSTRUCTED,
+    REQUIRED_RECONSTRUCTION_ITEMS,
+};
+use crate::optimizer::apply::unified_diff;
+use crate::optimizer::context::select_project_evidence;
+use crate::optimizer::{
+    empty_redaction_report, estimate_tokens, resolve_project, ArtifactEvidenceDocument,
+    EvidenceBundle, GenerationInfo, OPTIMIZER_PROMPT_VERSION, OPTIMIZER_SCHEMA_VERSION,
+};
+use crate::pricing;
+use crate::provenance::write_session_provenance;
+
+const DEMO_BASE_COMMIT: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+
+const MODELS_ARENA: [&str; 3] = [
+    "accounts/fireworks/models/deepseek-v3p1",
+    "accounts/fireworks/models/qwen3-coder-480b-a35b-instruct",
+    "accounts/fireworks/models/llama-v3p3-70b-instruct",
+];
+
+#[derive(Clone, Copy)]
+enum ProjectKind {
+    AcmeApi,
+    PyBilling,
+    WebConsole,
+}
+
+#[derive(Clone, Copy)]
+enum SessionScenario {
+    ReadAndEditError,
+    FailToPassTest,
+    HumanCorrection,
+    StandardWork,
+}
+
+struct SessionSpec {
+    id: &'static str,
+    source_name: &'static str,
+    project: ProjectKind,
+    title: &'static str,
+    model: &'static str,
+    days_ago: i64,
+    hour: u32,
+    tool_call_count: i64,
+    scenario: SessionScenario,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+}
+
+struct TaskSeed {
+    title: &'static str,
+    category: &'static str,
+    difficulty: &'static str,
+    origin: &'static str,
+    source_session_id: Option<&'static str>,
+    prompt: &'static str,
+    starter_code: Option<&'static str>,
+    constraints: Vec<&'static str>,
+    verification_type: &'static str,
+    verification_spec_json: &'static str,
+    reference_solution: &'static str,
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{}\")", table))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}",
+            table, column, ddl
+        ))
+        .with_context(|| format!("failed to add column {table}.{column}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_runtime_columns(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "sessions", "project_provenance", "TEXT")?;
+    ensure_column(
+        conn,
+        "sessions",
+        "project_confidence",
+        "REAL NOT NULL DEFAULT 0.0",
+    )?;
+    ensure_column(conn, "model_usage", "pricing_source", "TEXT")?;
+    ensure_column(conn, "model_usage", "pricing_version", "TEXT")?;
+    ensure_column(conn, "model_usage", "pricing_status", "TEXT")?;
+    ensure_column(
+        conn,
+        "model_usage",
+        "pricing_coverage",
+        "REAL NOT NULL DEFAULT 1.0",
+    )?;
+    Ok(())
+}
+
+fn ts_at(today: NaiveDate, days_ago: i64, hour: u32, minute: u32, second: u32) -> String {
+    let day = today - Duration::days(days_ago);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        day.format("%Y-%m-%d"),
+        hour % 24,
+        minute % 60,
+        second % 60
+    )
+}
+
+fn day_at(today: NaiveDate, days_ago: i64) -> String {
+    (today - Duration::days(days_ago))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn build_session_specs() -> Vec<SessionSpec> {
+    let mut specs = Vec::with_capacity(42);
+
+    // -----------------------------------------------------------------------
+    // Recent window (days_ago 1..=28, 20 sessions): heavy shift to claude_code
+    // 11 claude_code @ 19 tool calls = 209
+    //  3 gemini_cli  @  5 tool calls = 15
+    //  3 opencode    @  7 tool calls = 21
+    //  1 antigravity @  5 tool calls = 5
+    //  1 cursor      @  5 tool calls = 5
+    //  1 codex_cli   @  7 tool calls = 7
+    // Total: 20 sessions, 262 tool calls => 13.10 tool calls/session
+    // -----------------------------------------------------------------------
+    let recent_claude: [(&str, ProjectKind, &str, i64, SessionScenario); 11] = [
+        (
+            "demo:claude_code:01",
+            ProjectKind::AcmeApi,
+            "Fix retry delay clamp and verify client tests",
+            2,
+            SessionScenario::FailToPassTest,
+        ),
+        (
+            "demo:claude_code:02",
+            ProjectKind::AcmeApi,
+            "Audit backoff jitter in API client",
+            4,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:claude_code:03",
+            ProjectKind::PyBilling,
+            "Fix JWT leeway validation in billing auth",
+            6,
+            SessionScenario::FailToPassTest,
+        ),
+        (
+            "demo:claude_code:04",
+            ProjectKind::AcmeApi,
+            "Refactor bearer header parser with unit tests",
+            8,
+            SessionScenario::HumanCorrection,
+        ),
+        (
+            "demo:claude_code:05",
+            ProjectKind::PyBilling,
+            "Investigate duplicate invoice webhook handling",
+            10,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:claude_code:06",
+            ProjectKind::AcmeApi,
+            "Patch circuit-breaker error propagation",
+            12,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:claude_code:07",
+            ProjectKind::WebConsole,
+            "Polish live arena comparison table sorting",
+            14,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:claude_code:08",
+            ProjectKind::AcmeApi,
+            "Harden timeout handling in acme-api client",
+            17,
+            SessionScenario::FailToPassTest,
+        ),
+        (
+            "demo:claude_code:09",
+            ProjectKind::PyBilling,
+            "Add currency normalization for settlement batch",
+            20,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:claude_code:10",
+            ProjectKind::WebConsole,
+            "Update environment readiness badge colors",
+            23,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:claude_code:11",
+            ProjectKind::AcmeApi,
+            "Trace connection pool exhaustion in client",
+            26,
+            SessionScenario::HumanCorrection,
+        ),
+    ];
+    for (idx, (id, project, title, days_ago, scenario)) in recent_claude.into_iter().enumerate() {
+        specs.push(SessionSpec {
+            id,
+            source_name: "claude_code",
+            project,
+            title,
+            model: if idx % 3 == 0 {
+                "claude-opus-4-5"
+            } else {
+                "claude-sonnet-4-5"
+            },
+            days_ago,
+            hour: 9 + (idx as u32 % 8),
+            tool_call_count: 19,
+            scenario,
+            input_tokens: 18_500 + (idx as i64) * 1_100,
+            output_tokens: 3_200 + (idx as i64) * 240,
+            cache_read_tokens: 42_000 + (idx as i64) * 1_500,
+            cache_write_tokens: 4_800,
+        });
+    }
+
+    type SessionTuple<'a> = (
+        &'a str,
+        &'a str,
+        ProjectKind,
+        &'a str,
+        &'a str,
+        i64,
+        i64,
+        SessionScenario,
+    );
+
+    let recent_other: [SessionTuple<'_>; 9] = [
+        (
+            "demo:gemini_cli:01",
+            "gemini_cli",
+            ProjectKind::WebConsole,
+            "Inspect bundle splitting for dashboard charts",
+            "gemini-2.5-pro",
+            3,
+            5,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:gemini_cli:02",
+            "gemini_cli",
+            ProjectKind::PyBilling,
+            "Check JWT signature verification edge cases",
+            "gemini-2.5-pro",
+            11,
+            5,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:gemini_cli:03",
+            "gemini_cli",
+            ProjectKind::AcmeApi,
+            "Review rate-limit header parsing in client",
+            "gemini-2.5-pro",
+            22,
+            5,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:opencode:01",
+            "opencode",
+            ProjectKind::AcmeApi,
+            "Add structured error codes for API retries",
+            "deepseek-v3p1",
+            5,
+            7,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:opencode:02",
+            "opencode",
+            ProjectKind::PyBilling,
+            "Verify ledger rounding on multi-line invoices",
+            "deepseek-v3p1",
+            15,
+            7,
+            SessionScenario::FailToPassTest,
+        ),
+        (
+            "demo:opencode:03",
+            "opencode",
+            ProjectKind::WebConsole,
+            "Fix keyboard focus ring in artifact diff modal",
+            "deepseek-v3p1",
+            25,
+            7,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:antigravity:01",
+            "antigravity",
+            ProjectKind::WebConsole,
+            "Update telemetry coverage tooltip wording",
+            "gemini-3-pro",
+            7,
+            5,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:cursor:01",
+            "cursor",
+            ProjectKind::PyBilling,
+            "Add mypy type hints to billing export",
+            "claude-sonnet-4-5",
+            16,
+            5,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:codex_cli:01",
+            "codex_cli",
+            ProjectKind::AcmeApi,
+            "Benchmark JSON serialization throughput",
+            "gpt-5",
+            24,
+            7,
+            SessionScenario::StandardWork,
+        ),
+    ];
+    for (idx, (id, source, project, title, model, days_ago, tool_calls, scenario)) in
+        recent_other.into_iter().enumerate()
+    {
+        specs.push(SessionSpec {
+            id,
+            source_name: source,
+            project,
+            title,
+            model,
+            days_ago,
+            hour: 13 + (idx as u32 % 6),
+            tool_call_count: tool_calls,
+            scenario,
+            input_tokens: 9_200 + (idx as i64) * 650,
+            output_tokens: 1_900 + (idx as i64) * 180,
+            cache_read_tokens: 6_400,
+            cache_write_tokens: 900,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Earlier comparison window (days_ago 46..=58, 20 sessions):
+    //  3 claude_code @ 24 tool calls = 72
+    //  6 gemini_cli  @  6 tool calls = 36
+    //  4 opencode    @  8 tool calls = 32
+    //  3 antigravity @  6 tool calls = 18
+    //  2 cursor      @  6 tool calls = 12
+    //  2 codex_cli   @  8 tool calls = 16
+    // Total: 20 sessions, 186 tool calls => 9.30 tool calls/session
+    // Aggregate rises 9.30 -> 13.10 (+40.9%), while every source drops!
+    // Also falls cleanly outside the recent 45-day window.
+    // -----------------------------------------------------------------------
+    let earlier_specs: [SessionTuple<'_>; 20] = [
+        (
+            "demo:claude_code:12",
+            "claude_code",
+            ProjectKind::AcmeApi,
+            "Initial retry middleware scaffolding",
+            "claude-sonnet-4-5",
+            47,
+            24,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:claude_code:13",
+            "claude_code",
+            ProjectKind::PyBilling,
+            "Implement JWT token refresh endpoint",
+            "claude-sonnet-4-5",
+            51,
+            24,
+            SessionScenario::FailToPassTest,
+        ),
+        (
+            "demo:claude_code:14",
+            "claude_code",
+            ProjectKind::AcmeApi,
+            "Add integration test harness for API client",
+            "claude-opus-4-5",
+            56,
+            24,
+            SessionScenario::HumanCorrection,
+        ),
+        (
+            "demo:gemini_cli:04",
+            "gemini_cli",
+            ProjectKind::PyBilling,
+            "Inspect invoice tax line rounding",
+            "gemini-2.5-pro",
+            46,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:gemini_cli:05",
+            "gemini_cli",
+            ProjectKind::AcmeApi,
+            "Trace request ID header propagation",
+            "gemini-2.5-pro",
+            48,
+            6,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:gemini_cli:06",
+            "gemini_cli",
+            ProjectKind::PyBilling,
+            "Add CLI flag for dry-run billing export",
+            "gemini-2.5-pro",
+            50,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:gemini_cli:07",
+            "gemini_cli",
+            ProjectKind::AcmeApi,
+            "Document client timeout defaults",
+            "gemini-2.5-pro",
+            53,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:gemini_cli:08",
+            "gemini_cli",
+            ProjectKind::PyBilling,
+            "Verify webhook HMAC signature check",
+            "gemini-2.5-pro",
+            55,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:gemini_cli:09",
+            "gemini_cli",
+            ProjectKind::AcmeApi,
+            "Clean up unused client error variants",
+            "gemini-2.5-pro",
+            58,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:opencode:04",
+            "opencode",
+            ProjectKind::AcmeApi,
+            "Add reqwest timeout config builder",
+            "deepseek-v3p1",
+            47,
+            8,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:opencode:05",
+            "opencode",
+            ProjectKind::PyBilling,
+            "Refactor py-billing token claims parser",
+            "deepseek-v3p1",
+            50,
+            8,
+            SessionScenario::ReadAndEditError,
+        ),
+        (
+            "demo:opencode:06",
+            "opencode",
+            ProjectKind::AcmeApi,
+            "Add client metrics counter for retries",
+            "deepseek-v3p1",
+            54,
+            8,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:opencode:07",
+            "opencode",
+            ProjectKind::PyBilling,
+            "Fix zero-amount invoice edge case",
+            "deepseek-v3p1",
+            57,
+            8,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:antigravity:02",
+            "antigravity",
+            ProjectKind::AcmeApi,
+            "Draft OpenAPI client retry specification",
+            "gemini-3-pro",
+            49,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:antigravity:03",
+            "antigravity",
+            ProjectKind::PyBilling,
+            "Review billing state machine transitions",
+            "gemini-3-pro",
+            52,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:antigravity:04",
+            "antigravity",
+            ProjectKind::AcmeApi,
+            "Inspect client backoff constants",
+            "gemini-3-pro",
+            56,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:cursor:02",
+            "cursor",
+            ProjectKind::PyBilling,
+            "Format billing module docstrings",
+            "claude-sonnet-4-5",
+            48,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:cursor:03",
+            "cursor",
+            ProjectKind::AcmeApi,
+            "Add unit test for empty auth header",
+            "claude-sonnet-4-5",
+            54,
+            6,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:codex_cli:02",
+            "codex_cli",
+            ProjectKind::AcmeApi,
+            "Implement exponential backoff helper",
+            "gpt-5",
+            51,
+            8,
+            SessionScenario::StandardWork,
+        ),
+        (
+            "demo:codex_cli:03",
+            "codex_cli",
+            ProjectKind::PyBilling,
+            "Add pytest fixture for synthetic invoices",
+            "gpt-5",
+            57,
+            8,
+            SessionScenario::StandardWork,
+        ),
+    ];
+    for (idx, (id, source, project, title, model, days_ago, tool_calls, scenario)) in
+        earlier_specs.into_iter().enumerate()
+    {
+        specs.push(SessionSpec {
+            id,
+            source_name: source,
+            project,
+            title,
+            model,
+            days_ago,
+            hour: 10 + (idx as u32 % 8),
+            tool_call_count: tool_calls,
+            scenario,
+            input_tokens: 10_400 + (idx as i64) * 550,
+            output_tokens: 2_100 + (idx as i64) * 140,
+            cache_read_tokens: 12_000,
+            cache_write_tokens: 1_200,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Historical tail (days_ago 84..=116, 2 sessions) so telemetry spans ~120d
+    // and `web-console` exhibits a >60d returning-project gap.
+    // -----------------------------------------------------------------------
+    specs.push(SessionSpec {
+        id: "demo:opencode:08",
+        source_name: "opencode",
+        project: ProjectKind::WebConsole,
+        title: "Bootstrap web-console workspace layout",
+        model: "deepseek-v3p1",
+        days_ago: 116,
+        hour: 11,
+        tool_call_count: 8,
+        scenario: SessionScenario::StandardWork,
+        input_tokens: 11_000,
+        output_tokens: 2_400,
+        cache_read_tokens: 4_000,
+        cache_write_tokens: 800,
+    });
+    specs.push(SessionSpec {
+        id: "demo:claude_code:15",
+        source_name: "claude_code",
+        project: ProjectKind::AcmeApi,
+        title: "Initialize acme-api client transport crate",
+        model: "claude-sonnet-4-5",
+        days_ago: 84,
+        hour: 15,
+        tool_call_count: 14,
+        scenario: SessionScenario::ReadAndEditError,
+        input_tokens: 15_200,
+        output_tokens: 2_900,
+        cache_read_tokens: 18_000,
+        cache_write_tokens: 2_200,
+    });
+
+    specs
+}
+
+fn project_paths(project: ProjectKind) -> (&'static str, &'static str, &'static str, &'static str) {
+    match project {
+        ProjectKind::AcmeApi => (
+            "/demo/acme-api",
+            "/demo/acme-api/src/api/client.rs",
+            "cargo test",
+            "test result: ok. 14 passed; 0 failed",
+        ),
+        ProjectKind::PyBilling => (
+            "/demo/py-billing",
+            "/demo/py-billing/src/auth/jwt.py",
+            "pytest -q",
+            "4 passed in 0.18s",
+        ),
+        ProjectKind::WebConsole => (
+            "/demo/web-console",
+            "/demo/web-console/src/components/ArenaTable.tsx",
+            "npm test",
+            "Test Suites: 3 passed, 3 total",
+        ),
+    }
+}
+
+type GeneratedSessionEvents = (Vec<ParsedEvent>, Vec<(i64, String, bool, String)>, i64, i64);
+
+fn generate_events_for_session(spec: &SessionSpec, today: NaiveDate) -> GeneratedSessionEvents {
+    let (root_path, primary_file, test_cmd, pass_output) = project_paths(spec.project);
+    let mut events = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut seq = 1i64;
+    let mut minute = 0u32;
+
+    let mut next_ts = || {
+        let s = ts_at(
+            today,
+            spec.days_ago,
+            spec.hour,
+            minute % 60,
+            (minute * 7) % 60,
+        );
+        minute += 1;
+        s
+    };
+
+    // Initial human prompt
+    let user_prompt = match spec.scenario {
+        SessionScenario::FailToPassTest => format!(
+            "Investigate the failing {} suite in {}, fix the underlying bug in {}, and verify all tests pass.",
+            test_cmd, root_path, primary_file
+        ),
+        SessionScenario::ReadAndEditError => format!(
+            "Inspect {} and update the error handling path without breaking existing callers.",
+            primary_file
+        ),
+        SessionScenario::HumanCorrection => format!(
+            "Update {} to keep helper functions pure and add focused unit test coverage.",
+            primary_file
+        ),
+        SessionScenario::StandardWork => format!(
+            "Review {} for {} and apply the requested incremental improvement.",
+            primary_file, spec.title
+        ),
+    };
+    let mut user_ev = ParsedEvent::new(seq, "user", "message", user_prompt);
+    user_ev.timestamp = Some(next_ts());
+    events.push(user_ev);
+    seq += 1;
+
+    let mut correction_signals = 0i64;
+    let mut error_signals = 0i64;
+
+    let total_calls = spec.tool_call_count.max(1);
+    for idx in 0..total_calls {
+        let ts_use = next_ts();
+        let ts_res = next_ts();
+        let (tool_name, tool_content, is_err, result_content) = match spec.scenario {
+            SessionScenario::FailToPassTest => {
+                if idx == 0 {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Read 120 lines from {primary_file}"),
+                    )
+                } else if idx == 1 {
+                    (
+                        "Bash",
+                        json!({ "command": test_cmd }).to_string(),
+                        true,
+                        format!(
+                            "test_failure: AssertionError in {primary_file} — expected clamped delay, test failed"
+                        ),
+                    )
+                } else if idx == 2 {
+                    (
+                        "Edit",
+                        json!({ "file_path": primary_file, "old_string": "delay.max(MAX)", "new_string": "delay.clamp(MIN, MAX)" }).to_string(),
+                        true,
+                        format!(
+                            "string-not-found: target snippet not found in {primary_file}; re-read surrounding lines"
+                        ),
+                    )
+                } else if idx == 3 {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Read lines 40..95 from {primary_file}"),
+                    )
+                } else if idx == 4 {
+                    (
+                        "Edit",
+                        json!({ "file_path": primary_file, "old_string": "delay_ms.max(MAX_DELAY_MS)", "new_string": "delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS)" }).to_string(),
+                        false,
+                        format!("Updated {primary_file}"),
+                    )
+                } else if idx == total_calls - 1 {
+                    (
+                        "Bash",
+                        json!({ "command": test_cmd }).to_string(),
+                        false,
+                        pass_output.to_string(),
+                    )
+                } else {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Verified callers in {primary_file}"),
+                    )
+                }
+            }
+            SessionScenario::ReadAndEditError => {
+                if idx % 4 == 0 {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Read 90 lines from {primary_file}"),
+                    )
+                } else if idx == 1 {
+                    (
+                        "Edit",
+                        json!({ "file_path": primary_file, "old_string": "legacy_token", "new_string": "validated_token" }).to_string(),
+                        true,
+                        format!(
+                            "string-not-found: target snippet not present in {primary_file}"
+                        ),
+                    )
+                } else if idx == total_calls - 1 {
+                    (
+                        "Bash",
+                        json!({ "command": test_cmd }).to_string(),
+                        false,
+                        pass_output.to_string(),
+                    )
+                } else {
+                    (
+                        "Grep",
+                        json!({ "pattern": "parse_", "path": root_path }).to_string(),
+                        false,
+                        "Matched 3 call sites".to_string(),
+                    )
+                }
+            }
+            SessionScenario::HumanCorrection => {
+                if idx == 0 {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Read 110 lines from {primary_file}"),
+                    )
+                } else if idx == 1 {
+                    (
+                        "Edit",
+                        json!({ "file_path": primary_file, "old_string": "retry_step", "new_string": "retry_backoff" }).to_string(),
+                        true,
+                        format!("string-not-found: target snippet missing in {primary_file}"),
+                    )
+                } else if idx == total_calls - 1 {
+                    (
+                        "Bash",
+                        json!({ "command": test_cmd }).to_string(),
+                        false,
+                        pass_output.to_string(),
+                    )
+                } else {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Checked signatures in {primary_file}"),
+                    )
+                }
+            }
+            SessionScenario::StandardWork => {
+                if idx == 0 {
+                    (
+                        "Read",
+                        json!({ "file_path": primary_file }).to_string(),
+                        false,
+                        format!("Read 80 lines from {primary_file}"),
+                    )
+                } else if idx == total_calls - 1 {
+                    (
+                        "Bash",
+                        json!({ "command": test_cmd }).to_string(),
+                        false,
+                        pass_output.to_string(),
+                    )
+                } else if idx % 3 == 1 {
+                    (
+                        "Grep",
+                        json!({ "pattern": "export|pub fn|def ", "path": root_path }).to_string(),
+                        false,
+                        "Matched 5 symbols".to_string(),
+                    )
+                } else {
+                    (
+                        "Edit",
+                        json!({ "file_path": primary_file, "old_string": "todo!()", "new_string": "handled" }).to_string(),
+                        false,
+                        format!("Applied targeted edit to {primary_file}"),
+                    )
+                }
+            }
+        };
+
+        if is_err {
+            error_signals += 1;
+        }
+
+        let use_seq = seq;
+        let mut use_ev = ParsedEvent::new(use_seq, "assistant", "tool_use", tool_content);
+        use_ev.timestamp = Some(ts_use.clone());
+        use_ev.model = Some(spec.model.to_string());
+        use_ev.tool_name = Some(tool_name.to_string());
+        use_ev.is_error = is_err;
+        events.push(use_ev);
+        seq += 1;
+
+        let mut res_ev = ParsedEvent::new(seq, "tool", "tool_result", result_content);
+        res_ev.timestamp = Some(ts_res);
+        res_ev.tool_name = Some(tool_name.to_string());
+        res_ev.is_error = is_err;
+        events.push(res_ev);
+        seq += 1;
+
+        tool_calls.push((use_seq, tool_name.to_string(), is_err, ts_use));
+
+        if matches!(spec.scenario, SessionScenario::HumanCorrection) && idx == 1 {
+            correction_signals += 1;
+            let mut corr_ev = ParsedEvent::new(
+                seq,
+                "user",
+                "message",
+                "No, keep the clamp helper pure and avoid adding new external dependencies.",
+            );
+            corr_ev.timestamp = Some(next_ts());
+            events.push(corr_ev);
+            seq += 1;
+        }
+    }
+
+    let mut summary_ev = ParsedEvent::new(
+        seq,
+        "assistant",
+        "message",
+        format!(
+            "Completed `{}` on {} ({} tool calls, verification passed).",
+            spec.title, root_path, spec.tool_call_count
+        ),
+    );
+    summary_ev.timestamp = Some(next_ts());
+    summary_ev.model = Some(spec.model.to_string());
+    summary_ev.input_tokens = spec.input_tokens;
+    summary_ev.output_tokens = spec.output_tokens;
+    summary_ev.cache_read_tokens = spec.cache_read_tokens;
+    summary_ev.cache_write_tokens = spec.cache_write_tokens;
+    events.push(summary_ev);
+
+    (events, tool_calls, correction_signals, error_signals)
+}
+
+fn insert_benchmark_task(
+    tx: &Transaction<'_>,
+    benchmark_id: i64,
+    task: &TaskSeed,
+    now: &str,
+) -> Result<i64> {
+    let report = validate_task_parts(
+        task.prompt,
+        task.starter_code,
+        task.verification_type,
+        task.verification_spec_json,
+        Some(task.reference_solution),
+    );
+    if !report.passed {
+        return Err(anyhow!(
+            "demo benchmark task '{}' failed validation gate: {:?}",
+            task.title,
+            report.errors
+        ));
+    }
+    let constraints_json = serde_json::to_string(&task.constraints)?;
+    let validation_report_json = serde_json::to_string(&report)?;
+    tx.execute(
+        "INSERT INTO benchmark_tasks (
+            benchmark_id, title, category, difficulty, origin, source_session_id,
+            prompt, starter_code, constraints_json, verification_type,
+            verification_spec_json, reference_solution, validation_status,
+            validation_report_json, created_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'validated',?13,?14)",
+        params![
+            benchmark_id,
+            task.title,
+            task.category,
+            task.difficulty,
+            task.origin,
+            task.source_session_id,
+            task.prompt,
+            task.starter_code,
+            constraints_json,
+            task.verification_type,
+            task.verification_spec_json,
+            task.reference_solution,
+            validation_report_json,
+            now
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn seed_optimizer_draft(tx: &Transaction<'_>, acme_id: i64, now: &str) -> Result<()> {
+    let project = resolve_project(tx, acme_id)?;
+    let bundle: EvidenceBundle = select_project_evidence(tx, &project)?;
+    let target_path = "AGENTS.md";
+    let title = "AGENTS.md (acme-api)";
+
+    let first_id = bundle
+        .items
+        .first()
+        .map(|i| i.evidence_id.as_str())
+        .unwrap_or("E1");
+    let second_id = bundle
+        .items
+        .get(1)
+        .map(|i| i.evidence_id.as_str())
+        .unwrap_or(first_id);
+    let third_id = bundle
+        .items
+        .get(2)
+        .map(|i| i.evidence_id.as_str())
+        .unwrap_or(first_id);
+
+    let mut content = format!(
+        "# AGENTS.md — acme-api\n\n\
+         Evidence-backed repository instructions derived from {} synthetic sessions.\n\n\
+         ## Instructions\n\
+         - Read `src/api/client.rs` in full before issuing targeted `Edit` patches so string replacements match exact context [evidence: {first_id}]\n\
+         - Run `cargo test` after editing retry or header-parsing logic to verify fail-to-pass behavior [evidence: {second_id}]\n\
+         - Keep retry delay helpers pure (`Ord::clamp`) without introducing new dependencies [evidence: {third_id}]\n\n\
+         ## Evidence Summary\n",
+        bundle.counts.sessions_scoped
+    );
+    for item in bundle.items.iter().take(6) {
+        content.push_str(&format!(
+            "- {} [{}] count={}, sessions={}: {}\n",
+            item.evidence_id, item.kind, item.count, item.distinct_sessions, item.summary
+        ));
+    }
+
+    let diff_text = unified_diff(None, &content, target_path);
+    let token_estimate = estimate_tokens(content.chars().count()) as i64;
+    let doc = ArtifactEvidenceDocument {
+        evidence: bundle.clone(),
+        redaction: empty_redaction_report(),
+        generation: GenerationInfo {
+            mode: "demo".to_string(),
+            model: "deterministic-demo".to_string(),
+            cache_hit: false,
+            token_budget: "standard".to_string(),
+            max_tokens: 1500,
+            prompt_version: OPTIMIZER_PROMPT_VERSION.to_string(),
+            schema_version: OPTIMIZER_SCHEMA_VERSION.to_string(),
+            cache_key: "demo:acme-api:agents_md".to_string(),
+            fallback_reason: None,
+        },
+    };
+    let evidence_json = serde_json::to_string(&doc)?;
+
+    tx.execute(
+        "INSERT INTO generated_artifacts (
+            project_id, artifact_type, target_path, title, content, previous_content,
+            diff_text, token_estimate, evidence_json, status, created_at, applied_at
+         ) VALUES (?1, 'agents_md', ?2, ?3, ?4, NULL, ?5, ?6, ?7, 'draft', ?8, NULL)",
+        params![
+            acme_id,
+            target_path,
+            title,
+            content,
+            diff_text,
+            token_estimate,
+            evidence_json,
+            now
+        ],
+    )?;
+    let artifact_id = tx.last_insert_rowid();
+
+    tx.execute(
+        "INSERT INTO artifact_evidence_links
+            (artifact_id, project_id, session_id, event_id, evidence_kind, evidence_id, created_at)
+         VALUES (?1, ?2, NULL, NULL, 'project', NULL, ?3)",
+        params![artifact_id, acme_id, now],
+    )?;
+    for item in &bundle.items {
+        for sid in item.session_ids.iter().take(4) {
+            tx.execute(
+                "INSERT INTO artifact_evidence_links
+                    (artifact_id, project_id, session_id, event_id, evidence_kind, evidence_id, created_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)",
+                params![artifact_id, acme_id, sid, item.kind, item.evidence_id, now],
+            )?;
+        }
+        for eid in item.event_ids.iter().take(4) {
+            tx.execute(
+                "INSERT INTO artifact_evidence_links
+                    (artifact_id, project_id, session_id, event_id, evidence_kind, evidence_id, created_at)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)",
+                params![artifact_id, acme_id, eid, item.kind, item.evidence_id, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
+    // Benchmark 1: NL-synthetic Python/JSON suite
+    tx.execute(
+        "INSERT INTO benchmarks (name, description, version, origin, language, created_at, updated_at)
+         VALUES (?1, ?2, '1', 'synthetic', 'Python', ?3, ?3)",
+        params![
+            "Python & JSON Core Evaluation",
+            "Synthetic deterministic benchmark covering backoff math, billing JSON normalization, and cache-ratio calculation.",
+            now
+        ],
+    )?;
+    let bench1_id = tx.last_insert_rowid();
+
+    let bench1_tasks = [
+        TaskSeed {
+            title: "Exponential Backoff Sequence",
+            category: "bug_fixing",
+            difficulty: "easy",
+            origin: "synthetic",
+            source_session_id: None,
+            prompt: "Given the Python helper `compute_backoff_ms(attempt: int) -> int` with base 100ms and factor 2 (`base * (2 ** attempt)`), return the exact comma-separated output of `f\"{compute_backoff_ms(0)},{compute_backoff_ms(2)},{compute_backoff_ms(3)}\"`.",
+            starter_code: Some("def compute_backoff_ms(attempt: int) -> int:\n    return 100 * attempt\n"),
+            constraints: vec!["Return only the comma-separated integers with no spaces."],
+            verification_type: "exact_match",
+            verification_spec_json: r#"{"expected":"100,400,800","trim":true,"collapse_whitespace":true}"#,
+            reference_solution: "100,400,800",
+        },
+        TaskSeed {
+            title: "Normalized Billing Summary JSON",
+            category: "data_extraction",
+            difficulty: "medium",
+            origin: "synthetic",
+            source_session_id: None,
+            prompt: "Serialize the normalized billing summary object for two settled invoices (amounts 1250 and 750 cents in USD, plus one refunded invoice of 500 cents) with integer keys `settled_count`, `net_cents`, and string `currency` (uppercase ISO code). Return valid JSON only.",
+            starter_code: Some("{\"settled_count\": 0, \"net_cents\": 0, \"currency\": \"\"}"),
+            constraints: vec!["Exclude refunded invoices from settled_count and net_cents.", "Return strict JSON with no extra keys."],
+            verification_type: "json_compare",
+            verification_spec_json: r#"{"expected":{"settled_count":2,"net_cents":2000,"currency":"USD"},"required_fields":["settled_count","net_cents","currency"],"allow_extra_fields":false}"#,
+            reference_solution: r#"{"settled_count":2,"net_cents":2000,"currency":"USD"}"#,
+        },
+        TaskSeed {
+            title: "Prompt Cache Savings Ratio",
+            category: "refactoring",
+            difficulty: "medium",
+            origin: "synthetic",
+            source_session_id: None,
+            prompt: "Compute the effective cache-read savings ratio `1 - (0.3 * 0.1 + 0.7 * 1.0)` for a workload where 30% of prompt tokens are cache reads billed at 10% of base input cost. Return a single decimal number.",
+            starter_code: Some("0.0"),
+            constraints: vec!["Return a single floating-point number accurate within 0.001."],
+            verification_type: "numeric_tolerance",
+            verification_spec_json: r#"{"expected":0.27,"epsilon":0.001}"#,
+            reference_solution: "0.27",
+        },
+    ];
+
+    let mut bench1_task_records: Vec<(i64, &str, &str, &str)> = Vec::new();
+    for task in &bench1_tasks {
+        let task_id = insert_benchmark_task(tx, bench1_id, task, now)?;
+        bench1_task_records.push((
+            task_id,
+            task.verification_type,
+            task.verification_spec_json,
+            task.reference_solution,
+        ));
+    }
+
+    // Benchmark 2: Session-derived Rust/API fix suite
+    tx.execute(
+        "INSERT INTO benchmarks (name, description, version, origin, language, created_at, updated_at)
+         VALUES (?1, ?2, '1', 'derived', 'Rust', ?3, ?3)",
+        params![
+            "acme-api Session Regression Suite",
+            "Session-derived Rust verification tasks extracted from acme-api fail-to-pass debugging traces.",
+            now
+        ],
+    )?;
+    let bench2_id = tx.last_insert_rowid();
+
+    let bench2_tasks = [
+        TaskSeed {
+            title: "Clamp Retry Delay Helper",
+            category: "bug_fixing",
+            difficulty: "medium",
+            origin: "derived",
+            source_session_id: Some("demo:claude_code:01"),
+            prompt: "In `acme-api` (`src/api/client.rs`), the retry jitter formula used `.max(MAX_DELAY_MS)` by mistake. Return the corrected one-line Rust expression that clamps `delay_ms` between `MIN_DELAY_MS` and `MAX_DELAY_MS` using `Ord::clamp`.",
+            starter_code: Some("delay_ms.max(MAX_DELAY_MS)"),
+            constraints: vec!["Return only the Rust expression."],
+            verification_type: "exact_match",
+            verification_spec_json: r#"{"expected":"delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS)","trim":true,"collapse_whitespace":true}"#,
+            reference_solution: "delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS)",
+        },
+        TaskSeed {
+            title: "Bearer Header Parser Unit Assertion",
+            category: "testing",
+            difficulty: "medium",
+            origin: "derived",
+            source_session_id: Some("demo:claude_code:08"),
+            prompt: "Write a minimal Rust unit test assertion for `acme-api` that calls `parse_bearer_header(\"Bearer tok_demo\")` and asserts `is_ok()` without calling `unwrap()`.",
+            starter_code: Some("let _ = parse_bearer_header(\"Bearer tok_demo\").unwrap();"),
+            constraints: vec!["Use assert!(...) and avoid unwrap()."],
+            verification_type: "regex_match",
+            verification_spec_json: r#"{"must_match":["assert!","parse_bearer_header","is_ok\\(\\)"],"must_not_match":["unwrap\\(\\)"]}"#,
+            reference_solution: r#"assert!(parse_bearer_header("Bearer tok_demo").is_ok());"#,
+        },
+    ];
+
+    for task in &bench2_tasks {
+        insert_benchmark_task(tx, bench2_id, task, now)?;
+    }
+
+    // Completed 3-model Arena run against Benchmark 1
+    let models_json = serde_json::to_string(&MODELS_ARENA)?;
+    tx.execute(
+        "INSERT INTO arena_runs (
+            benchmark_id, status, models_json, attempts_per_task, concurrency,
+            max_output_tokens, spend_limit_usd, total_requests, completed_requests,
+            estimated_cost_usd, started_at, finished_at, created_at
+         ) VALUES (?1, 'completed', ?2, 1, 3, 512, 1.0, 9, 9, 0.0, ?3, ?3, ?3)",
+        params![bench1_id, models_json, now],
+    )?;
+    let run_id = tx.last_insert_rowid();
+
+    struct ArenaFixture<'a> {
+        task_idx: usize,
+        model: &'a str,
+        response_text: &'a str,
+        input_tokens: i64,
+        output_tokens: i64,
+        latency_ms: i64,
+    }
+
+    let arena_fixtures = [
+        // deepseek-v3p1: 3/3 passed
+        ArenaFixture {
+            task_idx: 0,
+            model: MODELS_ARENA[0],
+            response_text: "100,400,800",
+            input_tokens: 410,
+            output_tokens: 18,
+            latency_ms: 680,
+        },
+        ArenaFixture {
+            task_idx: 1,
+            model: MODELS_ARENA[0],
+            response_text: r#"{"settled_count":2,"net_cents":2000,"currency":"USD"}"#,
+            input_tokens: 455,
+            output_tokens: 34,
+            latency_ms: 740,
+        },
+        ArenaFixture {
+            task_idx: 2,
+            model: MODELS_ARENA[0],
+            response_text: "0.27",
+            input_tokens: 390,
+            output_tokens: 12,
+            latency_ms: 710,
+        },
+        // qwen3-coder-480b-a35b-instruct: 2/3 passed, 1 failed
+        ArenaFixture {
+            task_idx: 0,
+            model: MODELS_ARENA[1],
+            response_text: "100,400,800",
+            input_tokens: 405,
+            output_tokens: 16,
+            latency_ms: 520,
+        },
+        ArenaFixture {
+            task_idx: 1,
+            model: MODELS_ARENA[1],
+            response_text: r#"{"settled_count":2,"net_cents":2000,"currency":"USD"}"#,
+            input_tokens: 448,
+            output_tokens: 32,
+            latency_ms: 560,
+        },
+        ArenaFixture {
+            task_idx: 2,
+            model: MODELS_ARENA[1],
+            response_text: "0.73",
+            input_tokens: 385,
+            output_tokens: 14,
+            latency_ms: 540,
+        },
+        // llama-v3p3-70b-instruct: 1/3 passed, 2 failed (lowest latency)
+        ArenaFixture {
+            task_idx: 0,
+            model: MODELS_ARENA[2],
+            response_text: "100,400,800",
+            input_tokens: 395,
+            output_tokens: 16,
+            latency_ms: 370,
+        },
+        ArenaFixture {
+            task_idx: 1,
+            model: MODELS_ARENA[2],
+            response_text: r#"{"settled_count":3,"net_cents":1500,"currency":"USD"}"#,
+            input_tokens: 440,
+            output_tokens: 31,
+            latency_ms: 410,
+        },
+        ArenaFixture {
+            task_idx: 2,
+            model: MODELS_ARENA[2],
+            response_text: "0.30",
+            input_tokens: 380,
+            output_tokens: 12,
+            latency_ms: 390,
+        },
+    ];
+
+    let mut total_arena_cost = 0.0f64;
+    for row in arena_fixtures {
+        let (task_id, vtype, vspec_raw, ref_sol) = bench1_task_records[row.task_idx];
+        let vspec: serde_json::Value = serde_json::from_str(vspec_raw)?;
+        let outcome = verify(vtype, &vspec, Some(ref_sol), row.response_text);
+        let status = if outcome.passed { "passed" } else { "failed" };
+        let verifier_output_json = serde_json::to_string(&outcome)?;
+        let cost = pricing::estimate_cost_usd(row.model, row.input_tokens, row.output_tokens, 0, 0)
+            .cost_usd
+            .unwrap_or(0.0);
+        total_arena_cost += cost;
+
+        tx.execute(
+            "INSERT INTO arena_results (
+                run_id, task_id, model, attempt, status, response_text,
+                verifier_output_json, input_tokens, output_tokens, latency_ms,
+                cost_usd, error_message, created_at
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
+            params![
+                run_id,
+                task_id,
+                row.model,
+                status,
+                row.response_text,
+                verifier_output_json,
+                row.input_tokens,
+                row.output_tokens,
+                row.latency_ms,
+                cost,
+                now
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE arena_runs SET estimated_cost_usd = ?1 WHERE id = ?2",
+        params![total_arena_cost, run_id],
+    )?;
+
+    Ok(())
+}
+
+fn seed_environments(
+    tx: &Transaction<'_>,
+    acme_id: i64,
+    py_id: i64,
+    acme_task_id: i64,
+    py_task_id: i64,
+    today: NaiveDate,
+    now: &str,
+) -> Result<()> {
+    let required_items: Vec<String> = REQUIRED_RECONSTRUCTION_ITEMS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    // Environment 1: `ready` (reconstructed Rust environment for acme-api)
+    let acme_started = ts_at(today, 2, 9, 0, 0);
+    let acme_ended = ts_at(today, 2, 9, 38, 0);
+    let acme_checklist =
+        vec![
+        ChecklistItem::new(
+            "developer_objective",
+            "Developer objective",
+            ChecklistStatus::Available,
+            "Filtered human objective captured (118 characters).",
+            vec!["source_session:demo:claude_code:01".to_string()],
+        ),
+        ChecklistItem::new(
+            "repository_available",
+            "Repository available",
+            ChecklistStatus::Available,
+            "Synthetic git repository metadata registered at /demo/acme-api.",
+            vec!["/demo/acme-api".to_string()],
+        ),
+        ChecklistItem::new(
+            "programming_language",
+            "Programming language",
+            ChecklistStatus::Available,
+            "Language: Rust.",
+            vec!["Rust".to_string()],
+        ),
+        ChecklistItem::new(
+            "historical_test_evidence",
+            "Historical test evidence",
+            ChecklistStatus::Available,
+            "2 deterministic test run(s), 1 failure(s) and 1 fail-to-pass transition(s) recorded.",
+            vec!["cargo test".to_string()],
+        ),
+        ChecklistItem::new(
+            "starting_commit",
+            "Starting commit",
+            ChecklistStatus::Available,
+            format!("Base commit {} recorded before session start.", &DEMO_BASE_COMMIT[..12]),
+            vec![DEMO_BASE_COMMIT.to_string()],
+        ),
+        ChecklistItem::new(
+            "dependency_specification",
+            "Dependency specification",
+            ChecklistStatus::Available,
+            "Dependency/build manifests found: Cargo.toml.",
+            vec!["Cargo.toml".to_string()],
+        ),
+        ChecklistItem::new(
+            "independent_verifier",
+            "Independent verifier",
+            ChecklistStatus::Partial,
+            "Verification command is configured (cargo test); ready for isolated runner execution.",
+            vec!["cargo test".to_string()],
+        ),
+    ];
+    let acme_readiness = ReadinessSummary {
+        reconstruction_ready: true,
+        independently_verified: false,
+        available_count: 6,
+        partial_count: 1,
+        missing_count: 0,
+        suggested_base_commit: Some(DEMO_BASE_COMMIT.to_string()),
+        required_items: required_items.clone(),
+    };
+    let acme_spec = CandidateSpec {
+        objective: Some("Investigate the failing cargo test suite in /demo/acme-api, fix the underlying bug in src/api/client.rs, and verify all tests pass.".to_string()),
+        session_title: Some("Fix retry delay clamp and verify client tests".to_string()),
+        source_name: Some("claude_code".to_string()),
+        started_at: Some(acme_started),
+        ended_at: Some(acme_ended),
+        test_commands: vec!["cargo test".to_string()],
+        test_runs: 2,
+        test_failures: 1,
+        fail_to_pass: 1,
+        edit_count: 2,
+        edited_files: vec!["src/api/client.rs".to_string()],
+        suggested_base_commit: Some(DEMO_BASE_COMMIT.to_string()),
+        project_name: Some("acme-api".to_string()),
+        project_root: Some("/demo/acme-api".to_string()),
+        git_remote: Some("https://example.test/acme/acme-api.git".to_string()),
+        manifests: vec!["Cargo.toml".to_string()],
+        score: 14,
+        ranking_reasons: vec![
+            "local_git_repository".to_string(),
+            "fail_to_pass_transitions:1".to_string(),
+            "deterministic_test_runs:2".to_string(),
+            "filtered_human_objective".to_string(),
+        ],
+    };
+
+    tx.execute(
+        "INSERT INTO environments (
+            task_id, project_id, name, origin, source_session_id, repo_path,
+            language, verify_cmd, base_commit, readiness_json, spec_json,
+            verifier_path, checklist_json, status, docker_available,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Rust', 'cargo test', ?7, ?8, ?9, NULL, ?10, 'ready', 0, ?11, ?11)",
+        params![
+            acme_task_id,
+            acme_id,
+            "acme-api [claude_code:01]",
+            ORIGIN_RECONSTRUCTED,
+            "demo:claude_code:01",
+            "/demo/acme-api",
+            DEMO_BASE_COMMIT,
+            serde_json::to_string(&acme_readiness)?,
+            serde_json::to_string(&acme_spec)?,
+            serde_json::to_string(&acme_checklist)?,
+            now
+        ],
+    )?;
+
+    // Environment 2: `candidate` (derived Python environment for py-billing)
+    let py_started = ts_at(today, 6, 11, 0, 0);
+    let py_ended = ts_at(today, 6, 11, 29, 0);
+    let py_checklist = vec![
+        ChecklistItem::new(
+            "developer_objective",
+            "Developer objective",
+            ChecklistStatus::Available,
+            "Filtered human objective captured (116 characters).",
+            vec!["source_session:demo:claude_code:03".to_string()],
+        ),
+        ChecklistItem::new(
+            "repository_available",
+            "Repository available",
+            ChecklistStatus::Partial,
+            "Synthetic workspace metadata registered at /demo/py-billing without local git checkout.",
+            vec!["/demo/py-billing".to_string()],
+        ),
+        ChecklistItem::new(
+            "programming_language",
+            "Programming language",
+            ChecklistStatus::Available,
+            "Language: Python.",
+            vec!["Python".to_string()],
+        ),
+        ChecklistItem::new(
+            "historical_test_evidence",
+            "Historical test evidence",
+            ChecklistStatus::Available,
+            "2 deterministic test run(s), 1 failure(s) and 1 fail-to-pass transition(s) recorded.",
+            vec!["pytest -q".to_string()],
+        ),
+        ChecklistItem::new(
+            "starting_commit",
+            "Starting commit",
+            ChecklistStatus::Missing,
+            "No local git repository checkout is available to pin a starting commit.",
+            Vec::new(),
+        ),
+        ChecklistItem::new(
+            "dependency_specification",
+            "Dependency specification",
+            ChecklistStatus::Partial,
+            "Project manifest metadata exists (pyproject.toml) at synthetic path.",
+            vec!["pyproject.toml".to_string()],
+        ),
+        ChecklistItem::new(
+            "independent_verifier",
+            "Independent verifier",
+            ChecklistStatus::Partial,
+            "Verification command is configured (pytest -q); historical test commands are evidence only.",
+            vec!["pytest -q".to_string()],
+        ),
+    ];
+    let py_readiness = ReadinessSummary {
+        reconstruction_ready: false,
+        independently_verified: false,
+        available_count: 3,
+        partial_count: 3,
+        missing_count: 1,
+        suggested_base_commit: None,
+        required_items,
+    };
+    let py_spec = CandidateSpec {
+        objective: Some("Investigate the failing pytest -q suite in /demo/py-billing, fix the underlying bug in src/auth/jwt.py, and verify all tests pass.".to_string()),
+        session_title: Some("Fix JWT leeway validation in billing auth".to_string()),
+        source_name: Some("claude_code".to_string()),
+        started_at: Some(py_started),
+        ended_at: Some(py_ended),
+        test_commands: vec!["pytest -q".to_string()],
+        test_runs: 2,
+        test_failures: 1,
+        fail_to_pass: 1,
+        edit_count: 2,
+        edited_files: vec!["src/auth/jwt.py".to_string()],
+        suggested_base_commit: None,
+        project_name: Some("py-billing".to_string()),
+        project_root: Some("/demo/py-billing".to_string()),
+        git_remote: Some("https://example.test/acme/py-billing.git".to_string()),
+        manifests: vec!["pyproject.toml".to_string()],
+        score: 10,
+        ranking_reasons: vec![
+            "fail_to_pass_transitions:1".to_string(),
+            "deterministic_test_runs:2".to_string(),
+            "filtered_human_objective".to_string(),
+            "project_manifest_metadata".to_string(),
+        ],
+    };
+
+    tx.execute(
+        "INSERT INTO environments (
+            task_id, project_id, name, origin, source_session_id, repo_path,
+            language, verify_cmd, base_commit, readiness_json, spec_json,
+            verifier_path, checklist_json, status, docker_available,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Python', 'pytest -q', NULL, ?7, ?8, NULL, ?9, 'candidate', 0, ?10, ?10)",
+        params![
+            py_task_id,
+            py_id,
+            "py-billing [claude_code:03]",
+            ORIGIN_DERIVED,
+            "demo:claude_code:03",
+            "/demo/py-billing",
+            serde_json::to_string(&py_readiness)?,
+            serde_json::to_string(&py_spec)?,
+            serde_json::to_string(&py_checklist)?,
+            now
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// Seed a 100% synthetic, zero-PII demo workspace inside a single transaction.
+///
+/// Idempotent: returns `Ok(())` immediately if `sessions` already contains rows.
+pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
+    let existing_sessions: i64 =
+        conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+    if existing_sessions > 0 {
+        return Ok(());
+    }
+
+    ensure_runtime_columns(conn)?;
+
+    let today = Utc::now().date_naive();
+    let now = Utc::now().to_rfc3339();
+    let specs = build_session_specs();
+
+    let tx = conn.transaction()?;
+
+    // 1. Sources (6 sources)
+    for (name, root) in [
+        ("claude_code", "/demo/sources/claude_code"),
+        ("opencode", "/demo/sources/opencode"),
+        ("gemini_cli", "/demo/sources/gemini_cli"),
+        ("antigravity", "/demo/sources/antigravity"),
+        ("cursor", "/demo/sources/cursor"),
+        ("codex_cli", "/demo/sources/codex_cli"),
+    ] {
+        tx.execute(
+            "INSERT OR IGNORE INTO sources (name, root_path, detected, last_scanned_at)
+             VALUES (?1, ?2, 1, ?3)",
+            params![name, root, now],
+        )?;
+    }
+
+    // 2. Synthetic projects (3 projects) + project_identity
+    tx.execute(
+        "INSERT INTO projects (
+            name, root_path, git_remote, primary_language, manifests_json,
+            has_agents_md, has_claude_md, created_at, updated_at
+         ) VALUES ('acme-api', '/demo/acme-api', 'https://example.test/acme/acme-api.git',
+                   'Rust', '[\"Cargo.toml\"]', 0, 0, ?1, ?1)",
+        params![now],
+    )?;
+    let acme_id = tx.last_insert_rowid();
+
+    tx.execute(
+        "INSERT INTO projects (
+            name, root_path, git_remote, primary_language, manifests_json,
+            has_agents_md, has_claude_md, created_at, updated_at
+         ) VALUES ('py-billing', '/demo/py-billing', 'https://example.test/acme/py-billing.git',
+                   'Python', '[\"pyproject.toml\"]', 0, 1, ?1, ?1)",
+        params![now],
+    )?;
+    let py_id = tx.last_insert_rowid();
+
+    tx.execute(
+        "INSERT INTO projects (
+            name, root_path, git_remote, primary_language, manifests_json,
+            has_agents_md, has_claude_md, created_at, updated_at
+         ) VALUES ('web-console', '/demo/web-console', 'https://example.test/acme/web-console.git',
+                   'TypeScript', '[\"package.json\"]', 1, 0, ?1, ?1)",
+        params![now],
+    )?;
+    let web_id = tx.last_insert_rowid();
+
+    for (pid, key) in [
+        (acme_id, "demo:acme-api"),
+        (py_id, "demo:py-billing"),
+        (web_id, "demo:web-console"),
+    ] {
+        tx.execute(
+            "INSERT OR IGNORE INTO project_identity (
+                project_id, canonical_project_id, canonical_key, identity_reason,
+                identity_confidence, worktree_parent_id, updated_at
+             ) VALUES (?1, ?1, ?2, 'root_path', 1.0, NULL, ?3)",
+            params![pid, key, now],
+        )?;
+    }
+
+    // 3. Synthetic sessions, events, tool_calls, model_usage, and provenance
+    for spec in &specs {
+        let project_id = match spec.project {
+            ProjectKind::AcmeApi => acme_id,
+            ProjectKind::PyBilling => py_id,
+            ProjectKind::WebConsole => web_id,
+        };
+        let (root_path, _, _, _) = project_paths(spec.project);
+        let (parsed_events, tool_calls, correction_signals, error_signals) =
+            generate_events_for_session(spec, today);
+
+        let started_at = parsed_events
+            .first()
+            .and_then(|e| e.timestamp.clone())
+            .unwrap_or_else(|| ts_at(today, spec.days_ago, spec.hour, 0, 0));
+        let ended_at = parsed_events
+            .last()
+            .and_then(|e| e.timestamp.clone())
+            .unwrap_or_else(|| ts_at(today, spec.days_ago, spec.hour, 30, 0));
+        let user_turns = parsed_events.iter().filter(|e| e.role == "user").count() as i64;
+        let assistant_turns = parsed_events
+            .iter()
+            .filter(|e| e.role == "assistant")
+            .count() as i64;
+        let message_count = parsed_events.len() as i64;
+
+        let estimate = pricing::estimate_cost_usd(
+            spec.model,
+            spec.input_tokens,
+            spec.output_tokens,
+            spec.cache_read_tokens,
+            spec.cache_write_tokens,
+        );
+        let cost_usd = estimate.cost_usd.unwrap_or(0.0);
+
+        tx.execute(
+            "INSERT INTO sessions (
+                id, source_name, project_id, file_path, title, cwd, primary_model,
+                started_at, ended_at, message_count, user_turns, assistant_turns,
+                tool_call_count, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, estimated_cost_usd, correction_signals, error_signals,
+                raw_meta_json, project_provenance, project_confidence
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20,
+                '{\"synthetic\":true}', 'explicit_cwd', 1.0
+             )",
+            params![
+                spec.id,
+                spec.source_name,
+                project_id,
+                format!("/demo/transcripts/{}.jsonl", spec.id.replace(':', "_")),
+                spec.title,
+                root_path,
+                spec.model,
+                started_at,
+                ended_at,
+                message_count,
+                user_turns,
+                assistant_turns,
+                spec.tool_call_count,
+                spec.input_tokens,
+                spec.output_tokens,
+                spec.cache_read_tokens,
+                spec.cache_write_tokens,
+                cost_usd,
+                correction_signals,
+                error_signals
+            ],
+        )?;
+
+        let mut event_ids = Vec::with_capacity(parsed_events.len());
+        for ev in &parsed_events {
+            tx.execute(
+                "INSERT INTO events (
+                    session_id, seq, timestamp, role, event_type, model, content,
+                    tool_name, is_error, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    spec.id,
+                    ev.seq,
+                    ev.timestamp,
+                    ev.role,
+                    ev.event_type,
+                    ev.model,
+                    ev.content,
+                    ev.tool_name,
+                    if ev.is_error { 1 } else { 0 },
+                    ev.input_tokens,
+                    ev.output_tokens,
+                    ev.cache_read_tokens,
+                    ev.cache_write_tokens
+                ],
+            )?;
+            event_ids.push(tx.last_insert_rowid());
+        }
+
+        for (event_seq, tool_name, is_err, ts) in tool_calls {
+            tx.execute(
+                "INSERT INTO tool_calls (session_id, event_seq, tool_name, is_error, timestamp)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    spec.id,
+                    event_seq,
+                    tool_name,
+                    if is_err { 1 } else { 0 },
+                    ts
+                ],
+            )?;
+        }
+
+        let day = day_at(today, spec.days_ago);
+        tx.execute(
+            "INSERT INTO model_usage (
+                session_id, model, day, input_tokens, output_tokens,
+                cache_read_tokens, cache_write_tokens, turns, estimated_cost_usd,
+                pricing_source, pricing_version, pricing_status, pricing_coverage
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                spec.id,
+                spec.model,
+                day,
+                spec.input_tokens,
+                spec.output_tokens,
+                spec.cache_read_tokens,
+                spec.cache_write_tokens,
+                assistant_turns,
+                cost_usd,
+                estimate.pricing_source,
+                estimate.pricing_version,
+                estimate.pricing_status,
+                estimate.pricing_coverage
+            ],
+        )?;
+
+        write_session_provenance(&tx, spec.id, spec.source_name, &parsed_events, &event_ids)?;
+    }
+
+    // 4. Synthetic tasks (aligns workload category weights on the leaderboard)
+    let task_defs = [
+        (
+            acme_id,
+            "demo:task:acme:clamp",
+            "demo:claude_code:01",
+            "Fix retry delay clamp in API client",
+            "bug_fixing",
+            "medium",
+            "verified_pass",
+        ),
+        (
+            py_id,
+            "demo:task:py:jwt",
+            "demo:claude_code:03",
+            "Fix JWT leeway validation in billing auth",
+            "bug_fixing",
+            "medium",
+            "verified_pass",
+        ),
+        (
+            py_id,
+            "demo:task:py:summary",
+            "demo:claude_code:09",
+            "Normalize multi-currency settlement summary",
+            "data_extraction",
+            "medium",
+            "verified_pass",
+        ),
+        (
+            acme_id,
+            "demo:task:acme:cache",
+            "demo:claude_code:04",
+            "Refactor bearer header parser and cache accounting",
+            "refactoring",
+            "medium",
+            "verified_pass",
+        ),
+        (
+            web_id,
+            "demo:task:web:arena",
+            "demo:claude_code:07",
+            "Add deterministic sorting tests for arena table",
+            "testing",
+            "easy",
+            "verified_pass",
+        ),
+    ];
+    let mut acme_task_id = 0i64;
+    let mut py_task_id = 0i64;
+    for (idx, (pid, task_key, sid, title, category, complexity, status)) in
+        task_defs.into_iter().enumerate()
+    {
+        tx.execute(
+            "INSERT INTO tasks (
+                project_id, title, objective, category, complexity, status,
+                verification_coverage, created_at, updated_at, task_key, session_id, source_name
+             ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, 1.0, ?6, ?6, ?7, ?8, 'claude_code')",
+            params![pid, title, category, complexity, status, now, task_key, sid],
+        )?;
+        let tid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT OR IGNORE INTO task_sessions (task_id, session_id) VALUES (?1, ?2)",
+            params![tid, sid],
+        )?;
+        if idx == 0 {
+            acme_task_id = tid;
+        } else if idx == 1 {
+            py_task_id = tid;
+        }
+    }
+
+    // 5. Pre-generated optimizer draft (`AGENTS.md` for `acme-api`)
+    seed_optimizer_draft(&tx, acme_id, &now)?;
+
+    // 6. 2 validated benchmarks + 1 completed 3-model Arena run
+    seed_benchmarks_and_arena(&tx, &now)?;
+
+    // 7. 2 environments (`ready` and `candidate`)
+    seed_environments(&tx, acme_id, py_id, acme_task_id, py_task_id, today, &now)?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::benchmarks::leaderboard::get_leaderboard;
+    use crate::date_range::DateRange;
+    use crate::environments::discovery::{list_environments, summarize_inventory};
+    use crate::insights::{get_insights, InsightFilter};
+    use crate::optimizer::context::analyze_project;
+
+    const MIGRATIONS: [&str; 8] = [
+        include_str!("../migrations/001_initial.sql"),
+        include_str!("../migrations/002_analytics.sql"),
+        include_str!("../migrations/003_analytics_indexes.sql"),
+        include_str!("../migrations/004_telemetry_integrity.sql"),
+        include_str!("../migrations/005_semantic_intelligence.sql"),
+        include_str!("../migrations/006_optimizer_artifacts.sql"),
+        include_str!("../migrations/007_benchmarks_arena.sql"),
+        include_str!("../migrations/008_environments_lab.sql"),
+    ];
+
+    fn setup_memory_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite db");
+        for sql in MIGRATIONS {
+            conn.execute_batch(sql).expect("apply migration");
+        }
+        conn
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count rows")
+    }
+
+    #[test]
+    fn seed_demo_database_is_idempotent_and_populates_all_surfaces() {
+        let mut conn = setup_memory_db();
+
+        seed_demo_database(&mut conn).expect("first seed_demo_database call");
+
+        assert_eq!(count_rows(&conn, "projects"), 3);
+        assert_eq!(count_rows(&conn, "sources"), 6);
+        assert_eq!(count_rows(&conn, "sessions"), 42);
+        assert!(count_rows(&conn, "events") > 500);
+        assert_eq!(count_rows(&conn, "model_usage"), 42);
+        assert_eq!(count_rows(&conn, "generated_artifacts"), 1);
+        assert_eq!(count_rows(&conn, "benchmarks"), 2);
+        assert_eq!(count_rows(&conn, "benchmark_tasks"), 5);
+        assert_eq!(count_rows(&conn, "arena_runs"), 1);
+        assert_eq!(count_rows(&conn, "arena_results"), 9);
+        assert_eq!(count_rows(&conn, "environments"), 2);
+
+        // Verify idempotency on second call.
+        let events_before = count_rows(&conn, "events");
+        seed_demo_database(&mut conn).expect("second seed_demo_database call");
+        assert_eq!(count_rows(&conn, "projects"), 3);
+        assert_eq!(count_rows(&conn, "sessions"), 42);
+        assert_eq!(count_rows(&conn, "events"), events_before);
+        assert_eq!(count_rows(&conn, "model_usage"), 42);
+        assert_eq!(count_rows(&conn, "generated_artifacts"), 1);
+        assert_eq!(count_rows(&conn, "benchmarks"), 2);
+        assert_eq!(count_rows(&conn, "benchmark_tasks"), 5);
+        assert_eq!(count_rows(&conn, "arena_runs"), 1);
+        assert_eq!(count_rows(&conn, "arena_results"), 9);
+        assert_eq!(count_rows(&conn, "environments"), 2);
+
+        // Verify Simpson's paradox is surfaced in insights.
+        let findings = get_insights(&conn, &DateRange::default(), &InsightFilter::default())
+            .expect("compute insights");
+        let simpson = findings
+            .iter()
+            .find(|f| f.insight_type == "tool_calls_per_session_change")
+            .expect("expected tool_calls_per_session_change finding");
+        assert!(simpson.composition_effect);
+
+        // Verify optimizer sees repeated reads and recurring errors for acme-api.
+        let acme_id: i64 = conn
+            .query_row("SELECT id FROM projects WHERE name = 'acme-api'", [], |r| {
+                r.get(0)
+            })
+            .expect("acme-api project id");
+        let analysis = analyze_project(&conn, acme_id).expect("analyze acme-api");
+        assert!(analysis.counts.repeated_read_files > 0);
+        assert!(analysis.counts.recurring_error_patterns > 0);
+        assert_eq!(analysis.existing_artifacts, 1);
+
+        // Verify Personal Leaderboard renders recommendations across the 3 Fireworks models.
+        let lb = get_leaderboard(&conn, None, None).expect("compute leaderboard");
+        assert_eq!(lb.models.len(), 3);
+        assert!(lb.recommendations.best_quality.is_some());
+        assert!(lb.recommendations.lowest_latency.is_some());
+        assert!(lb.recommendations.open_weight_best.is_some());
+
+        // Verify Environments Lab lists both ready and candidate environments cleanly.
+        let envs = list_environments(&conn, None).expect("list environments");
+        assert_eq!(envs.len(), 2);
+        let summary = summarize_inventory(&envs);
+        assert_eq!(summary.discovered_candidates, 2);
+        assert_eq!(summary.reconstruction_ready, 1);
+    }
+}

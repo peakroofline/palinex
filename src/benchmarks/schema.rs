@@ -263,6 +263,37 @@ pub struct ImportBenchmarkResponse {
     pub imported_tasks: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartContextAbRequest {
+    pub benchmark_id: i64,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub artifact_id: Option<i64>,
+    #[serde(default)]
+    pub optimized_context: Option<String>,
+    #[serde(default)]
+    pub context_label: Option<String>,
+    #[serde(default)]
+    pub attempts_per_task: Option<i64>,
+    #[serde(default)]
+    pub concurrency: Option<i64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<i64>,
+    #[serde(default)]
+    pub spend_limit_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartContextAbResponse {
+    pub id: i64,
+    pub benchmark_id: i64,
+    pub baseline_run_id: i64,
+    pub optimized_run_id: i64,
+    pub artifact_id: Option<i64>,
+    pub artifact_title: Option<String>,
+    pub status: String,
+}
+
 pub fn parse_constraints_json(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
 }

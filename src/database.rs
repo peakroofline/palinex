@@ -12,6 +12,7 @@ const SEMANTIC_MIGRATION: &str = include_str!("../migrations/005_semantic_intell
 const OPTIMIZER_MIGRATION: &str = include_str!("../migrations/006_optimizer_artifacts.sql");
 const BENCHMARKS_MIGRATION: &str = include_str!("../migrations/007_benchmarks_arena.sql");
 const ENVIRONMENTS_MIGRATION: &str = include_str!("../migrations/008_environments_lab.sql");
+const CONTEXT_AB_MIGRATION: &str = include_str!("../migrations/009_context_ab.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -50,6 +51,7 @@ impl Database {
             "pricing_coverage",
             "REAL NOT NULL DEFAULT 1.0",
         )?;
+        normalize_legacy_epoch_timestamps(&conn)?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -67,7 +69,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to create schema_migrations table")?;
 
-    let migrations: [(&str, &str); 8] = [
+    let migrations: [(&str, &str); 9] = [
         ("001_initial", INITIAL_MIGRATION),
         ("002_analytics", ANALYTICS_MIGRATION),
         ("003_analytics_indexes", ANALYTICS_INDEX_MIGRATION),
@@ -76,6 +78,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         ("006_optimizer_artifacts", OPTIMIZER_MIGRATION),
         ("007_benchmarks_arena", BENCHMARKS_MIGRATION),
         ("008_environments_lab", ENVIRONMENTS_MIGRATION),
+        ("009_context_ab", CONTEXT_AB_MIGRATION),
     ];
     for (version, sql) in migrations {
         let applied: Option<i64> = conn
@@ -110,6 +113,49 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Res
         ))
         .with_context(|| format!("failed to add column {table}.{column}"))?;
     }
+    Ok(())
+}
+
+/// Normalize legacy numeric Unix-epoch strings (e.g. "1780570734", "1780570734.7606187", or ms epochs) into ISO-8601 UTC.
+fn normalize_legacy_epoch_timestamps(conn: &Connection) -> Result<()> {
+    let epoch_expr = |col: &str| {
+        format!(
+            "CASE
+                WHEN CAST({col} AS REAL) >= 1000000000000.0 THEN strftime('%Y-%m-%dT%H:%M:%SZ', CAST(CAST({col} AS REAL) / 1000.0 AS INTEGER), 'unixepoch')
+                ELSE strftime('%Y-%m-%dT%H:%M:%SZ', CAST(CAST({col} AS REAL) AS INTEGER), 'unixepoch')
+             END"
+        )
+    };
+    let is_epoch = |col: &str| {
+        format!(
+            "{col} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*' AND {col} NOT GLOB '*[^0-9.]*' AND {col} NOT GLOB '*.*.*'"
+        )
+    };
+
+    conn.execute_batch(&format!(
+        "UPDATE sessions SET started_at = {} WHERE {};
+         UPDATE sessions SET ended_at = {} WHERE {};
+         UPDATE events SET timestamp = {} WHERE {};
+         UPDATE tool_calls SET timestamp = {} WHERE {};
+         UPDATE OR IGNORE model_usage
+            SET day = CASE
+                WHEN CAST(day AS REAL) >= 1000000000000.0 THEN strftime('%Y-%m-%d', CAST(CAST(day AS REAL) / 1000.0 AS INTEGER), 'unixepoch')
+                ELSE strftime('%Y-%m-%d', CAST(CAST(day AS REAL) AS INTEGER), 'unixepoch')
+            END
+          WHERE {};
+         DELETE FROM model_usage WHERE {};",
+        epoch_expr("started_at"),
+        is_epoch("started_at"),
+        epoch_expr("ended_at"),
+        is_epoch("ended_at"),
+        epoch_expr("timestamp"),
+        is_epoch("timestamp"),
+        epoch_expr("timestamp"),
+        is_epoch("timestamp"),
+        is_epoch("day"),
+        is_epoch("day"),
+    ))
+    .context("failed to normalize legacy epoch timestamps")?;
     Ok(())
 }
 
@@ -153,7 +199,42 @@ mod tests {
             let applied: i64 = conn
                 .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(applied, 8);
+            assert_eq!(applied, 9);
+        }
+        {
+            let db = Database::open(&path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, title, started_at, ended_at) VALUES ('hermes:epoch','hermes','Epoch test','1780570734.7606187','1780570800')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, turns, estimated_cost_usd) VALUES ('hermes:epoch','gpt-5','1780570734',10,5,1,0.0)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let db = Database::open(&path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            let started: String = conn
+                .query_row(
+                    "SELECT started_at FROM sessions WHERE id = 'hermes:epoch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(started.ends_with('Z') && started.contains('T'));
+            let day: String = conn
+                .query_row(
+                    "SELECT day FROM model_usage WHERE session_id = 'hermes:epoch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(day.len(), 10);
+            assert!(day.contains('-'));
         }
         let _ = std::fs::remove_file(&path);
     }
