@@ -9,8 +9,8 @@ use walkdir::WalkDir;
 
 use super::{
     file_needs_indexing, fingerprint_changed, mark_file_indexed, mark_fingerprint_indexed,
-    open_external_sqlite_readonly, persist_parsed_session, sqlite_fingerprint, table_columns,
-    table_exists, ParsedEvent, ParsedSession, ScanSummary,
+    mark_fingerprint_status, open_external_sqlite_readonly, persist_parsed_session,
+    sqlite_fingerprint, table_columns, table_exists, ParsedEvent, ParsedSession, ScanSummary,
 };
 
 pub fn index_dsh_dir(conn: &mut Connection, root: &Path, summary: &mut ScanSummary) -> Result<()> {
@@ -62,9 +62,21 @@ fn index_dsh_path(conn: &mut Connection, path: &Path, summary: &mut ScanSummary)
         summary.files_skipped += 1;
         return Ok(());
     }
-    if let Err(e) = index_dsh_jsonl_file(conn, path, summary) {
-        summary.errors.push(format!("{}: {}", path.display(), e));
-        return Ok(());
+    let key = path.to_string_lossy().to_string();
+    match index_dsh_jsonl_file(conn, path, summary) {
+        Ok(0) if size > 0 => {
+            let message = format!(
+                "unsupported dsh record format: {} produced 0 events",
+                path.display()
+            );
+            mark_fingerprint_status(conn, &key, "deepseek_dsh", size, mtime, "error")?;
+            return Err(anyhow::anyhow!(message));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            mark_fingerprint_status(conn, &key, "deepseek_dsh", size, mtime, "error")?;
+            return Err(e);
+        }
     }
     mark_file_indexed(conn, path, "deepseek_dsh", size, mtime)?;
     summary.files_scanned += 1;
@@ -272,10 +284,10 @@ fn index_dsh_jsonl_file(
     conn: &mut Connection,
     path: &Path,
     summary: &mut ScanSummary,
-) -> Result<()> {
+) -> Result<usize> {
     let values = read_dsh_values(path)?;
     if values.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let stem = path
         .file_stem()
@@ -483,8 +495,9 @@ fn index_dsh_jsonl_file(
     }
 
     if events.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let event_count = events.len();
 
     let mut session = ParsedSession::new(format!("dsh:{session_id}"), "deepseek_dsh");
     session.file_path = Some(path.to_string_lossy().to_string());
@@ -494,7 +507,8 @@ fn index_dsh_jsonl_file(
     session.started_at = started_at;
     session.ended_at = ended_at;
     session.events = events;
-    persist_parsed_session(conn, session, summary)
+    persist_parsed_session(conn, session, summary)?;
+    Ok(event_count)
 }
 
 fn read_dsh_values(path: &Path) -> Result<Vec<Value>> {
@@ -620,6 +634,36 @@ fn get_i64(row: &rusqlite::Row<'_>, cols: &[String], names: &[&str]) -> i64 {
 mod tests {
     use super::*;
     use crate::adapters::test_support::{count, memory_db};
+
+    #[test]
+    fn marks_unrecognized_dsh_formats_as_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_dsh_unsupported_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unknown.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"kind":"opaque_record","payload":{"blob":"value"}}"#,
+        )
+        .unwrap();
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        index_dsh_dir(&mut conn, &dir, &mut summary).unwrap();
+        assert_eq!(summary.sessions_indexed, 0);
+        assert!(!summary.errors.is_empty());
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM file_index WHERE file_path = ?1",
+                [path.to_string_lossy().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn indexes_synthetic_dsh_jsonl_and_zstd() {

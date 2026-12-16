@@ -1,6 +1,9 @@
 use anyhow::Result;
+use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::Serialize;
+
+use crate::date_range::DateRange;
 
 #[derive(Debug, Serialize)]
 pub struct SourceStatus {
@@ -30,16 +33,62 @@ pub struct OverviewResponse {
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_cache_read_tokens: i64,
+    pub total_cache_write_tokens: i64,
     pub total_tool_calls: i64,
     pub total_corrections: i64,
     pub total_errors: i64,
     pub estimated_cost_usd: f64,
+    pub sessions_without_model_usage: i64,
+    pub sessions_zero_token: i64,
+    pub token_telemetry_coverage: f64,
+    pub pricing_source: String,
+    pub pricing_version: String,
+    pub token_pricing_coverage: f64,
+    pub unknown_model_tokens: i64,
     pub daily_usage: Vec<DailyUsagePoint>,
     pub top_models: Vec<ModelBreakdown>,
     pub top_projects: Vec<ProjectBreakdown>,
     pub top_tools: Vec<ToolBreakdown>,
+    pub range_kind: String,
     pub range_from: Option<String>,
     pub range_to: Option<String>,
+    pub comparison: Option<PeriodComparison>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PeriodMetrics {
+    pub sessions: f64,
+    pub active_projects: f64,
+    pub models_used: f64,
+    pub tool_calls: f64,
+    pub tokens: f64,
+    pub estimated_cost_usd: f64,
+    pub corrections: f64,
+    pub errors: f64,
+    pub avg_tokens_per_session: f64,
+    pub tool_calls_per_session: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricChange {
+    pub key: String,
+    pub label: String,
+    pub unit: String,
+    pub current: f64,
+    pub previous: f64,
+    pub absolute_change: f64,
+    pub relative_change_percent: Option<f64>,
+    pub baseline_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeriodComparison {
+    pub label: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub current: PeriodMetrics,
+    pub previous: PeriodMetrics,
+    pub changes: Vec<MetricChange>,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,7 +108,9 @@ pub struct ModelBreakdown {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub pricing_status: String,
 }
 
 pub fn model_family(name: &str) -> &'static str {
@@ -233,89 +284,279 @@ pub fn get_overview(conn: &Connection) -> Result<OverviewResponse> {
     get_overview_range(conn, None, None)
 }
 
+pub fn compute_period_metrics(conn: &Connection, range: &DateRange) -> Result<PeriodMetrics> {
+    let (sessions, tool_calls, corrections, errors, active_projects) = conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(s.tool_call_count), 0),
+            COALESCE(SUM(s.correction_signals), 0),
+            COALESCE(SUM(s.error_signals), 0),
+            COUNT(DISTINCT CASE WHEN s.project_id IS NOT NULL THEN COALESCE(pi.canonical_project_id, s.project_id) END)
+         FROM sessions s
+         LEFT JOIN project_identity pi ON pi.project_id = s.project_id
+         WHERE (?1 IS NULL OR substr(s.started_at, 1, 10) >= ?1)
+           AND (?2 IS NULL OR substr(s.started_at, 1, 10) <= ?2)",
+        params![range.from, range.to],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    let (tokens, cost, models_used): (i64, f64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0),
+            COALESCE(SUM(mu.estimated_cost_usd), 0.0),
+            COUNT(DISTINCT CASE WHEN mu.model IS NOT NULL AND mu.model != '' AND mu.model != 'unknown' AND mu.model != '<synthetic>' THEN mu.model END)
+         FROM model_usage mu
+         WHERE mu.day != '1970-01-01'
+           AND mu.model != '<synthetic>'
+           AND (?1 IS NULL OR mu.day >= ?1)
+           AND (?2 IS NULL OR mu.day <= ?2)",
+        params![range.from, range.to],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let sessions_f = sessions as f64;
+    let tokens_f = tokens as f64;
+    let tool_calls_f = tool_calls as f64;
+    Ok(PeriodMetrics {
+        sessions: sessions_f,
+        active_projects: active_projects as f64,
+        models_used: models_used as f64,
+        tool_calls: tool_calls_f,
+        tokens: tokens_f,
+        estimated_cost_usd: cost,
+        corrections: corrections as f64,
+        errors: errors as f64,
+        avg_tokens_per_session: if sessions_f > 0.0 {
+            tokens_f / sessions_f
+        } else {
+            0.0
+        },
+        tool_calls_per_session: if sessions_f > 0.0 {
+            tool_calls_f / sessions_f
+        } else {
+            0.0
+        },
+    })
+}
+
+fn build_comparison(
+    conn: &Connection,
+    current_range: &DateRange,
+    previous_range: &DateRange,
+    label: &str,
+) -> Result<PeriodComparison> {
+    let current = compute_period_metrics(conn, current_range)?;
+    let previous = compute_period_metrics(conn, previous_range)?;
+    let make = |key: &str, label: &str, unit: &str, cur: f64, prev: f64| -> MetricChange {
+        let absolute_change = cur - prev;
+        let relative_change_percent = if prev != 0.0 {
+            Some(absolute_change / prev * 100.0)
+        } else {
+            None
+        };
+        MetricChange {
+            key: key.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            current: cur,
+            previous: prev,
+            absolute_change,
+            relative_change_percent,
+            baseline_available: prev != 0.0,
+        }
+    };
+    let changes = vec![
+        make(
+            "sessions",
+            "Sessions",
+            "count",
+            current.sessions,
+            previous.sessions,
+        ),
+        make(
+            "active_projects",
+            "Active projects",
+            "count",
+            current.active_projects,
+            previous.active_projects,
+        ),
+        make(
+            "models_used",
+            "Models used",
+            "count",
+            current.models_used,
+            previous.models_used,
+        ),
+        make(
+            "tool_calls",
+            "Tool calls",
+            "count",
+            current.tool_calls,
+            previous.tool_calls,
+        ),
+        make(
+            "tokens",
+            "Tokens",
+            "tokens",
+            current.tokens,
+            previous.tokens,
+        ),
+        make(
+            "estimated_cost_usd",
+            "Est. cost",
+            "usd",
+            current.estimated_cost_usd,
+            previous.estimated_cost_usd,
+        ),
+        make(
+            "corrections",
+            "Correction signals",
+            "count",
+            current.corrections,
+            previous.corrections,
+        ),
+        make(
+            "errors",
+            "Error signals",
+            "count",
+            current.errors,
+            previous.errors,
+        ),
+        make(
+            "avg_tokens_per_session",
+            "Avg tokens / session",
+            "tokens",
+            current.avg_tokens_per_session,
+            previous.avg_tokens_per_session,
+        ),
+        make(
+            "tool_calls_per_session",
+            "Tool calls / session",
+            "ratio",
+            current.tool_calls_per_session,
+            previous.tool_calls_per_session,
+        ),
+    ];
+    Ok(PeriodComparison {
+        label: label.to_string(),
+        from: previous_range.from.clone(),
+        to: previous_range.to.clone(),
+        current,
+        previous,
+        changes,
+    })
+}
+
 /// Overview analytics with optional inclusive YYYY-MM-DD date bounds.
 ///
-/// When a range is supplied, every metric in the response (summary totals,
-/// daily usage, models, projects and tools) is scoped to that period.
-/// Model breakdowns are aggregated from `model_usage`, where each row is keyed
-/// by (session_id, model, day). Session counts per model are distinct, so a
-/// session that switches models is counted once for each model it used without
-/// double-counting days within the same model. Usage with missing model data is
-/// stored under `unknown` (or an adapter-specific placeholder such as
-/// `codex-unknown`) and remains visible in the model breakdown so no tokens or
-/// estimated cost are silently dropped; `total_models` excludes `unknown`.
+/// When a range is supplied, session-derived metrics are scoped to sessions
+/// started in that period while token/cost/model metrics use `model_usage.day`
+/// (actual recorded usage during the period). Model breakdowns are aggregated
+/// from `model_usage`, where each row is keyed by (session_id, model, day).
 pub fn get_overview_range(
     conn: &Connection,
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<OverviewResponse> {
-    let from = normalize_day(from);
-    let to = normalize_day(to);
+    let range = DateRange::from_strs(from, to);
+    get_overview_for_range(conn, &range, "none")
+}
+
+pub fn get_overview_with_options(
+    conn: &Connection,
+    range: &DateRange,
+    compare_mode: &str,
+) -> Result<OverviewResponse> {
+    get_overview_for_range(conn, range, compare_mode)
+}
+
+fn get_overview_for_range(
+    conn: &Connection,
+    range: &DateRange,
+    compare_mode: &str,
+) -> Result<OverviewResponse> {
+    let from = range.from.clone();
+    let to = range.to.clone();
     let range_active = from.is_some() || to.is_some();
 
+    let metrics = compute_period_metrics(conn, range)?;
+    let total_sessions = metrics.sessions as i64;
+    let total_tool_calls = metrics.tool_calls as i64;
+    let total_corrections = metrics.corrections as i64;
+    let total_errors = metrics.errors as i64;
+    let estimated_cost_usd = metrics.estimated_cost_usd;
+
     let (
-        total_sessions,
         total_input_tokens,
         total_output_tokens,
         total_cache_read_tokens,
-        total_tool_calls,
-        total_corrections,
-        total_errors,
-        estimated_cost_usd,
-    ) = conn.query_row(
+        total_cache_write_tokens,
+        priced_tokens,
+        unknown_model_tokens,
+    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
         "SELECT
-            COUNT(*),
-            COALESCE(SUM(s.input_tokens), 0),
-            COALESCE(SUM(s.output_tokens), 0),
-            COALESCE(SUM(s.cache_read_tokens), 0),
-            COALESCE(SUM(s.tool_call_count), 0),
-            COALESCE(SUM(s.correction_signals), 0),
-            COALESCE(SUM(s.error_signals), 0),
-            COALESCE(SUM(s.estimated_cost_usd), 0.0)
-         FROM sessions s
-         WHERE (?1 IS NULL OR substr(s.started_at, 1, 10) >= ?1)
-           AND (?2 IS NULL OR substr(s.started_at, 1, 10) <= ?2)",
-        params![from, to],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        },
-    )?;
-
-    let total_projects: i64 = if range_active {
-        conn.query_row(
-            "SELECT COUNT(DISTINCT s.project_id)
-             FROM sessions s
-             WHERE s.project_id IS NOT NULL
-               AND (?1 IS NULL OR substr(s.started_at, 1, 10) >= ?1)
-               AND (?2 IS NULL OR substr(s.started_at, 1, 10) <= ?2)",
-            params![from, to],
-            |r| r.get(0),
-        )?
-    } else {
-        conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?
-    };
-
-    let total_models: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT mu.model)
+            COALESCE(SUM(mu.input_tokens), 0),
+            COALESCE(SUM(mu.output_tokens), 0),
+            COALESCE(SUM(mu.cache_read_tokens), 0),
+            COALESCE(SUM(mu.cache_write_tokens), 0),
+            COALESCE(SUM(CASE WHEN COALESCE(mu.pricing_coverage, 1.0) > 0
+                THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens
+                ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN COALESCE(mu.pricing_coverage, 1.0) <= 0
+                THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens
+                ELSE 0 END), 0)
          FROM model_usage mu
-         WHERE mu.model IS NOT NULL
-           AND mu.model != ''
-           AND mu.model != 'unknown'
+         WHERE mu.day != '1970-01-01'
            AND mu.model != '<synthetic>'
            AND (?1 IS NULL OR mu.day >= ?1)
            AND (?2 IS NULL OR mu.day <= ?2)",
         params![from, to],
-        |r| r.get(0),
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?)),
     )?;
+    let total_billable_tokens = total_input_tokens
+        + total_output_tokens
+        + total_cache_read_tokens
+        + total_cache_write_tokens;
+    let token_pricing_coverage = if total_billable_tokens > 0 {
+        priced_tokens as f64 / total_billable_tokens as f64
+    } else {
+        1.0
+    };
+    let (sessions_zero_token, sessions_without_model_usage) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN (s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens) = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM model_usage mu WHERE mu.session_id = s.id) THEN 1 ELSE 0 END), 0)
+         FROM sessions s
+         WHERE (?1 IS NULL OR substr(s.started_at, 1, 10) >= ?1)
+           AND (?2 IS NULL OR substr(s.started_at, 1, 10) <= ?2)",
+        params![from, to],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    let token_telemetry_coverage = if total_sessions > 0 {
+        (total_sessions - sessions_zero_token) as f64 / total_sessions as f64
+    } else {
+        0.0
+    };
+
+    let total_projects: i64 = if range_active {
+        metrics.active_projects as i64
+    } else {
+        conn.query_row(
+            "SELECT COUNT(DISTINCT COALESCE(pi.canonical_project_id, p.id))
+             FROM projects p
+             LEFT JOIN project_identity pi ON pi.project_id = p.id",
+            [],
+            |r| r.get(0),
+        )?
+    };
+
+    let total_models: i64 = metrics.models_used as i64;
 
     // Complete daily coverage for the requested period; no arbitrary row cap.
     // `tokens` is input_tokens + output_tokens, matching the summary token cards.
@@ -352,9 +593,14 @@ pub fn get_overview_range(
             COALESCE(SUM(mu.input_tokens), 0),
             COALESCE(SUM(mu.output_tokens), 0),
             COALESCE(SUM(mu.cache_read_tokens), 0),
-            COALESCE(SUM(mu.estimated_cost_usd), 0.0)
+            COALESCE(SUM(mu.cache_write_tokens), 0),
+            COALESCE(SUM(mu.estimated_cost_usd), 0.0),
+            CASE WHEN SUM(CASE WHEN COALESCE(mu.pricing_status, 'estimated') = 'unknown_model' THEN 1 ELSE 0 END) > 0
+                 THEN 'includes_unknown_model'
+                 ELSE 'estimated' END
          FROM model_usage mu
          WHERE mu.model != '<synthetic>'
+           AND mu.day != '1970-01-01'
            AND (?1 IS NULL OR mu.day >= ?1)
            AND (?2 IS NULL OR mu.day <= ?2)
          GROUP BY mu.model
@@ -371,7 +617,9 @@ pub fn get_overview_range(
                 input_tokens: r.get(3)?,
                 output_tokens: r.get(4)?,
                 cache_read_tokens: r.get(5)?,
-                estimated_cost_usd: r.get(6)?,
+                cache_write_tokens: r.get(6)?,
+                estimated_cost_usd: r.get(7)?,
+                pricing_status: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -398,6 +646,19 @@ pub fn get_overview_range(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let comparison = {
+        let today = Utc::now().date_naive();
+        range.comparison(compare_mode, today).and_then(|prev| {
+            let label = match compare_mode.trim().to_lowercase().as_str() {
+                "previous_month" | "month" => "Previous month",
+                "previous_year" | "year" => "Previous year",
+                _ if range.is_empty() => "Previous month",
+                _ => "Previous equivalent period",
+            };
+            build_comparison(conn, range, &prev, label).ok()
+        })
+    };
+
     Ok(OverviewResponse {
         total_sessions,
         total_projects,
@@ -405,16 +666,26 @@ pub fn get_overview_range(
         total_input_tokens,
         total_output_tokens,
         total_cache_read_tokens,
+        total_cache_write_tokens,
         total_tool_calls,
         total_corrections,
         total_errors,
         estimated_cost_usd,
+        sessions_without_model_usage,
+        sessions_zero_token,
+        token_telemetry_coverage,
+        pricing_source: crate::pricing::PRICING_SOURCE.to_string(),
+        pricing_version: crate::pricing::PRICING_VERSION.to_string(),
+        token_pricing_coverage,
+        unknown_model_tokens,
         daily_usage,
         top_models,
         top_projects,
         top_tools,
+        range_kind: range.kind.clone(),
         range_from: from,
         range_to: to,
+        comparison,
     })
 }
 
@@ -432,17 +703,19 @@ pub fn list_projects_range(
     let to = normalize_day(to);
     let mut stmt = conn.prepare(
         "SELECT
-            p.id, p.name, p.root_path, p.primary_language, p.has_agents_md, p.has_claude_md,
-            COUNT(s.id) AS sessions,
+            cp.id, cp.name, cp.root_path, cp.primary_language, cp.has_agents_md, cp.has_claude_md,
+            COUNT(DISTINCT s.id) AS sessions,
             COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS toks,
             COALESCE(SUM(s.estimated_cost_usd), 0.0) AS cost,
             COALESCE(SUM(s.correction_signals), 0) AS corr,
             COALESCE(SUM(s.error_signals), 0) AS errs
          FROM projects p
+         LEFT JOIN project_identity pi ON pi.project_id = p.id
+         JOIN projects cp ON cp.id = COALESCE(pi.canonical_project_id, p.id)
          LEFT JOIN sessions s ON s.project_id = p.id
            AND (?1 IS NULL OR substr(s.started_at, 1, 10) >= ?1)
            AND (?2 IS NULL OR substr(s.started_at, 1, 10) <= ?2)
-         GROUP BY p.id
+         GROUP BY cp.id
          HAVING (?1 IS NULL AND ?2 IS NULL) OR COUNT(s.id) > 0
          ORDER BY cost DESC, sessions DESC
          LIMIT ?3",
@@ -476,39 +749,87 @@ pub fn list_sessions_page(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<SessionListItem>, bool)> {
+    list_sessions_page_filtered(conn, source, project_id, None, limit, offset)
+}
+
+pub fn list_sessions_page_filtered(
+    conn: &Connection,
+    source: Option<&str>,
+    project_id: Option<i64>,
+    quality: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<SessionListItem>, bool)> {
+    list_sessions_page_scoped(conn, source, project_id, quality, None, None, limit, offset)
+}
+
+/// Fetch a page of sessions with source, project, quality and optional inclusive
+/// UTC date bounds on `sessions.started_at`.
+#[allow(clippy::too_many_arguments)]
+pub fn list_sessions_page_scoped(
+    conn: &Connection,
+    source: Option<&str>,
+    project_id: Option<i64>,
+    quality: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<SessionListItem>, bool)> {
     let limit = limit.max(1);
     let offset = offset.max(0);
     let fetch_limit = limit.saturating_add(1);
-    let mut stmt = conn.prepare(
+    let from_day = normalize_day(from);
+    let to_day = normalize_day(to);
+    let quality_clause = match quality.unwrap_or("").trim().to_lowercase().as_str() {
+        "unassociated" => " AND s.project_id IS NULL",
+        "missing_timestamps" => " AND (s.started_at IS NULL OR s.started_at = '')",
+        "unknown_model" => " AND (s.primary_model IS NULL OR s.primary_model = '' OR s.primary_model = 'unknown' OR s.primary_model = '<synthetic>')",
+        "zero_tokens" => " AND (s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens) = 0",
+        "missing_tool_telemetry" => " AND s.tool_call_count = 0 AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.session_id = s.id)",
+        "no_model_usage" => " AND NOT EXISTS (SELECT 1 FROM model_usage mu WHERE mu.session_id = s.id)",
+        "inferred_project" => " AND s.project_provenance = 'inferred_tool_paths'",
+        "explicit_project" => " AND s.project_provenance = 'explicit_cwd'",
+        _ => "",
+    };
+    let sql = format!(
         "SELECT
             s.id, s.source_name, p.name, s.title, s.primary_model, s.started_at,
             s.message_count, s.tool_call_count, s.input_tokens, s.output_tokens,
             s.estimated_cost_usd, s.correction_signals, s.error_signals
          FROM sessions s
-         LEFT JOIN projects p ON p.id = s.project_id
+         LEFT JOIN project_identity pi ON pi.project_id = s.project_id
+         LEFT JOIN projects p ON p.id = COALESCE(pi.canonical_project_id, s.project_id)
          WHERE (?1 IS NULL OR s.source_name = ?1)
-           AND (?2 IS NULL OR s.project_id = ?2)
+           AND (?2 IS NULL OR COALESCE(pi.canonical_project_id, s.project_id) = ?2)
+           AND (?3 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) >= ?3))
+           AND (?4 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) <= ?4))
+           {quality_clause}
          ORDER BY COALESCE(s.started_at, '') DESC, s.id ASC
-         LIMIT ?3 OFFSET ?4",
-    )?;
+         LIMIT ?5 OFFSET ?6"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt
-        .query_map(params![source, project_id, fetch_limit, offset], |r| {
-            Ok(SessionListItem {
-                id: r.get(0)?,
-                source_name: r.get(1)?,
-                project_name: r.get(2)?,
-                title: r.get(3)?,
-                primary_model: r.get(4)?,
-                started_at: r.get(5)?,
-                message_count: r.get(6)?,
-                tool_call_count: r.get(7)?,
-                input_tokens: r.get(8)?,
-                output_tokens: r.get(9)?,
-                estimated_cost_usd: r.get(10)?,
-                correction_signals: r.get(11)?,
-                error_signals: r.get(12)?,
-            })
-        })?
+        .query_map(
+            params![source, project_id, from_day, to_day, fetch_limit, offset],
+            |r| {
+                Ok(SessionListItem {
+                    id: r.get(0)?,
+                    source_name: r.get(1)?,
+                    project_name: r.get(2)?,
+                    title: r.get(3)?,
+                    primary_model: r.get(4)?,
+                    started_at: r.get(5)?,
+                    message_count: r.get(6)?,
+                    tool_call_count: r.get(7)?,
+                    input_tokens: r.get(8)?,
+                    output_tokens: r.get(9)?,
+                    estimated_cost_usd: r.get(10)?,
+                    correction_signals: r.get(11)?,
+                    error_signals: r.get(12)?,
+                })
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     let has_more = rows.len() as i64 > limit;
     if has_more {
@@ -885,6 +1206,123 @@ mod tests {
         assert_eq!(model_family("minimax-m2"), "open");
         assert_eq!(model_family("claude-opus-5-5"), "claude");
         assert_eq!(model_family("mystery-model"), "other");
+    }
+
+    #[test]
+    fn empty_historical_range_and_zero_denominator_comparison() {
+        let conn = memory_db();
+        insert_session(&conn, "s1", "claude_code", "2026-07-10T10:00:00Z");
+        conn.execute(
+            "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, turns, estimated_cost_usd)
+             VALUES ('s1', 'gemini-2.5-pro', '2026-07-10', 100, 20, 0, 0, 1, 0.01)",
+            [],
+        )
+        .unwrap();
+        let empty = get_overview_range(&conn, Some("2025-01-01"), Some("2025-01-31")).unwrap();
+        assert_eq!(empty.total_sessions, 0);
+        assert_eq!(empty.total_input_tokens, 0);
+        assert!(empty.daily_usage.is_empty());
+        assert!(empty.top_models.is_empty());
+
+        let range = DateRange::resolve_at(
+            Some("custom"),
+            Some("2026-07-01"),
+            Some("2026-07-15"),
+            chrono::NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+        );
+        let overview = get_overview_with_options(&conn, &range, "previous").unwrap();
+        let comparison = overview.comparison.expect("comparison present");
+        assert_eq!(comparison.previous.sessions, 0.0);
+        let sessions_change = comparison
+            .changes
+            .iter()
+            .find(|c| c.key == "sessions")
+            .unwrap();
+        assert!(!sessions_change.baseline_available);
+        assert!(sessions_change.relative_change_percent.is_none());
+    }
+
+    #[test]
+    fn session_quality_filters_select_affected_rows() {
+        let conn = memory_db();
+        insert_session(&conn, "assoc", "claude_code", "2026-07-10T10:00:00Z");
+        conn.execute("INSERT INTO projects (id,name,root_path,created_at,updated_at) VALUES (1,'p','/tmp/synthetic/p','2026-01-01','2026-01-01')", []).unwrap();
+        conn.execute("UPDATE sessions SET project_id = 1, project_provenance='explicit_cwd', project_confidence=1.0 WHERE id='assoc'", []).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, source_name, title, primary_model, started_at) VALUES ('missing','claude_code','Missing','<synthetic>',NULL)",
+            [],
+        )
+        .unwrap();
+        let (rows, _) =
+            list_sessions_page_filtered(&conn, None, None, Some("unassociated"), 50, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "missing");
+        let (rows, _) =
+            list_sessions_page_filtered(&conn, None, None, Some("missing_timestamps"), 50, 0)
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (rows, _) =
+            list_sessions_page_filtered(&conn, None, None, Some("unknown_model"), 50, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        let (rows, _) =
+            list_sessions_page_filtered(&conn, None, None, Some("zero_tokens"), 50, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn overview_distinguishes_token_types_cost_and_missing_instrumentation() {
+        let conn = memory_db();
+        insert_session(&conn, "s1", "claude_code", "2026-08-01T10:00:00Z");
+        conn.execute(
+            "UPDATE sessions SET input_tokens = 1000, output_tokens = 200, cache_read_tokens = 50, cache_write_tokens = 25, estimated_cost_usd = 0.5 WHERE id = 's1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, turns, estimated_cost_usd, pricing_status, pricing_coverage)
+             VALUES ('s1','claude-sonnet-5-5','2026-08-01',1000,200,50,25,1,0.5,'estimated',1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, turns, estimated_cost_usd, pricing_status, pricing_coverage)
+             VALUES ('s1','mystery-model','2026-08-01',300,0,0,0,1,0.0,'unknown_model',0.0)",
+            [],
+        )
+        .unwrap();
+        // Second session has no recorded tokens / model usage rows.
+        conn.execute(
+            "INSERT INTO sessions (id, source_name, title, primary_model, started_at) VALUES ('s2','claude_code','No usage','unknown','2026-08-02T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let overview = get_overview_for_test(&conn);
+        assert_eq!(overview.total_input_tokens, 1300);
+        assert_eq!(overview.total_output_tokens, 200);
+        assert_eq!(overview.total_cache_read_tokens, 50);
+        assert_eq!(overview.total_cache_write_tokens, 25);
+        assert_eq!(overview.sessions_zero_token, 1);
+        assert_eq!(overview.sessions_without_model_usage, 1);
+        assert_eq!(overview.unknown_model_tokens, 300);
+        assert!(overview.token_pricing_coverage < 1.0);
+        assert_eq!(overview.pricing_source, crate::pricing::PRICING_SOURCE);
+        let model = overview
+            .top_models
+            .iter()
+            .find(|m| m.model == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(model.cache_write_tokens, 25);
+        assert_eq!(model.pricing_status, "estimated");
+        let unknown = overview
+            .top_models
+            .iter()
+            .find(|m| m.model == "mystery-model")
+            .unwrap();
+        assert_eq!(unknown.pricing_status, "includes_unknown_model");
+    }
+
+    fn get_overview_for_test(conn: &Connection) -> OverviewResponse {
+        get_overview(conn).unwrap()
     }
 
     #[test]

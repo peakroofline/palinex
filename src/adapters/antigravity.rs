@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -91,12 +92,13 @@ fn index_antigravity_file(
     let session_id = format!("antigravity:{conversation_id}");
 
     let mut title: Option<String> = None;
+    let mut cwd: Option<String> = None;
     let mut started_at: Option<String> = None;
     let mut ended_at: Option<String> = None;
     let mut primary_model: Option<String> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
     let mut seq = 0i64;
-    let mut pending_tool_calls: Vec<String> = Vec::new();
+    let mut pending_tool_calls: VecDeque<String> = VecDeque::new();
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else { continue };
@@ -110,6 +112,9 @@ fn index_antigravity_file(
         let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if rec_type == "SYSTEM_MESSAGE" {
             continue;
+        }
+        if cwd.is_none() {
+            cwd = find_nested_workspace_path(&val);
         }
         let ts = extract_timestamp(
             val.get("created_at")
@@ -163,10 +168,44 @@ fn index_antigravity_file(
                 if primary_model.is_none() {
                     primary_model = model.clone();
                 }
-                let input_tokens = token_value(&val, &["input_tokens", "inputTokens", "input"]);
-                let output_tokens = token_value(&val, &["output_tokens", "outputTokens", "output"]);
-                let cache_read_tokens =
-                    token_value(&val, &["cache_read_tokens", "cached_tokens", "cacheRead"]);
+                let input_tokens = token_value(
+                    &val,
+                    &[
+                        "input_tokens",
+                        "inputTokens",
+                        "input",
+                        "prompt_tokens",
+                        "promptTokens",
+                    ],
+                );
+                let output_tokens = token_value(
+                    &val,
+                    &[
+                        "output_tokens",
+                        "outputTokens",
+                        "output",
+                        "completion_tokens",
+                        "completionTokens",
+                    ],
+                );
+                let cache_read_tokens = token_value(
+                    &val,
+                    &[
+                        "cache_read_tokens",
+                        "cached_tokens",
+                        "cacheRead",
+                        "cache_read_input_tokens",
+                        "cached_input_tokens",
+                    ],
+                );
+                let cache_write_tokens = token_value(
+                    &val,
+                    &[
+                        "cache_write_tokens",
+                        "cacheWrite",
+                        "cache_creation_input_tokens",
+                    ],
+                );
                 let content = extract_content(
                     val.get("content")
                         .or_else(|| val.get("text"))
@@ -191,6 +230,7 @@ fn index_antigravity_file(
                 ev.input_tokens = input_tokens;
                 ev.output_tokens = output_tokens;
                 ev.cache_read_tokens = cache_read_tokens;
+                ev.cache_write_tokens = cache_write_tokens;
                 events.push(ev);
 
                 pending_tool_calls.clear();
@@ -227,7 +267,7 @@ fn index_antigravity_file(
                     use_ev.tool_name = Some(name);
                     use_ev.tool_call_id = Some(call_id.clone());
                     events.push(use_ev);
-                    pending_tool_calls.push(call_id);
+                    pending_tool_calls.push_back(call_id);
                 }
             }
             "GENERIC" => {
@@ -245,12 +285,8 @@ fn index_antigravity_file(
                         .or_else(|| val.get("result"))
                         .or_else(|| val.get("text")),
                 );
-                let result_for = if pending_tool_calls.len() == 1 {
-                    Some(pending_tool_calls[0].clone())
-                } else {
-                    None
-                };
-                pending_tool_calls.clear();
+                // Pair results in FIFO order with pending calls from the preceding planner response.
+                let result_for = pending_tool_calls.pop_front();
                 seq += 1;
                 let mut ev = ParsedEvent::new(
                     seq,
@@ -274,6 +310,7 @@ fn index_antigravity_file(
     let mut session = ParsedSession::new(session_id, "antigravity");
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title.or_else(|| Some(format!("Antigravity {conversation_id}")));
+    session.cwd = cwd;
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;
@@ -298,12 +335,71 @@ fn extract_timestamp(value: Option<&Value>) -> Option<String> {
     None
 }
 
+fn find_nested_workspace_path(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map {
+                let lower = key.to_lowercase();
+                if [
+                    "cwd",
+                    "workspace",
+                    "workspace_path",
+                    "workspacepath",
+                    "workspace_folder",
+                    "workspacefolder",
+                    "project_root",
+                    "projectroot",
+                    "project_path",
+                ]
+                .contains(&lower.as_str())
+                {
+                    if let Some(s) = val.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty()
+                            && (trimmed.starts_with('/')
+                                || trimmed.starts_with('\\')
+                                || trimmed.as_bytes().get(1) == Some(&b':'))
+                        {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+                if lower == "workspace" {
+                    if let Some(obj) = val.as_object() {
+                        for nested_key in ["path", "cwd", "root", "directory", "folder"] {
+                            if let Some(s) = obj.get(nested_key).and_then(|v| v.as_str()) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty()
+                                    && (trimmed.starts_with('/')
+                                        || trimmed.starts_with('\\')
+                                        || trimmed.as_bytes().get(1) == Some(&b':'))
+                                {
+                                    return Some(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(found) = find_nested_workspace_path(val) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_nested_workspace_path),
+        _ => None,
+    }
+}
+
 fn token_value(val: &Value, keys: &[&str]) -> i64 {
     for container in [
         Some(val),
         val.get("usage"),
         val.get("tokens"),
         val.get("token_usage"),
+        val.get("tokenUsage"),
+        val.get("metrics"),
+        val.get("stats"),
     ]
     .into_iter()
     .flatten()
@@ -385,6 +481,48 @@ fn clean_user_request(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::adapters::test_support::{count, memory_db};
+
+    #[test]
+    fn parses_nested_workspace_and_pairs_multiple_pending_tool_results_fifo() {
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_antigravity_fifo_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("conv-fifo").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let lines = [
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-07-02T10:00:00Z","content":"<USER_REQUEST>Run two tools</USER_REQUEST>","metadata":{"workspace":{"path":"/tmp/synthetic/antigravity"}}}"#,
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-07-02T10:00:01Z","model":"gemini-4-neon-medium","usage":{"inputTokens":100,"outputTokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":3},"content":"Running","tool_calls":[{"id":"call-a","name":"first_tool","args":{}},{"id":"call-b","name":"second_tool","args":{}}]}"#,
+            r#"{"type":"GENERIC","created_at":"2026-07-02T10:00:02Z","exit_code":0,"content":"ok"}"#,
+            r#"{"type":"GENERIC","created_at":"2026-07-02T10:00:03Z","exit_code":1,"content":"failed"}"#,
+        ];
+        std::fs::write(logs.join("transcript.jsonl"), lines.join("\n")).unwrap();
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        index_antigravity_dir(&mut conn, &dir, &mut summary).unwrap();
+        let (cwd, input, output, cache_r): (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT cwd, input_tokens, output_tokens, cache_read_tokens FROM sessions WHERE id = 'antigravity:conv-fifo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(cwd, "/tmp/synthetic/antigravity");
+        assert_eq!(input, 100);
+        assert_eq!(output, 20);
+        assert_eq!(cache_r, 5);
+        let (first_err, second_err): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT is_error FROM tool_calls WHERE tool_name='first_tool'), (SELECT is_error FROM tool_calls WHERE tool_name='second_tool')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(first_err, 0);
+        assert_eq!(second_err, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn indexes_synthetic_antigravity_transcript_and_skips_full() {

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::Utc;
 use directories::BaseDirs;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -286,13 +286,10 @@ pub fn upsert_project_for_cwd(conn: &Connection, cwd: &str) -> Result<Option<i64
     }
 
     let root = normalize_project_root(Path::new(trimmed));
-    let root_str = root.to_string_lossy().to_string();
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let now = Utc::now().to_rfc3339();
 
-    if let Ok(existing_id) = conn.query_row(
-        "SELECT id FROM projects WHERE root_path = ?1",
-        params![root_str],
-        |row| row.get::<_, i64>(0),
-    ) {
+    if let Some(existing_id) = find_project_by_root(conn, &root_str)? {
         return Ok(Some(existing_id));
     }
 
@@ -301,18 +298,40 @@ pub fn upsert_project_for_cwd(conn: &Connection, cwd: &str) -> Result<Option<i64
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| root_str.clone());
+    let git_remote = extract_git_remote(&root);
+
+    // A moved or renamed local checkout with the same git remote and a missing
+    // old location reuses the existing project row instead of splitting history.
+    if let Some(ref remote) = git_remote {
+        if let Some((existing_id, old_root)) = conn
+            .query_row(
+                "SELECT id, root_path FROM projects WHERE git_remote = ?1 ORDER BY id LIMIT 1",
+                params![remote],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if !Path::new(&old_root).exists() {
+                conn.execute(
+                    "UPDATE projects SET name = ?1, root_path = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![name, root_str, now, existing_id],
+                )?;
+                return Ok(Some(existing_id));
+            }
+        }
+    }
 
     let (primary_language, manifests, has_agents_md, has_claude_md) = inspect_manifests(&root);
     let manifests_json = serde_json::to_string(&manifests).unwrap_or_else(|_| "[]".to_string());
-    let now = Utc::now().to_rfc3339();
 
     conn.execute(
-        "INSERT INTO projects (name, root_path, primary_language, manifests_json, has_agents_md, has_claude_md, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO projects (name, root_path, git_remote, primary_language, manifests_json, has_agents_md, has_claude_md, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(root_path) DO UPDATE SET updated_at = excluded.updated_at",
         params![
             name,
             root_str,
+            git_remote,
             primary_language,
             manifests_json,
             if has_agents_md { 1 } else { 0 },
@@ -322,21 +341,38 @@ pub fn upsert_project_for_cwd(conn: &Connection, cwd: &str) -> Result<Option<i64
         ],
     )?;
 
-    let id = conn.query_row(
-        "SELECT id FROM projects WHERE root_path = ?1",
-        params![root_str],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let id = find_project_by_root(conn, &root_str)?
+        .ok_or_else(|| anyhow::anyhow!("failed to read inserted project row"))?;
     Ok(Some(id))
 }
 
-fn normalize_project_root(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
+fn find_project_by_root(conn: &Connection, root_str: &str) -> Result<Option<i64>> {
+    let normalized = root_str.replace('\\', "/");
+    let sql = if cfg!(windows) {
+        "SELECT id FROM projects WHERE REPLACE(root_path, '\\', '/') = ?1 COLLATE NOCASE LIMIT 1"
+    } else {
+        "SELECT id FROM projects WHERE REPLACE(root_path, '\\', '/') = ?1 LIMIT 1"
+    };
+    let id = conn
+        .query_row(sql, params![normalized], |row| row.get::<_, i64>(0))
+        .optional()?;
+    Ok(id)
+}
+
+pub fn normalize_project_root(path: &Path) -> PathBuf {
+    let cleaned = clean_path(path);
+    if !cleaned.exists() {
+        return cleaned;
     }
-    let mut cur = path.to_path_buf();
-    for _ in 0..6 {
+    let canonical = std::fs::canonicalize(&cleaned)
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| cleaned.clone());
+    let mut cur = canonical.clone();
+    for _ in 0..8 {
         if cur.join(".git").exists() {
+            if let Some(worktree_root) = resolve_worktree_root(&cur) {
+                return worktree_root;
+            }
             return cur;
         }
         let Some(parent) = cur.parent() else {
@@ -344,7 +380,361 @@ fn normalize_project_root(path: &Path) -> PathBuf {
         };
         cur = parent.to_path_buf();
     }
-    path.to_path_buf()
+    canonical
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(std::ffi::OsString::from(trimmed))
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn resolve_worktree_root(root: &Path) -> Option<PathBuf> {
+    let dotgit = root.join(".git");
+    if dotgit.is_dir() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let raw = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(|s| s.trim())?;
+    let gitdir_path = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let gitdir = std::fs::canonicalize(&gitdir_path).ok()?;
+    let gitdir = strip_verbatim_prefix(&gitdir);
+    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let common_path = gitdir.join(common.trim());
+        if let Ok(common_dir) = std::fs::canonicalize(common_path) {
+            let common_dir = strip_verbatim_prefix(&common_dir);
+            if common_dir.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                if let Some(parent) = common_dir.parent() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    let components: Vec<_> = gitdir.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        if comp.as_os_str() == ".git"
+            && components
+                .get(idx + 1)
+                .map(|c| c.as_os_str() == "worktrees")
+                .unwrap_or(false)
+        {
+            let main_root: PathBuf = components[..idx].iter().collect();
+            if !main_root.as_os_str().is_empty() {
+                return Some(main_root);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ProjectIdentitySummary {
+    pub raw_projects: i64,
+    pub canonical_projects: i64,
+    pub merged_projects: i64,
+    pub worktree_merged: i64,
+    pub path_collisions: i64,
+    pub moved_merged: i64,
+    pub unresolved_worktrees: i64,
+}
+
+pub fn canonical_path_key(raw: &str) -> (String, Option<String>, bool) {
+    let mut path = raw.trim().replace('\\', "/");
+    while path.contains("//") && !path.starts_with("//") {
+        path = path.replace("//", "/");
+    }
+    let path = path.trim_end_matches('/').to_string();
+    let key = if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.clone()
+    };
+    if let Some(idx) = key.find("/.claude/worktrees/") {
+        let parent = path[..idx].trim_end_matches('/').to_string();
+        let parent_key = if cfg!(windows) {
+            parent.to_lowercase()
+        } else {
+            parent
+        };
+        return (parent_key.clone(), Some(parent_key), true);
+    }
+    (key, None, false)
+}
+
+pub fn recompute_project_identities(conn: &mut Connection) -> Result<ProjectIdentitySummary> {
+    let projects: Vec<(i64, String, Option<String>)> = {
+        let mut stmt =
+            conn.prepare("SELECT id, root_path, git_remote FROM projects ORDER BY id")?;
+        let collected = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+    let now = Utc::now().to_rfc3339();
+    let mut assignments: std::collections::BTreeMap<i64, (i64, String, String, f64, Option<i64>)> =
+        std::collections::BTreeMap::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<(i64, bool)>> =
+        std::collections::BTreeMap::new();
+    for (id, root, _) in &projects {
+        let (key, _, worktree) = canonical_path_key(root);
+        groups.entry(key).or_default().push((*id, worktree));
+    }
+    for (key, members) in &groups {
+        let rep = members
+            .iter()
+            .filter(|(_, wt)| !*wt)
+            .map(|(id, _)| *id)
+            .min()
+            .unwrap_or_else(|| members.iter().map(|(id, _)| *id).min().unwrap_or(0));
+        for (id, worktree) in members {
+            let reason = if *id == rep {
+                "canonical"
+            } else if *worktree {
+                "worktree_parent"
+            } else {
+                "path_normalized"
+            };
+            let confidence = if *id == rep {
+                1.0
+            } else if *worktree {
+                0.95
+            } else {
+                1.0
+            };
+            assignments.insert(
+                *id,
+                (
+                    rep,
+                    key.clone(),
+                    reason.to_string(),
+                    confidence,
+                    if *worktree { Some(rep) } else { None },
+                ),
+            );
+        }
+    }
+
+    // Moved checkouts: reuse an existing project identity only when exactly one
+    // of the same-remote paths exists on disk and the other path is missing.
+    let mut by_remote: std::collections::BTreeMap<String, Vec<i64>> =
+        std::collections::BTreeMap::new();
+    for (id, _, remote) in &projects {
+        if let Some(remote) = remote.as_deref().filter(|r| !r.trim().is_empty()) {
+            by_remote.entry(remote.to_string()).or_default().push(*id);
+        }
+    }
+    for ids in by_remote.values() {
+        if ids.len() < 2 {
+            continue;
+        }
+        let mut existing = Vec::new();
+        let mut missing = Vec::new();
+        for id in ids {
+            let root = projects
+                .iter()
+                .find(|(p, _, _)| p == id)
+                .map(|(_, r, _)| r.clone());
+            if let Some(root) = root {
+                if Path::new(&root).exists() {
+                    existing.push(*id);
+                } else {
+                    missing.push(*id);
+                }
+            }
+        }
+        if existing.len() == 1 {
+            let target = existing[0];
+            let target_assignment = assignments.get(&target).cloned();
+            if let Some((canonical, key, _, _, _)) = target_assignment {
+                for id in missing {
+                    if let Some(entry) = assignments.get_mut(&id) {
+                        if entry.0 == id {
+                            *entry = (
+                                canonical,
+                                key.clone(),
+                                "git_remote_moved".to_string(),
+                                0.9,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM project_identity", [])?;
+    tx.execute("DELETE FROM project_path_aliases", [])?;
+    let mut summary = ProjectIdentitySummary {
+        raw_projects: projects.len() as i64,
+        ..Default::default()
+    };
+    let mut canonical_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    for (id, root, _) in &projects {
+        let Some((canonical, key, reason, confidence, worktree_parent)) = assignments.get(id)
+        else {
+            continue;
+        };
+        canonical_ids.insert(*canonical);
+        if *id != *canonical {
+            summary.merged_projects += 1;
+            match reason.as_str() {
+                "worktree_parent" => summary.worktree_merged += 1,
+                "path_normalized" => summary.path_collisions += 1,
+                "git_remote_moved" => summary.moved_merged += 1,
+                _ => {}
+            }
+        }
+        if reason == "worktree_parent" && *id == *canonical {
+            summary.unresolved_worktrees += 1;
+        }
+        tx.execute(
+            "INSERT INTO project_identity (
+                project_id, canonical_project_id, canonical_key, identity_reason,
+                identity_confidence, worktree_parent_id, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, canonical, key, reason, confidence, worktree_parent, now],
+        )?;
+        tx.execute(
+            "INSERT INTO project_path_aliases (
+                alias_path, project_id, canonical_project_id, alias_reason, created_at
+             ) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(alias_path) DO UPDATE SET
+                project_id = excluded.project_id,
+                canonical_project_id = excluded.canonical_project_id,
+                alias_reason = excluded.alias_reason,
+                created_at = excluded.created_at",
+            params![root.replace('\\', "/"), id, canonical, reason, now],
+        )?;
+    }
+    summary.canonical_projects = canonical_ids.len() as i64;
+    tx.commit()?;
+    Ok(summary)
+}
+
+pub fn get_project_identity_summary(conn: &Connection) -> Result<ProjectIdentitySummary> {
+    let raw_projects: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+    let canonical_projects: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT canonical_project_id) FROM project_identity",
+        [],
+        |r| r.get(0),
+    )?;
+    let merged_projects: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM project_identity WHERE project_id != canonical_project_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let worktree_merged: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM project_identity WHERE identity_reason = 'worktree_parent' AND project_id != canonical_project_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let path_collisions: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM project_identity WHERE identity_reason = 'path_normalized' AND project_id != canonical_project_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let moved_merged: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM project_identity WHERE identity_reason = 'git_remote_moved' AND project_id != canonical_project_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let unresolved_worktrees: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM project_identity WHERE identity_reason = 'worktree_parent' AND project_id = canonical_project_id",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(ProjectIdentitySummary {
+        raw_projects,
+        canonical_projects,
+        merged_projects,
+        worktree_merged,
+        path_collisions,
+        moved_merged,
+        unresolved_worktrees,
+    })
+}
+
+pub fn extract_git_remote(root: &Path) -> Option<String> {
+    let dotgit = root.join(".git");
+    let gitdir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        let raw = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+            .map(|s| s.trim())?;
+        let p = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            root.join(raw)
+        };
+        let p = std::fs::canonicalize(&p).ok()?;
+        strip_verbatim_prefix(&p)
+    };
+    let config_path = if gitdir.join("config").exists() {
+        gitdir.join("config")
+    } else if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let common_dir = std::fs::canonicalize(gitdir.join(common.trim())).ok()?;
+        let common_dir = strip_verbatim_prefix(&common_dir);
+        common_dir.join("config")
+    } else {
+        return None;
+    };
+    let config = std::fs::read_to_string(config_path).ok()?;
+    let mut in_remote = false;
+    let mut is_origin = false;
+    let mut first_url: Option<String> = None;
+    let mut origin_url: Option<String> = None;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_remote = trimmed.starts_with("[remote ");
+            is_origin = trimmed.starts_with("[remote \"origin\"]")
+                || trimmed.starts_with("[remote 'origin']");
+            continue;
+        }
+        if !in_remote {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("url") {
+                let value = value.trim().trim_matches('"').to_string();
+                if value.is_empty() {
+                    continue;
+                }
+                if first_url.is_none() {
+                    first_url = Some(value.clone());
+                }
+                if is_origin {
+                    origin_url = Some(value);
+                }
+            }
+        }
+    }
+    origin_url.or(first_url)
 }
 
 fn inspect_manifests(root: &Path) -> (Option<String>, Vec<String>, bool, bool) {
@@ -385,4 +775,143 @@ fn inspect_manifests(root: &Path) -> (Option<String>, Vec<String>, bool, bool) {
     let has_claude = root.join("CLAUDE.md").exists();
 
     (lang, manifests, has_agents, has_claude)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::test_support::memory_db;
+
+    #[test]
+    fn normalizes_project_root_and_avoids_duplicate_paths() {
+        let base = std::env::temp_dir().join(format!("palinex_disc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let conn = memory_db();
+        let id1 = upsert_project_for_cwd(&conn, &repo.join("sub").to_string_lossy())
+            .unwrap()
+            .unwrap();
+        let with_slash = format!("{}/", repo.to_string_lossy());
+        let id2 = upsert_project_for_cwd(&conn, &with_slash).unwrap().unwrap();
+        assert_eq!(id1, id2);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let root: String = conn
+            .query_row(
+                "SELECT root_path FROM projects WHERE id = ?1",
+                params![id1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!root.ends_with('/'));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_worktree_gitdir_to_main_repository() {
+        let base = std::env::temp_dir().join(format!("palinex_wt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main = base.join("main-repo");
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("feature")).unwrap();
+        let worktree = base.join("feature-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main.join(".git")
+                    .join("worktrees")
+                    .join("feature")
+                    .display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("feature")).unwrap();
+        std::fs::write(
+            main.join(".git")
+                .join("worktrees")
+                .join("feature")
+                .join("commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        let resolved = normalize_project_root(&worktree);
+        assert_eq!(
+            resolved.file_name().and_then(|s| s.to_str()),
+            Some("main-repo")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_project_identity_merges_path_variants_and_worktrees() {
+        let mut conn = memory_db();
+        conn.execute_batch(
+            "INSERT INTO projects (id,name,root_path,created_at,updated_at) VALUES
+                (1,'repo','C:/Synthetic/Repo','2026-01-01','2026-01-01'),
+                (2,'repo-alias','C:\\\\Synthetic\\\\Repo\\\\','2026-01-01','2026-01-01'),
+                (3,'worktree','C:/Synthetic/Repo/.claude/worktrees/feature','2026-01-01','2026-01-01'),
+                (4,'other','C:/Synthetic/Other','2026-01-01','2026-01-01'),
+                (5,'other-alias','C:/Synthetic/Other/','2026-01-01','2026-01-01');",
+        )
+        .unwrap();
+        let summary = recompute_project_identities(&mut conn).unwrap();
+        assert_eq!(summary.raw_projects, 5);
+        assert_eq!(summary.canonical_projects, 2);
+        assert_eq!(summary.merged_projects, 3);
+        assert_eq!(summary.worktree_merged, 1);
+        assert_eq!(summary.path_collisions, 2);
+        let canonical: i64 = conn
+            .query_row(
+                "SELECT canonical_project_id FROM project_identity WHERE project_id = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(canonical, 1);
+        let aliases: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_path_aliases", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(aliases, 5);
+    }
+
+    #[test]
+    fn extracts_git_remote_and_reuses_moved_project_row() {
+        let base = std::env::temp_dir().join(format!("palinex_remote_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_repo = base.join("old-name");
+        std::fs::create_dir_all(old_repo.join(".git")).unwrap();
+        std::fs::write(
+            old_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/synthetic/repo.git\n",
+        )
+        .unwrap();
+        let conn = memory_db();
+        let id1 = upsert_project_for_cwd(&conn, &old_repo.to_string_lossy())
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(&old_repo).unwrap();
+        let new_repo = base.join("new-name");
+        std::fs::create_dir_all(new_repo.join(".git")).unwrap();
+        std::fs::write(
+            new_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/synthetic/repo.git\n",
+        )
+        .unwrap();
+        let id2 = upsert_project_for_cwd(&conn, &new_repo.to_string_lossy())
+            .unwrap()
+            .unwrap();
+        assert_eq!(id1, id2);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

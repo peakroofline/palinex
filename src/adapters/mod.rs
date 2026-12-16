@@ -18,7 +18,11 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::config::AppConfig;
-use crate::discovery::{discover_sources, upsert_project_for_cwd, upsert_sources};
+use crate::discovery::{
+    discover_sources, normalize_project_root, upsert_project_for_cwd, upsert_sources,
+};
+use crate::pricing;
+use crate::provenance;
 
 pub const PARSER_VERSION: i64 = 4;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
@@ -146,6 +150,7 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         let events_before = summary.events_indexed;
         let files_before = summary.files_scanned;
         let skipped_before = summary.files_skipped;
+        let errors_before = summary.errors.len();
         let started = std::time::Instant::now();
 
         let result = match src.name.as_str() {
@@ -185,8 +190,17 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         if let Err(e) = result {
             summary.errors.push(format!("{}: {e}", src.name));
         }
+        let now = Utc::now().to_rfc3339();
+        for message in summary.errors.iter().skip(errors_before) {
+            let _ = conn.execute(
+                "INSERT INTO scan_issues (source_name, message, created_at) VALUES (?1, ?2, ?3)",
+                params![src.name, message, now],
+            );
+        }
     }
 
+    let _ = conn.execute("DELETE FROM insight_findings", []);
+    crate::discovery::recompute_project_identities(conn)?;
     Ok(summary)
 }
 
@@ -272,12 +286,15 @@ pub fn persist_parsed_session(
                 .and_then(|s| s.get(0..10))
                 .unwrap_or("1970-01-01")
                 .to_string();
-            let cost = estimate_cost_usd(
+            let cost = pricing::estimate_cost_usd(
                 &model_name,
                 ev.input_tokens,
                 ev.output_tokens,
                 ev.cache_read_tokens,
-            );
+                ev.cache_write_tokens,
+            )
+            .cost_usd
+            .unwrap_or(0.0);
             total_cost += cost;
             let entry = usage_by_model_day
                 .entry((model_name, day))
@@ -307,7 +324,27 @@ pub fn persist_parsed_session(
         }
     }
 
-    let project_id = match session.cwd.as_deref() {
+    let explicit_cwd = session
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let (resolved_cwd, project_provenance, project_confidence) = if let Some(cwd) = explicit_cwd {
+        (
+            Some(cwd.to_string()),
+            Some("explicit_cwd".to_string()),
+            1.0f64,
+        )
+    } else if let Some((inferred, confidence)) = infer_cwd_from_events(&session.events) {
+        (
+            Some(inferred),
+            Some("inferred_tool_paths".to_string()),
+            confidence,
+        )
+    } else {
+        (None, None, 0.0f64)
+    };
+    let project_id = match resolved_cwd.as_deref() {
         Some(c) => upsert_project_for_cwd(conn, c)?,
         None => None,
     };
@@ -355,12 +392,14 @@ pub fn persist_parsed_session(
             id, source_name, project_id, file_path, title, cwd, primary_model,
             started_at, ended_at, message_count, user_turns, assistant_turns,
             tool_call_count, input_tokens, output_tokens, cache_read_tokens,
-            cache_write_tokens, estimated_cost_usd, correction_signals, error_signals
+            cache_write_tokens, estimated_cost_usd, correction_signals, error_signals,
+            project_provenance, project_confidence
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?17, ?18, ?19, ?20,
+            ?21, ?22
          )
          ON CONFLICT(id) DO UPDATE SET
             source_name = excluded.source_name,
@@ -381,14 +420,16 @@ pub fn persist_parsed_session(
             cache_write_tokens = excluded.cache_write_tokens,
             estimated_cost_usd = excluded.estimated_cost_usd,
             correction_signals = excluded.correction_signals,
-            error_signals = excluded.error_signals",
+            error_signals = excluded.error_signals,
+            project_provenance = excluded.project_provenance,
+            project_confidence = excluded.project_confidence",
         params![
             session.id,
             session.source_name,
             project_id,
             session.file_path,
             title,
-            session.cwd,
+            resolved_cwd,
             model_value,
             started_at,
             ended_at,
@@ -402,10 +443,13 @@ pub fn persist_parsed_session(
             total_cache_w,
             total_cost,
             correction_signals,
-            error_signals
+            error_signals,
+            project_provenance,
+            project_confidence
         ],
     )?;
 
+    let mut event_ids: Vec<i64> = Vec::with_capacity(session.events.len());
     for (idx, ev) in session.events.iter().enumerate() {
         let bounded_content = truncate_event_content(&ev.content);
         let event_model = normalized_event_models.get(idx).and_then(|m| m.clone());
@@ -430,6 +474,7 @@ pub fn persist_parsed_session(
                 ev.cache_write_tokens
             ],
         )?;
+        event_ids.push(tx.last_insert_rowid());
         if ev.event_type == "tool_use" {
             if let Some(ref tool) = ev.tool_name {
                 tx.execute(
@@ -461,13 +506,39 @@ pub fn persist_parsed_session(
         }
     }
 
-    for ((model, day), (in_t, out_t, cr, cw, turns, cost)) in usage_by_model_day {
+    for ((model, day), (in_t, out_t, cr, cw, turns, _cost)) in usage_by_model_day {
+        let estimate = pricing::estimate_cost_usd(&model, in_t, out_t, cr, cw);
         tx.execute(
-            "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, turns, estimated_cost_usd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![session.id, model, day, in_t, out_t, cr, cw, turns, cost],
+            "INSERT INTO model_usage (
+                session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, turns, estimated_cost_usd, pricing_source,
+                pricing_version, pricing_status, pricing_coverage
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                session.id,
+                model,
+                day,
+                in_t,
+                out_t,
+                cr,
+                cw,
+                turns,
+                estimate.cost_usd.unwrap_or(0.0),
+                estimate.pricing_source,
+                estimate.pricing_version,
+                estimate.pricing_status,
+                estimate.pricing_coverage
+            ],
         )?;
     }
+
+    provenance::write_session_provenance(
+        &tx,
+        &session.id,
+        &session.source_name,
+        &session.events,
+        &event_ids,
+    )?;
 
     tx.commit()?;
     summary.sessions_indexed += 1;
@@ -525,19 +596,30 @@ pub fn mark_fingerprint_indexed(
     size: i64,
     mtime: i64,
 ) -> Result<()> {
+    mark_fingerprint_status(conn, key, source_name, size, mtime, "active")
+}
+
+pub fn mark_fingerprint_status(
+    conn: &Connection,
+    key: &str,
+    source_name: &str,
+    size: i64,
+    mtime: i64,
+    status: &str,
+) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "INSERT INTO file_index (file_path, source_name, file_size, last_modified, last_processed_offset, parser_version, status, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(file_path) DO UPDATE SET
            source_name = excluded.source_name,
            file_size = excluded.file_size,
            last_modified = excluded.last_modified,
            last_processed_offset = excluded.last_processed_offset,
            parser_version = excluded.parser_version,
-           status = 'active',
+           status = excluded.status,
            updated_at = excluded.updated_at",
-        params![key, source_name, size, mtime, size, PARSER_VERSION, now],
+        params![key, source_name, size, mtime, size, PARSER_VERSION, status, now],
     )?;
     Ok(())
 }
@@ -632,90 +714,6 @@ pub fn normalize_model_name(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Rough per-million-token pricing table for deterministic cost estimation when billing metadata is absent.
-pub fn estimate_cost_usd(
-    model: &str,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-) -> f64 {
-    let m = model.to_lowercase();
-    let (in_rate, out_rate, cache_rate) = if m.contains("gemini") {
-        if m.contains("gemini-4") || m.contains("gemini 4") {
-            if m.contains("flash") {
-                (0.25, 1.0, 0.06)
-            } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
-                (2.5, 12.0, 0.6)
-            } else {
-                (1.25, 6.0, 0.3)
-            }
-        } else if m.contains("gemini-3") || m.contains("gemini 3") {
-            if m.contains("flash") {
-                (0.15, 0.6, 0.04)
-            } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
-                (1.25, 10.0, 0.3125)
-            } else {
-                (0.75, 3.0, 0.18)
-            }
-        } else if m.contains("gemini-2.5") || m.contains("gemini 2.5") {
-            if m.contains("flash") {
-                (0.15, 0.6, 0.0375)
-            } else if m.contains("pro") {
-                (1.25, 10.0, 0.3125)
-            } else {
-                (0.5, 2.0, 0.1)
-            }
-        } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
-            (1.25, 10.0, 0.3125)
-        } else if m.contains("flash") {
-            (0.15, 0.6, 0.0375)
-        } else {
-            (0.5, 2.0, 0.1)
-        }
-    } else if m.contains("fable") {
-        (10.0, 50.0, 1.0)
-    } else if m.contains("opus") {
-        (15.0, 75.0, 1.5)
-    } else if m.contains("sonnet") {
-        (3.0, 15.0, 0.3)
-    } else if m.contains("haiku") {
-        (0.8, 4.0, 0.08)
-    } else if m.contains("gpt-6") {
-        (3.0, 12.0, 0.3)
-    } else if m.contains("gpt-5")
-        || m.contains("o3")
-        || m.contains("codex")
-        || m.contains("gpt-4")
-        || m.contains("o4")
-    {
-        (2.5, 10.0, 0.25)
-    } else if m.contains("mistral") {
-        (0.5, 1.5, 0.05)
-    } else if m.contains("kimi")
-        || m.contains("minimax")
-        || m.contains("openrouter")
-        || m.contains("space-bunny")
-        || m.contains("muse")
-        || m.contains("beam")
-        || m.contains("auto")
-    {
-        (0.6, 2.4, 0.06)
-    } else if m.contains("deepseek")
-        || m.contains("qwen")
-        || m.contains("llama")
-        || m.contains("glm")
-    {
-        (0.4, 1.2, 0.05)
-    } else {
-        (1.5, 6.0, 0.15)
-    };
-
-    ((input_tokens as f64) * in_rate
-        + (output_tokens as f64) * out_rate
-        + (cache_read_tokens as f64) * cache_rate)
-        / 1_000_000.0
-}
-
 pub fn sql_text(row: &rusqlite::Row<'_>, names: &[&str]) -> Option<String> {
     for name in names {
         if let Ok(v) = row.get::<_, rusqlite::types::Value>(*name) {
@@ -767,15 +765,274 @@ pub fn looks_like_user_correction(text: &str) -> bool {
     cues.iter().any(|c| lower.contains(c))
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct AttributionSummary {
+    pub scanned_sessions: usize,
+    pub explicit: usize,
+    pub inferred: usize,
+    pub unresolved: usize,
+    pub changed: usize,
+}
+
+fn collect_tool_paths(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                let lower = key.to_lowercase();
+                if [
+                    "path",
+                    "file_path",
+                    "filepath",
+                    "target_file",
+                    "targetfile",
+                    "file",
+                    "filename",
+                    "cwd",
+                    "directory",
+                    "workspace",
+                    "root",
+                    "project_root",
+                    "projectroot",
+                ]
+                .contains(&lower.as_str())
+                {
+                    if let Some(s) = val.as_str() {
+                        out.push(s.to_string());
+                    }
+                }
+                collect_tool_paths(val, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_tool_paths(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn looks_absolute_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('/') || s.starts_with("\\\\") || s.starts_with("//") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn is_edit_like_tool(name: &str) -> bool {
+    let l = name.to_lowercase();
+    [
+        "edit", "write", "patch", "create", "apply", "replace", "save",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
+}
+
+/// Infer a project root from structured absolute paths in tool_use arguments.
+/// This never inspects conversation prose and only returns evidence-backed roots.
+pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
+    let mut candidates: HashMap<String, (usize, usize)> = HashMap::new();
+    for ev in events {
+        if ev.event_type != "tool_use" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&ev.content) else {
+            continue;
+        };
+        let mut paths = Vec::new();
+        collect_tool_paths(&value, &mut paths);
+        let edit_like = ev
+            .tool_name
+            .as_deref()
+            .map(is_edit_like_tool)
+            .unwrap_or(false);
+        for raw in paths {
+            if !looks_absolute_path(&raw) {
+                continue;
+            }
+            let path = Path::new(raw.trim());
+            let base = if path.exists() {
+                if path.is_file() {
+                    path.parent().unwrap_or(path)
+                } else {
+                    path
+                }
+            } else if path.extension().is_some() {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            };
+            let root = normalize_project_root(base);
+            let root_str = root.to_string_lossy().replace('\\', "/");
+            if root_str.is_empty()
+                || root_str == "/"
+                || root_str == "."
+                || root_str.len() < 3
+                || !looks_absolute_path(&root_str)
+            {
+                continue;
+            }
+            let entry = candidates.entry(root_str).or_insert((0, 0));
+            entry.0 += 1;
+            if edit_like {
+                entry.1 += 1;
+            }
+        }
+    }
+    let mut best: Option<(String, usize, usize)> = None;
+    for (root, (mentions, edit_mentions)) in candidates {
+        if edit_mentions == 0 && mentions < 2 {
+            continue;
+        }
+        let score = edit_mentions * 3 + mentions;
+        let replace = match &best {
+            None => true,
+            Some((best_root, best_edit, best_mentions)) => {
+                let best_score = best_edit * 3 + best_mentions;
+                score > best_score || (score == best_score && root < *best_root)
+            }
+        };
+        if replace {
+            best = Some((root, edit_mentions, mentions));
+        }
+    }
+    best.map(|(root, edit_mentions, _)| {
+        let confidence = if edit_mentions >= 2 {
+            0.65
+        } else if edit_mentions >= 1 {
+            0.5
+        } else {
+            0.35
+        };
+        (root, confidence)
+    })
+}
+
+/// Re-evaluate project links for existing sessions without deleting data.
+pub fn recompute_project_attributions(conn: &mut Connection) -> Result<AttributionSummary> {
+    let mut summary = AttributionSummary::default();
+    type SessionAttributionRow = (String, Option<String>, Option<i64>, Option<String>, f64);
+    let sessions: Vec<SessionAttributionRow> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, cwd, project_id, project_provenance, project_confidence FROM sessions",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, f64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    for (id, old_cwd, old_project_id, old_provenance, old_confidence) in sessions {
+        summary.scanned_sessions += 1;
+        let had_cwd = old_cwd.is_some();
+        let explicit = old_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_string());
+        let (new_cwd, provenance, confidence, project_id) = if let Some(cwd) = explicit {
+            summary.explicit += 1;
+            let pid = upsert_project_for_cwd(conn, &cwd)?;
+            (Some(cwd), Some("explicit_cwd".to_string()), 1.0, pid)
+        } else {
+            let mut ev_stmt = conn.prepare(
+                "SELECT seq, event_type, content, tool_name FROM events
+                 WHERE session_id = ?1 AND event_type = 'tool_use' ORDER BY seq ASC",
+            )?;
+            let events = ev_stmt
+                .query_map(params![id], |r| {
+                    let seq: i64 = r.get(0)?;
+                    let event_type: String = r.get(1)?;
+                    let content: Option<String> = r.get(2)?;
+                    let tool_name: Option<String> = r.get(3)?;
+                    let mut ev = ParsedEvent::new(
+                        seq,
+                        "assistant",
+                        &event_type,
+                        content.unwrap_or_default(),
+                    );
+                    ev.tool_name = tool_name;
+                    Ok(ev)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if let Some((inferred, confidence)) = infer_cwd_from_events(&events) {
+                summary.inferred += 1;
+                let pid = upsert_project_for_cwd(conn, &inferred)?;
+                (
+                    Some(inferred),
+                    Some("inferred_tool_paths".to_string()),
+                    confidence,
+                    pid,
+                )
+            } else {
+                summary.unresolved += 1;
+                (None, None, 0.0, None)
+            }
+        };
+
+        let new_cwd = new_cwd.or(old_cwd);
+        let changed = project_id != old_project_id
+            || provenance != old_provenance
+            || (confidence - old_confidence).abs() > 1e-9
+            || new_cwd.is_some() && !had_cwd;
+        if changed {
+            summary.changed += 1;
+            conn.execute(
+                "UPDATE sessions
+                 SET project_id = ?1, project_provenance = ?2, project_confidence = ?3, cwd = ?4
+                 WHERE id = ?5",
+                params![project_id, provenance, confidence, new_cwd, id],
+            )?;
+        }
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 pub mod test_support {
     use rusqlite::Connection;
 
     pub const INITIAL_MIGRATION: &str = include_str!("../../migrations/001_initial.sql");
+    pub const ANALYTICS_MIGRATION: &str = include_str!("../../migrations/002_analytics.sql");
+    pub const ANALYTICS_INDEX_MIGRATION: &str =
+        include_str!("../../migrations/003_analytics_indexes.sql");
+    pub const TELEMETRY_MIGRATION: &str =
+        include_str!("../../migrations/004_telemetry_integrity.sql");
 
     pub fn memory_db() -> Connection {
         let conn = Connection::open_in_memory().expect("open memory db");
         conn.execute_batch(INITIAL_MIGRATION).expect("apply schema");
+        conn.execute_batch(ANALYTICS_MIGRATION)
+            .expect("apply analytics schema");
+        conn.execute_batch(ANALYTICS_INDEX_MIGRATION)
+            .expect("apply analytics indexes");
+        conn.execute_batch(TELEMETRY_MIGRATION)
+            .expect("apply telemetry schema");
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN project_provenance TEXT;
+             ALTER TABLE sessions ADD COLUMN project_confidence REAL NOT NULL DEFAULT 0.0;
+             ALTER TABLE model_usage ADD COLUMN pricing_source TEXT;
+             ALTER TABLE model_usage ADD COLUMN pricing_version TEXT;
+             ALTER TABLE model_usage ADD COLUMN pricing_status TEXT;
+             ALTER TABLE model_usage ADD COLUMN pricing_coverage REAL NOT NULL DEFAULT 1.0;",
+        )
+        .expect("apply session attribution and pricing columns");
         conn
     }
 
@@ -880,6 +1137,111 @@ mod tests {
         assert_eq!(gemini.turns, 1);
         assert_eq!(gemini.input_tokens, 0);
         assert_eq!(overview.total_models, 1);
+    }
+
+    #[test]
+    fn session_spanning_multiple_days_attributes_usage_by_day() {
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        let mut session = ParsedSession::new("test:span", "claude_code");
+        session.started_at = Some("2026-06-01T23:00:00Z".to_string());
+        session.primary_model = Some("gemini-2.5-pro".to_string());
+        let mut u = ParsedEvent::new(1, "user", "message", "Start");
+        u.timestamp = Some("2026-06-01T23:00:00Z".to_string());
+        let mut a1 = ParsedEvent::new(2, "assistant", "message", "Day one work");
+        a1.timestamp = Some("2026-06-01T23:30:00Z".to_string());
+        a1.model = Some("gemini-2.5-pro".to_string());
+        a1.input_tokens = 100;
+        a1.output_tokens = 20;
+        let mut a2 = ParsedEvent::new(3, "assistant", "message", "Day two work");
+        a2.timestamp = Some("2026-06-02T01:00:00Z".to_string());
+        a2.model = Some("gemini-2.5-pro".to_string());
+        a2.input_tokens = 200;
+        a2.output_tokens = 40;
+        session.events = vec![u, a1, a2];
+        persist_parsed_session(&mut conn, session, &mut summary).unwrap();
+
+        let day1 =
+            crate::analytics::get_overview_range(&conn, Some("2026-06-01"), Some("2026-06-01"))
+                .unwrap();
+        assert_eq!(day1.total_sessions, 1);
+        assert_eq!(day1.total_input_tokens, 100);
+        assert_eq!(day1.total_output_tokens, 20);
+        let day2 =
+            crate::analytics::get_overview_range(&conn, Some("2026-06-02"), Some("2026-06-02"))
+                .unwrap();
+        assert_eq!(day2.total_sessions, 0);
+        assert_eq!(day2.total_input_tokens, 200);
+        assert_eq!(day2.total_output_tokens, 40);
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_usage WHERE session_id = 'test:span'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn infers_project_from_structured_tool_paths_and_preserves_unresolved() {
+        let base = std::env::temp_dir().join(format!("palinex_infer_proj_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let file = repo.join("src").join("main.rs");
+        std::fs::write(&file, "fn main() {}").unwrap();
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        let mut session = ParsedSession::new("test:infer", "test");
+        let mut call1 = ParsedEvent::new(
+            1,
+            "assistant",
+            "tool_use",
+            serde_json::json!({"path": file.to_string_lossy()}).to_string(),
+        );
+        call1.tool_name = Some("Edit".to_string());
+        let mut call2 = ParsedEvent::new(
+            2,
+            "assistant",
+            "tool_use",
+            serde_json::json!({"file_path": file.to_string_lossy()}).to_string(),
+        );
+        call2.tool_name = Some("Write".to_string());
+        session.events = vec![call1, call2];
+        persist_parsed_session(&mut conn, session, &mut summary).unwrap();
+        let (pid, prov, conf): (Option<i64>, Option<String>, f64) = conn
+            .query_row(
+                "SELECT project_id, project_provenance, project_confidence FROM sessions WHERE id = 'test:infer'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(pid.is_some());
+        assert_eq!(prov.as_deref(), Some("inferred_tool_paths"));
+        assert!(conf >= 0.6);
+
+        let mut unresolved = ParsedSession::new("test:unresolved", "test");
+        let mut text_mention = ParsedEvent::new(
+            1,
+            "user",
+            "message",
+            "Please edit /tmp/not/a/structured/path",
+        );
+        text_mention.timestamp = Some("2026-06-01T10:00:00Z".to_string());
+        unresolved.events = vec![text_mention];
+        persist_parsed_session(&mut conn, unresolved, &mut summary).unwrap();
+        let (pid2, prov2): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT project_id, project_provenance FROM sessions WHERE id = 'test:unresolved'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(pid2.is_none());
+        assert!(prov2.is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

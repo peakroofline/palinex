@@ -5,15 +5,28 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::adapters::run_full_scan;
+use crate::adapters::{recompute_project_attributions, run_full_scan};
 use crate::analytics;
 use crate::assets::serve_static;
+use crate::benchmarks;
 use crate::config::AppConfig;
 use crate::database::Database;
+use crate::date_range::DateRange;
+use crate::discovery;
+use crate::environments;
+use crate::evolution;
 use crate::inference::FireworksClient;
+use crate::insights;
+use crate::opportunities;
+use crate::optimizer;
+use crate::pricing;
+use crate::provenance;
+use crate::quality;
+use crate::semantic;
+use crate::semantic_dev;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,12 +41,66 @@ pub struct SessionsQuery {
     pub project_id: Option<i64>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub quality: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct OverviewQuery {
+    pub range: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
+    pub compare: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EvolutionQuery {
+    pub range: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub metric: Option<String>,
+    pub breakdown: Option<String>,
+    pub granularity: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InsightsQuery {
+    pub range: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub category: Option<String>,
+    pub project_id: Option<i64>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InsightSessionsQuery {
+    pub kind: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpportunitiesQuery {
+    pub range: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub project_id: Option<i64>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SemanticDevQuery {
+    pub range: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub project_id: Option<i64>,
+    pub source: Option<String>,
+    pub mode: Option<String>,
+    pub spending_limit_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,7 +123,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions", get(api_sessions))
         .route("/api/sessions/{id}", get(api_session_detail))
         .route("/api/search", get(api_search))
+        .route("/api/data-quality", get(api_data_quality))
+        .route("/api/evolution", get(api_evolution))
+        .route("/api/insights", get(api_insights))
+        .route("/api/insights/{id}", get(api_insight_detail))
+        .route("/api/insights/{id}/sessions", get(api_insight_sessions))
+        .route("/api/opportunities", get(api_opportunities))
+        .route("/api/semantic-dev/status", get(api_semantic_status))
+        .route("/api/semantic-dev/preview", get(api_semantic_preview))
+        .route("/api/semantic-dev/fixture", get(api_semantic_fixture))
+        .route("/api/projects/recompute", post(api_projects_recompute))
+        .route("/api/provenance/recompute", post(api_provenance_recompute))
+        .route("/api/pricing/recompute", post(api_pricing_recompute))
+        .route(
+            "/api/projects/identity/recompute",
+            post(api_project_identity_recompute),
+        )
+        .route("/api/telemetry/integrity", get(api_telemetry_integrity))
+        .route("/api/telemetry/recompute", post(api_telemetry_recompute))
         .route("/api/scan", post(api_scan))
+        .merge(optimizer::api::routes())
+        .merge(benchmarks::api::routes())
+        .merge(environments::api::routes())
+        .merge(semantic::api::routes())
         .fallback(serve_static)
         .with_state(state)
 }
@@ -75,7 +164,9 @@ async fn api_overview(
     Query(q): Query<OverviewQuery>,
 ) -> impl IntoResponse {
     let conn = state.db.conn.lock().unwrap();
-    match analytics::get_overview_range(&conn, q.from.as_deref(), q.to.as_deref()) {
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    let compare = q.compare.as_deref().unwrap_or("none");
+    match analytics::get_overview_with_options(&conn, &range, compare) {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -96,7 +187,16 @@ async fn api_sessions(
     let conn = state.db.conn.lock().unwrap();
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
-    match analytics::list_sessions_page(&conn, q.source.as_deref(), q.project_id, limit, offset) {
+    match analytics::list_sessions_page_scoped(
+        &conn,
+        q.source.as_deref(),
+        q.project_id,
+        q.quality.as_deref(),
+        q.from.as_deref(),
+        q.to.as_deref(),
+        limit,
+        offset,
+    ) {
         Ok((v, has_more)) => {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -136,10 +236,245 @@ async fn api_search(
     }
 }
 
+async fn api_data_quality(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    match quality::get_data_quality(&conn) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_evolution(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<EvolutionQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    match evolution::get_evolution(
+        &conn,
+        &range,
+        q.metric.as_deref(),
+        q.breakdown.as_deref(),
+        q.granularity.as_deref(),
+    ) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_insights(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<InsightsQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    let filter = insights::InsightFilter {
+        category: q.category.clone(),
+        project_id: q.project_id,
+        source: q.source.clone(),
+    };
+    match insights::get_insights(&conn, &range, &filter) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_insight_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    match insights::get_insight_detail(&conn, id) {
+        Ok(Some(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Insight not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_insight_sessions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(q): Query<InsightSessionsQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let kind = q.kind.as_deref().unwrap_or("supporting");
+    match insights::get_insight_sessions(
+        &conn,
+        id,
+        kind,
+        q.from.as_deref(),
+        q.to.as_deref(),
+        limit,
+        offset,
+    ) {
+        Ok(Some(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Insight not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_opportunities(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<OpportunitiesQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    let filter = opportunities::OpportunityFilter {
+        project_id: q.project_id,
+        source: q.source.clone(),
+    };
+    match opportunities::get_opportunities(&conn, &range, &filter) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_semantic_status(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SemanticDevQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    let scope = semantic_dev::SemanticScope {
+        project_id: q.project_id,
+        source: q.source.clone(),
+    };
+    match semantic_dev::get_semantic_status(
+        &conn,
+        state.fireworks.is_configured(),
+        &state.fireworks.base_url,
+        &range,
+        &scope,
+    ) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_semantic_preview(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SemanticDevQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    let scope = semantic_dev::SemanticScope {
+        project_id: q.project_id,
+        source: q.source.clone(),
+    };
+    match semantic_dev::get_semantic_preview(&conn, &range, &scope) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_semantic_fixture(Query(q): Query<SemanticDevQuery>) -> impl IntoResponse {
+    let mode = q.mode.as_deref().unwrap_or("task_level_redacted");
+    let limit = q.spending_limit_usd.unwrap_or(25.0).max(0.0);
+    (
+        StatusCode::OK,
+        Json(semantic_dev::get_semantic_fixture(mode, limit)),
+    )
+        .into_response()
+}
+
+async fn api_projects_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut conn = state.db.conn.lock().unwrap();
+    match recompute_project_attributions(&mut conn) {
+        Ok(v) => {
+            let _ = insights::invalidate_cache(&conn);
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct TelemetryIntegrityResponse {
+    provenance: provenance::ProvenanceSummary,
+    pricing: pricing::PricingReconciliation,
+    project_identity: discovery::ProjectIdentitySummary,
+    data_quality: quality::DataQualityResponse,
+}
+
+async fn api_telemetry_integrity(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    let result = (|| -> anyhow::Result<TelemetryIntegrityResponse> {
+        Ok(TelemetryIntegrityResponse {
+            provenance: provenance::get_provenance_summary(&conn)?,
+            pricing: pricing::get_pricing_reconciliation(&conn)?,
+            project_identity: discovery::get_project_identity_summary(&conn)?,
+            data_quality: quality::get_data_quality(&conn)?,
+        })
+    })();
+    match result {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_provenance_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut conn = state.db.conn.lock().unwrap();
+    match provenance::recompute_provenance(&mut conn) {
+        Ok(v) => {
+            let _ = insights::invalidate_cache(&conn);
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_pricing_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut conn = state.db.conn.lock().unwrap();
+    match pricing::recompute_pricing(&mut conn) {
+        Ok(v) => {
+            let _ = insights::invalidate_cache(&conn);
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_project_identity_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut conn = state.db.conn.lock().unwrap();
+    match discovery::recompute_project_identities(&mut conn) {
+        Ok(v) => {
+            let _ = insights::invalidate_cache(&conn);
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_telemetry_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut conn = state.db.conn.lock().unwrap();
+    let result = (|| -> anyhow::Result<serde_json::Value> {
+        let identities = discovery::recompute_project_identities(&mut conn)?;
+        let provenance = provenance::recompute_provenance(&mut conn)?;
+        let pricing = pricing::recompute_pricing(&mut conn)?;
+        Ok(serde_json::json!({
+            "project_identity": identities,
+            "provenance": provenance,
+            "pricing": pricing,
+        }))
+    })();
+    match result {
+        Ok(v) => {
+            let _ = insights::invalidate_cache(&conn);
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut conn = state.db.conn.lock().unwrap();
     match run_full_scan(&mut conn, &state.config) {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(summary) => {
+            let _ = insights::invalidate_cache(&conn);
+            (StatusCode::OK, Json(summary)).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

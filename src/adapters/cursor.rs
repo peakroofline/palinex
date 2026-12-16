@@ -91,10 +91,12 @@ pub fn index_cursor_dir(
             .get("cwd")
             .or_else(|| comp.get("workspaceFolder"))
             .or_else(|| comp.get("workspacePath"))
+            .or_else(|| comp.get("workspace"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| {
                 comp.get("workspaceId")
+                    .or_else(|| comp.get("workspaceIdentifier"))
                     .and_then(|v| v.as_str())
                     .and_then(|hash| workspace_map.get(hash).cloned())
             });
@@ -113,14 +115,7 @@ pub fn index_cursor_dir(
                     continue;
                 };
                 let bubble_id = key_str.splitn(3, ':').nth(2).unwrap_or("").to_string();
-                let created = data
-                    .get("createdAt")
-                    .or_else(|| {
-                        data.get("timingInfo")
-                            .and_then(|t| t.get("clientStartTime"))
-                    })
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                let created = extract_bubble_timestamp(&data).unwrap_or(0);
                 list.push((created, bubble_id, data));
             }
         }
@@ -357,6 +352,32 @@ fn value_to_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn extract_bubble_timestamp(data: &Value) -> Option<i64> {
+    let direct = data
+        .get("createdAt")
+        .or_else(|| data.get("timestamp"))
+        .or_else(|| data.get("created_at"))
+        .or_else(|| data.get("unixTimestamp"))
+        .or_else(|| {
+            data.get("timingInfo")
+                .and_then(|t| t.get("clientStartTime"))
+        })
+        .or_else(|| {
+            data.get("timingInfo")
+                .and_then(|t| t.get("serverStartTime"))
+        })
+        .or_else(|| data.get("timingInfo").and_then(|t| t.get("startTime")));
+    match direct {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
+        _ => None,
     }
 }
 

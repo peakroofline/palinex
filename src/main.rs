@@ -1,11 +1,25 @@
 mod adapters;
 mod analytics;
 mod assets;
+mod benchmarks;
 mod config;
 mod database;
+mod date_range;
 mod discovery;
+mod environments;
+mod evolution;
 mod inference;
+mod insights;
+mod opportunities;
+mod optimizer;
+mod pricing;
+mod provenance;
+mod quality;
+mod redaction;
+mod semantic;
+mod semantic_dev;
 mod server;
+mod tasks;
 
 use anyhow::Result;
 use std::net::SocketAddr;

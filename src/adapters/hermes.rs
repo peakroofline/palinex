@@ -1,4 +1,5 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -95,11 +96,12 @@ fn index_hermes_sqlite(
             s.title = sql_text(row, &["title", "name", "summary"]);
             s.cwd = sql_text(row, &["cwd", "directory", "workspace", "project_path"]);
             s.primary_model = sql_text(row, &["model", "model_name"]);
-            s.started_at = sql_text(
+            s.started_at = normalize_timestamp(sql_text(
                 row,
                 &["created_at", "createdAt", "started_at", "time_created"],
-            );
-            s.ended_at = sql_text(row, &["updated_at", "updatedAt", "ended_at"]);
+            ));
+            s.ended_at =
+                normalize_timestamp(sql_text(row, &["updated_at", "updatedAt", "ended_at"]));
             metas.insert(id, s);
         }
         break;
@@ -175,7 +177,10 @@ fn index_hermes_sqlite(
                 event_type,
                 content_raw.chars().take(16_000).collect::<String>(),
             );
-            ev.timestamp = sql_text(row, &["timestamp", "created_at", "time", "createdAt"]);
+            ev.timestamp = normalize_timestamp(sql_text(
+                row,
+                &["timestamp", "created_at", "time", "createdAt"],
+            ));
             ev.model = sql_text(row, &["model", "model_name"]);
             ev.tool_name = tool_name;
             let call_id = sql_text(row, &["tool_call_id", "call_id", "callId", "toolCallId"]);
@@ -283,11 +288,15 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
         }
-        if let Some(t) = val.get("timestamp").and_then(|v| v.as_str()) {
+        if let Some(t) = normalize_timestamp(
+            val.get("timestamp")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        ) {
             if started_at.is_none() {
-                started_at = Some(t.to_string());
+                started_at = Some(t.clone());
             }
-            ended_at = Some(t.to_string());
+            ended_at = Some(t);
         }
         let msg = val.get("message").unwrap_or(val);
         let raw_role = msg
@@ -358,11 +367,12 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
             },
             content.chars().take(16_000).collect::<String>(),
         );
-        ev.timestamp = val
-            .get("timestamp")
-            .or_else(|| msg.get("timestamp"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        ev.timestamp = normalize_timestamp(
+            val.get("timestamp")
+                .or_else(|| msg.get("timestamp"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        );
         ev.model = model;
         ev.tool_name = msg
             .get("tool_name")
@@ -448,6 +458,25 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
     Ok(())
 }
 
+fn normalize_timestamp(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = trimmed.parse::<f64>() {
+        let ms = if value > 1.0e11 {
+            value as i64
+        } else {
+            (value * 1000.0) as i64
+        };
+        if let Some(dt) = DateTime::<Utc>::from_timestamp_millis(ms) {
+            return Some(dt.to_rfc3339());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
 fn extract_content(v: Option<&Value>) -> String {
     let Some(v) = v else {
         return String::new();
@@ -476,6 +505,16 @@ fn extract_content(v: Option<&Value>) -> String {
 mod tests {
     use super::*;
     use crate::adapters::test_support::{count, memory_db};
+
+    #[test]
+    fn normalizes_epoch_seconds_timestamps() {
+        let iso = normalize_timestamp(Some("1780570734.7606187".to_string())).unwrap();
+        assert!(iso.starts_with("2026-06-04"), "got {iso}");
+        assert!(iso.contains('T'));
+        let iso_ms = normalize_timestamp(Some("1780570734760".to_string())).unwrap();
+        assert!(iso_ms.starts_with("2026-06-04"));
+        assert_eq!(normalize_timestamp(None), None);
+    }
 
     #[test]
     fn indexes_synthetic_hermes_state_db() {

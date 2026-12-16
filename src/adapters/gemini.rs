@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -70,6 +71,7 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     let mut primary_model: Option<String> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
     let mut seq = 0i64;
+    let mut seen_user_messages: HashSet<String> = HashSet::new();
 
     for val in &values {
         if let Some(sid) = val
@@ -102,6 +104,15 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                 primary_model = Some(m.to_string());
             }
         }
+        if cwd.is_none() {
+            cwd = val
+                .get("cwd")
+                .or_else(|| val.get("project_root"))
+                .or_else(|| val.get("workspace"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
 
         let msg_list: Vec<&Value> =
             if let Some(arr) = val.get("messages").and_then(|v| v.as_array()) {
@@ -127,6 +138,15 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                 _ => "assistant",
             };
             let text = extract_text(msg.get("content"));
+            if role == "user" {
+                let normalized = text.trim();
+                if normalized.is_empty() {
+                    continue;
+                }
+                if !seen_user_messages.insert(normalized.to_string()) {
+                    continue;
+                }
+            }
             let ts = msg
                 .get("timestamp")
                 .and_then(|v| v.as_str())
@@ -338,6 +358,30 @@ fn find_project_root(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::adapters::test_support::{count, memory_db};
+
+    #[test]
+    fn deduplicates_replayed_user_messages_and_skips_empty_ones() {
+        let dir =
+            std::env::temp_dir().join(format!("palinex_gemini_dedupe_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("hash");
+        std::fs::create_dir_all(proj.join("chats")).unwrap();
+        let content = r#"{
+          "sessionId":"gem-dedupe","startTime":"2026-02-02T10:00:00Z",
+          "messages":[
+            {"type":"user","content":"   ","timestamp":"2026-02-02T10:00:00Z"},
+            {"type":"user","content":"Fix the parser","timestamp":"2026-02-02T10:00:01Z"},
+            {"type":"user","content":"Fix the parser","timestamp":"2026-02-02T10:00:02Z"},
+            {"type":"gemini","model":"gemini-2.5-pro","content":[{"text":"Working on it"}],"timestamp":"2026-02-02T10:00:03Z"}
+          ]
+        }"#;
+        std::fs::write(proj.join("chats").join("session-dedupe.json"), content).unwrap();
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        index_gemini_dir(&mut conn, &dir, &mut summary).unwrap();
+        assert_eq!(count(&conn, "events"), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn indexes_synthetic_gemini_json() {
