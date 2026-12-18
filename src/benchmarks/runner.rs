@@ -250,6 +250,65 @@ pub struct ArenaMatrixCell {
     pub cost_usd: f64,
 }
 
+/// Version tag for the verifier stack. Bump when verification semantics change
+/// so comparisons across different verifier versions are never blended.
+pub const VERIFIER_VERSION: &str = "v1";
+
+const EXPERIMENT_HASH_PREFIX_LEN: usize = 16;
+
+/// Immutable experimental identity for an arena run. Two runs are directly
+/// comparable only when every field except the intended context intervention
+/// is identical. Derived deterministically from existing `arena_runs` columns
+/// so no SQL schema change is required.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExperimentIdentity {
+    pub benchmark_id: i64,
+    pub execution_mode: String,
+    pub max_output_tokens: i64,
+    pub attempts_per_task: i64,
+    /// `"baseline"` or `"context:<sha256_prefix>"`.
+    pub context_condition: String,
+    pub verifier_version: String,
+}
+
+impl ExperimentIdentity {
+    /// Deterministic SHA-256 hex prefix over the canonical field encoding.
+    pub fn identity_hash(&self) -> String {
+        let canonical = format!(
+            "benchmark_id={};execution_mode={};max_output_tokens={};attempts_per_task={};context_condition={};verifier_version={}",
+            self.benchmark_id,
+            self.execution_mode,
+            self.max_output_tokens,
+            self.attempts_per_task,
+            self.context_condition,
+            self.verifier_version
+        );
+        let hash = crate::tasks::sha256_hex(&canonical);
+        hash[..EXPERIMENT_HASH_PREFIX_LEN.min(hash.len())].to_string()
+    }
+}
+
+/// Compute the context condition label for a system context. `None` or blank
+/// context is `"baseline"`; otherwise `"context:<sha256_prefix>"`.
+pub fn compute_context_condition(system_context: Option<&str>) -> String {
+    match system_context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => {
+            let hash = crate::tasks::sha256_hex(ctx);
+            format!(
+                "context:{}",
+                &hash[..EXPERIMENT_HASH_PREFIX_LEN.min(hash.len())]
+            )
+        }
+        None => "baseline".to_string(),
+    }
+}
+
+/// `arena_runs` does not persist `execution_mode`; legacy rows default to
+/// `"structured"`.
+pub fn run_execution_mode(_run: &ArenaRun) -> String {
+    "structured".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaRunDetail {
     pub run: ArenaRun,
@@ -257,6 +316,10 @@ pub struct ArenaRunDetail {
     pub tasks: Vec<ArenaTaskInfo>,
     pub matrix: Vec<ArenaMatrixCell>,
     pub results: Vec<ArenaResultRow>,
+    #[serde(default)]
+    pub experiment_identity: Option<ExperimentIdentity>,
+    #[serde(default)]
+    pub experiment_identity_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -900,13 +963,61 @@ pub fn get_run_detail(conn: &Connection, run_id: i64) -> Result<Option<ArenaRunD
     } else {
         100.0
     };
+    let experiment_identity = experiment_identity_for_run(conn, &run);
+    let experiment_identity_hash = experiment_identity.as_ref().map(|i| i.identity_hash());
     Ok(Some(ArenaRunDetail {
         run,
         progress_percent: progress,
         tasks,
         matrix,
         results,
+        experiment_identity,
+        experiment_identity_hash,
     }))
+}
+
+/// Derive the immutable experimental identity of a run from existing
+/// `arena_runs` columns (plus the `arena_ab_runs` context preview for
+/// optimized Context A/B runs when that table exists). No schema change.
+fn experiment_identity_for_run(conn: &Connection, run: &ArenaRun) -> Option<ExperimentIdentity> {
+    let benchmark_id = run.benchmark_id?;
+    let context_condition =
+        ab_optimized_context_condition(conn, run.id).unwrap_or_else(|| "baseline".to_string());
+    Some(ExperimentIdentity {
+        benchmark_id,
+        execution_mode: run_execution_mode(run),
+        max_output_tokens: run.max_output_tokens,
+        attempts_per_task: run.attempts_per_task,
+        context_condition,
+        verifier_version: VERIFIER_VERSION.to_string(),
+    })
+}
+
+/// Context condition for a run that is the optimized side of a Context A/B
+/// pair, derived from the persisted `arena_ab_runs.context_preview` (a
+/// deterministic preview hash). Returns `None` for baseline runs.
+fn ab_optimized_context_condition(conn: &Connection, run_id: i64) -> Option<String> {
+    let has_ab_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='arena_ab_runs' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if !has_ab_table {
+        return None;
+    }
+    let preview: Option<Option<String>> = conn
+        .query_row(
+            "SELECT context_preview FROM arena_ab_runs WHERE optimized_run_id = ?1
+             ORDER BY id DESC LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    preview.map(|p| compute_context_condition(p.as_deref()))
 }
 
 #[derive(Clone)]
@@ -1580,6 +1691,35 @@ impl std::fmt::Display for AbRunError {
 
 impl std::error::Error for AbRunError {}
 
+/// Four independent evaluation-integrity states plus the derived validity
+/// flags for quality and cost comparisons. Quality validity is explicitly
+/// decoupled from pricing availability: a sound quality comparison stays
+/// valid even when model pricing is unknown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct EvaluationIntegrityStates {
+    /// Both runs reached `"completed"` with zero provider errors and zero
+    /// skipped tasks.
+    pub executed: bool,
+    /// Baseline and optimized runs share identical `benchmark_id`,
+    /// `max_output_tokens`, `attempts_per_task`, `execution_mode`, and
+    /// requested `models` (differing only on the intended context
+    /// intervention).
+    pub comparable: bool,
+    /// `executed && comparable && matched_evaluated_tasks >= 5`.
+    pub informative: bool,
+    /// `attempts_per_task >= 2` on both runs.
+    pub replicated: bool,
+    /// `executed && comparable && matched_evaluated_tasks > 0`, independent of
+    /// pricing availability.
+    pub quality_comparison_valid: bool,
+    /// `quality_comparison_valid` AND all evaluated responses have known
+    /// pricing (no unknown/missing `$0` on non-free models).
+    pub cost_comparison_valid: bool,
+}
+
+/// Minimum number of matched evaluated tasks for an informative comparison.
+const INFORMATIVE_MIN_MATCHED_TASKS: i64 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbModelComparison {
     pub model: String,
@@ -1615,6 +1755,28 @@ pub struct AbModelComparison {
     pub comparison_conclusive: bool,
     pub cost_comparison_valid: bool,
     pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub integrity: EvaluationIntegrityStates,
+    #[serde(default)]
+    pub quality_comparison_valid: bool,
+    #[serde(default)]
+    pub evaluation_caveats: Vec<String>,
+    #[serde(default)]
+    pub baseline_provider_reliability: f64,
+    #[serde(default)]
+    pub optimized_provider_reliability: f64,
+    #[serde(default)]
+    pub baseline_truncation_count: i64,
+    #[serde(default)]
+    pub baseline_truncation_rate: f64,
+    #[serde(default)]
+    pub optimized_truncation_count: i64,
+    #[serde(default)]
+    pub optimized_truncation_rate: f64,
+    /// `sum(optimized.input_tokens) - sum(baseline.input_tokens)` over matched
+    /// evaluated tasks.
+    #[serde(default)]
+    pub context_overhead_input_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1707,6 +1869,12 @@ pub struct ContextAbRunDetail {
     pub comparison_conclusive: bool,
     pub cost_comparison_valid: bool,
     pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub integrity: EvaluationIntegrityStates,
+    #[serde(default)]
+    pub quality_comparison_valid: bool,
+    #[serde(default)]
+    pub evaluation_caveats: Vec<String>,
     pub models: Vec<AbModelComparison>,
     pub tasks: Vec<ArenaTaskInfo>,
     pub matrix: Vec<AbTaskComparisonCell>,
@@ -1744,6 +1912,17 @@ struct SideStats {
     cost_usd: f64,
     latest_status: Option<String>,
     missing_cost: bool,
+    truncation_count: i64,
+}
+
+fn row_is_truncated(r: &ArenaResultRow) -> bool {
+    r.error_message
+        .as_deref()
+        .map(|m| {
+            let lower = m.to_ascii_lowercase();
+            lower.contains("finish_reason=length") || lower.contains("truncated")
+        })
+        .unwrap_or(false)
 }
 
 fn median_f64(values: &[f64]) -> Option<f64> {
@@ -1776,6 +1955,7 @@ where
     let mut cost_usd = 0.0f64;
     let mut latest_status = None;
     let mut missing_cost = false;
+    let mut truncation_count = 0i64;
 
     for r in rows {
         if !matches!(r.status.as_str(), "passed" | "failed" | "error") {
@@ -1784,6 +1964,9 @@ where
         attempts += 1;
         latest_status = Some(r.status.clone());
         cost_usd += r.cost_usd;
+        if row_is_truncated(r) {
+            truncation_count += 1;
+        }
         match r.status.as_str() {
             "passed" => {
                 passed += 1;
@@ -1839,6 +2022,7 @@ where
         cost_usd,
         latest_status,
         missing_cost,
+        truncation_count,
     }
 }
 
@@ -1908,12 +2092,129 @@ where
     (matched, paired_baseline, paired_optimized, paired_delta)
 }
 
+/// `sum(optimized.input_tokens) - sum(baseline.input_tokens)` over keys that
+/// have an evaluated (passed/failed) outcome on both sides.
+fn paired_context_overhead_input_tokens<K, F>(
+    baseline_rows: &[&ArenaResultRow],
+    optimized_rows: &[&ArenaResultRow],
+    key: F,
+) -> i64
+where
+    K: std::hash::Hash + Eq,
+    F: Fn(&ArenaResultRow) -> K,
+{
+    let mut baseline_sums: HashMap<K, i64> = HashMap::new();
+    for r in baseline_rows {
+        if matches!(r.status.as_str(), "passed" | "failed") {
+            *baseline_sums.entry(key(r)).or_insert(0) += r.input_tokens;
+        }
+    }
+    let mut optimized_sums: HashMap<K, i64> = HashMap::new();
+    for r in optimized_rows {
+        if matches!(r.status.as_str(), "passed" | "failed") {
+            *optimized_sums.entry(key(r)).or_insert(0) += r.input_tokens;
+        }
+    }
+    let mut overhead = 0i64;
+    for (k, baseline_tokens) in &baseline_sums {
+        if let Some(optimized_tokens) = optimized_sums.get(k) {
+            overhead += optimized_tokens - baseline_tokens;
+        }
+    }
+    overhead
+}
+
 struct ComparisonFlags {
+    integrity: EvaluationIntegrityStates,
+    quality_comparison_valid: bool,
     comparison_conclusive: bool,
     cost_comparison_valid: bool,
     inconclusive_reason: Option<String>,
+    caveats: Vec<String>,
 }
 
+/// `completed_responses / attempts` (0 when there are no recorded attempts).
+fn provider_reliability(stats: &SideStats) -> f64 {
+    if stats.attempts > 0 {
+        stats.completed_responses as f64 / stats.attempts as f64
+    } else {
+        0.0
+    }
+}
+
+/// Truncated responses divided by all recorded attempts (0 when empty).
+fn truncation_rate(stats: &SideStats) -> f64 {
+    if stats.attempts > 0 {
+        stats.truncation_count as f64 / stats.attempts as f64
+    } else {
+        0.0
+    }
+}
+
+/// Configuration dimensions in which baseline and optimized runs differ.
+/// An empty list means the two runs are directly comparable (they differ only
+/// on the intended context intervention).
+fn run_configuration_differences(baseline_run: &ArenaRun, optimized_run: &ArenaRun) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if baseline_run.benchmark_id != optimized_run.benchmark_id {
+        diffs.push(format!(
+            "benchmark_id (baseline={:?}, optimized={:?})",
+            baseline_run.benchmark_id, optimized_run.benchmark_id
+        ));
+    }
+    if baseline_run.max_output_tokens != optimized_run.max_output_tokens {
+        diffs.push(format!(
+            "max_output_tokens (baseline={}, optimized={})",
+            baseline_run.max_output_tokens, optimized_run.max_output_tokens
+        ));
+    }
+    if baseline_run.attempts_per_task != optimized_run.attempts_per_task {
+        diffs.push(format!(
+            "attempts_per_task (baseline={}, optimized={})",
+            baseline_run.attempts_per_task, optimized_run.attempts_per_task
+        ));
+    }
+    let baseline_mode = run_execution_mode(baseline_run);
+    let optimized_mode = run_execution_mode(optimized_run);
+    if baseline_mode != optimized_mode {
+        diffs.push(format!(
+            "execution_mode (baseline={}, optimized={})",
+            baseline_mode, optimized_mode
+        ));
+    }
+    let mut baseline_models: Vec<String> = baseline_run
+        .models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    baseline_models.sort();
+    baseline_models.dedup();
+    let mut optimized_models: Vec<String> = optimized_run
+        .models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    optimized_models.sort();
+    optimized_models.dedup();
+    if baseline_models != optimized_models {
+        diffs.push(format!(
+            "models (baseline=[{}], optimized=[{}])",
+            baseline_models.join(", "),
+            optimized_models.join(", ")
+        ));
+    }
+    diffs
+}
+
+/// Compute the four independent evaluation-integrity states and the derived
+/// validity flags. Quality validity is decoupled from pricing availability:
+/// a completed, comparable comparison with at least one matched evaluated task
+/// is a valid quality comparison even when costs are unknown. The legacy
+/// `comparison_conclusive` flag additionally requires known pricing so
+/// historical consumers keep seeing cost-inconclusive comparisons as
+/// inconclusive; the reason is documented in `inconclusive_reason`.
 fn comparison_flags(
     baseline_run: &ArenaRun,
     optimized_run: &ArenaRun,
@@ -1921,17 +2222,42 @@ fn comparison_flags(
     optimized: &SideStats,
     matched_evaluated_tasks: i64,
 ) -> ComparisonFlags {
-    let missing_cost = baseline.missing_cost || optimized.missing_cost;
-    let comparison_conclusive = baseline_run.status == "completed"
+    let config_differences = run_configuration_differences(baseline_run, optimized_run);
+    let comparable = config_differences.is_empty();
+    let executed = baseline_run.status == "completed"
         && optimized_run.status == "completed"
         && baseline.errors == 0
         && optimized.errors == 0
         && baseline.skipped == 0
-        && optimized.skipped == 0
-        && matched_evaluated_tasks > 0
-        && !missing_cost;
-    let cost_comparison_valid =
-        comparison_conclusive && baseline.errors == 0 && optimized.errors == 0 && !missing_cost;
+        && optimized.skipped == 0;
+    let replicated = baseline_run.attempts_per_task >= 2 && optimized_run.attempts_per_task >= 2;
+    let missing_cost = baseline.missing_cost || optimized.missing_cost;
+    let quality_comparison_valid = executed && comparable && matched_evaluated_tasks > 0;
+    let cost_comparison_valid = quality_comparison_valid && !missing_cost;
+    let informative =
+        executed && comparable && matched_evaluated_tasks >= INFORMATIVE_MIN_MATCHED_TASKS;
+    let comparison_conclusive = quality_comparison_valid && cost_comparison_valid;
+    let integrity = EvaluationIntegrityStates {
+        executed,
+        comparable,
+        informative,
+        replicated,
+        quality_comparison_valid,
+        cost_comparison_valid,
+    };
+    let mut caveats = Vec::new();
+    if quality_comparison_valid && matched_evaluated_tasks < INFORMATIVE_MIN_MATCHED_TASKS {
+        caveats.push(format!(
+            "Small sample (n={} matched tasks): executed and comparable, but insufficient sample size for broad conclusions.",
+            matched_evaluated_tasks
+        ));
+    }
+    if !replicated {
+        caveats.push(
+            "Single attempt per task (attempts_per_task < 2): results are not replicated; pass/fail noise is not averaged out."
+                .to_string(),
+        );
+    }
     let inconclusive_reason = if comparison_conclusive {
         None
     } else {
@@ -1954,6 +2280,12 @@ fn comparison_flags(
                 baseline.skipped, optimized.skipped
             ));
         }
+        if !comparable {
+            issues.push(format!(
+                "baseline and optimized runs are not comparable (experimental configuration differs: {})",
+                config_differences.join("; ")
+            ));
+        }
         if matched_evaluated_tasks == 0 {
             issues.push("no tasks had verifiable responses on both sides".to_string());
         }
@@ -1969,9 +2301,12 @@ fn comparison_flags(
         ))
     };
     ComparisonFlags {
+        integrity,
+        quality_comparison_valid,
         comparison_conclusive,
         cost_comparison_valid,
         inconclusive_reason,
+        caveats,
     }
 }
 
@@ -2423,6 +2758,8 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
             &o_stats,
             matched_evaluated_tasks,
         );
+        let context_overhead_input_tokens =
+            paired_context_overhead_input_tokens(&b_model, &o_model, |r| r.task_id);
         models.push(AbModelComparison {
             model: model.clone(),
             baseline_attempts: b_stats.attempts,
@@ -2457,6 +2794,16 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
             comparison_conclusive: flags.comparison_conclusive,
             cost_comparison_valid: flags.cost_comparison_valid,
             inconclusive_reason: flags.inconclusive_reason,
+            integrity: flags.integrity.clone(),
+            quality_comparison_valid: flags.quality_comparison_valid,
+            evaluation_caveats: flags.caveats.clone(),
+            baseline_provider_reliability: provider_reliability(&b_stats),
+            optimized_provider_reliability: provider_reliability(&o_stats),
+            baseline_truncation_count: b_stats.truncation_count,
+            baseline_truncation_rate: truncation_rate(&b_stats),
+            optimized_truncation_count: o_stats.truncation_count,
+            optimized_truncation_rate: truncation_rate(&o_stats),
+            context_overhead_input_tokens,
         });
     }
 
@@ -2573,6 +2920,9 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
         comparison_conclusive: overall_flags.comparison_conclusive,
         cost_comparison_valid: overall_flags.cost_comparison_valid,
         inconclusive_reason: overall_flags.inconclusive_reason,
+        integrity: overall_flags.integrity,
+        quality_comparison_valid: overall_flags.quality_comparison_valid,
+        evaluation_caveats: overall_flags.caveats,
         models,
         tasks,
         matrix,
@@ -3296,6 +3646,29 @@ mod tests {
         cost_usd: f64,
         error_message: Option<&str>,
     ) {
+        insert_ab_result_full(
+            conn,
+            run_id,
+            task_id,
+            model,
+            status,
+            cost_usd,
+            10,
+            error_message,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_ab_result_full(
+        conn: &Connection,
+        run_id: i64,
+        task_id: i64,
+        model: &str,
+        status: &str,
+        cost_usd: f64,
+        input_tokens: i64,
+        error_message: Option<&str>,
+    ) {
         let (response_text, verifier_json) = if status == "error" {
             (
                 None,
@@ -3317,7 +3690,7 @@ mod tests {
                 run_id, task_id, model, attempt, status, response_text,
                 verifier_output_json, input_tokens, output_tokens, latency_ms,
                 cost_usd, error_message, created_at
-             ) VALUES (?1,?2,?3,1,?4,?5,?6,10,10,10,?7,?8,'2026-01-01T00:00:00Z')",
+             ) VALUES (?1,?2,?3,1,?4,?5,?6,?9,10,10,?7,?8,'2026-01-01T00:00:00Z')",
             params![
                 run_id,
                 task_id,
@@ -3326,7 +3699,8 @@ mod tests {
                 response_text,
                 verifier_json,
                 cost_usd,
-                error_message
+                error_message,
+                input_tokens
             ],
         )
         .unwrap();
@@ -3617,6 +3991,179 @@ mod tests {
             cell_for(&detail, tasks[1], "model-a").outcome,
             "unchanged_pass"
         );
+    }
+
+    #[test]
+    fn ab_single_task_run_is_valid_quality_but_not_informative_or_replicated() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        // One-task benchmark schedule: both runs only ever run task 0.
+        conn.execute(
+            "UPDATE arena_runs SET total_requests = 1 WHERE id IN (?1, ?2)",
+            params![base, opt],
+        )
+        .unwrap();
+        insert_ab_result(&conn, base, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(&conn, opt, tasks[0], "model-a", "failed", 0.01, None);
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.matched_evaluated_tasks, 1);
+        let integrity = &detail.integrity;
+        assert!(integrity.executed);
+        assert!(integrity.comparable);
+        assert!(integrity.quality_comparison_valid);
+        assert!(!integrity.informative);
+        assert!(!integrity.replicated);
+        assert!(detail.quality_comparison_valid);
+        assert!(detail.cost_comparison_valid);
+        let model = &detail.models[0];
+        assert!(model.integrity.executed);
+        assert!(model.integrity.comparable);
+        assert!(model.integrity.quality_comparison_valid);
+        assert!(!model.integrity.informative);
+        assert!(!model.integrity.replicated);
+        assert!(model.quality_comparison_valid);
+        // Explicit small-sample caveat names the exact matched-task count.
+        assert!(
+            detail
+                .evaluation_caveats
+                .iter()
+                .any(|c| c.contains("Small sample (n=1 matched tasks)")),
+            "{:?}",
+            detail.evaluation_caveats
+        );
+        assert!(model
+            .evaluation_caveats
+            .iter()
+            .any(|c| c.contains("Small sample (n=1 matched tasks)")));
+    }
+
+    #[test]
+    fn ab_unknown_pricing_decouples_quality_from_cost_comparison() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        // `model-a` is not an explicitly free model, so a $0 cost means
+        // unknown pricing on every evaluated response.
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.0, None);
+            insert_ab_result(&conn, opt, *task, "model-a", "failed", 0.0, None);
+        }
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert!(detail.quality_comparison_valid);
+        assert!(!detail.cost_comparison_valid);
+        assert!(detail.integrity.executed);
+        assert!(detail.integrity.comparable);
+        assert!(detail.integrity.quality_comparison_valid);
+        assert!(!detail.integrity.cost_comparison_valid);
+        // The legacy conclusive flag keeps requiring known pricing.
+        assert!(!detail.comparison_conclusive);
+        assert!(detail
+            .inconclusive_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing cost"));
+        let model = &detail.models[0];
+        assert!(model.quality_comparison_valid);
+        assert!(!model.cost_comparison_valid);
+        assert!(model.integrity.quality_comparison_valid);
+        assert!(!model.integrity.cost_comparison_valid);
+    }
+
+    #[test]
+    fn ab_truncation_and_context_overhead_metrics_compute_exact_values() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        // Baseline: 100 + 120 input tokens; one truncated response.
+        insert_ab_result_full(&conn, base, tasks[0], "model-a", "passed", 0.01, 100, None);
+        insert_ab_result_full(
+            &conn,
+            base,
+            tasks[1],
+            "model-a",
+            "passed",
+            0.01,
+            120,
+            Some("provider stop: finish_reason=length"),
+        );
+        // Optimized: 150 + 190 input tokens; one truncated response.
+        insert_ab_result_full(&conn, opt, tasks[0], "model-a", "passed", 0.01, 150, None);
+        insert_ab_result_full(
+            &conn,
+            opt,
+            tasks[1],
+            "model-a",
+            "passed",
+            0.01,
+            190,
+            Some("output was truncated"),
+        );
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        let model = &detail.models[0];
+        assert_eq!(model.baseline_truncation_count, 1);
+        assert!((model.baseline_truncation_rate - 0.5).abs() < 1e-9);
+        assert_eq!(model.optimized_truncation_count, 1);
+        assert!((model.optimized_truncation_rate - 0.5).abs() < 1e-9);
+        // (150 + 190) - (100 + 120) = 120 extra input tokens for the context.
+        assert_eq!(model.context_overhead_input_tokens, 120);
+        // Reliability: 2 completed responses out of 2 recorded attempts.
+        assert!((model.baseline_provider_reliability - 1.0).abs() < 1e-9);
+        assert!((model.optimized_provider_reliability - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ab_two_attempts_per_task_sets_replicated() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        conn.execute(
+            "UPDATE arena_runs SET attempts_per_task = 2 WHERE id IN (?1, ?2)",
+            params![base, opt],
+        )
+        .unwrap();
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.01, None);
+            insert_ab_result(&conn, opt, *task, "model-a", "passed", 0.01, None);
+        }
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert!(detail.integrity.replicated);
+        assert!(detail.models[0].integrity.replicated);
+        assert!(!detail
+            .evaluation_caveats
+            .iter()
+            .any(|c| c.contains("not replicated")));
+    }
+
+    #[test]
+    fn experiment_identity_hash_is_deterministic_and_context_labeled() {
+        let base = ExperimentIdentity {
+            benchmark_id: 7,
+            execution_mode: "structured".to_string(),
+            max_output_tokens: 2048,
+            attempts_per_task: 2,
+            context_condition: "baseline".to_string(),
+            verifier_version: VERIFIER_VERSION.to_string(),
+        };
+        let same = base.clone();
+        assert_eq!(base.identity_hash(), same.identity_hash());
+        assert_eq!(base.identity_hash().len(), 16);
+        let mut different = base.clone();
+        different.max_output_tokens = 512;
+        assert_ne!(base.identity_hash(), different.identity_hash());
+        // Baseline context vs hashed context are distinct conditions.
+        assert_eq!(compute_context_condition(None), "baseline".to_string());
+        assert_eq!(
+            compute_context_condition(Some("   ")),
+            "baseline".to_string()
+        );
+        let ctx = compute_context_condition(Some("Always double check arithmetic."));
+        assert!(ctx.starts_with("context:"));
+        assert_eq!(ctx.len(), "context:".len() + 16);
     }
 }
 

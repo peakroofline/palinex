@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::activity;
 use crate::adapters::{recompute_project_attributions, run_full_scan};
@@ -25,17 +25,27 @@ use crate::insights;
 use crate::opportunities;
 use crate::optimizer;
 use crate::pricing;
+use crate::project_intel;
 use crate::provenance;
 use crate::quality;
 use crate::semantic;
 use crate::semantic_dev;
 use crate::workload;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanRuntimeStatus {
+    pub scanning: bool,
+    pub last_started_at: Option<String>,
+    pub last_completed_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub fireworks: FireworksClient,
     pub config: AppConfig,
+    pub scan_status: Arc<Mutex<ScanRuntimeStatus>>,
 }
 
 /// Run a heavy read-only analytics query on a dedicated read-only WAL
@@ -223,15 +233,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(benchmarks::api::routes())
         .merge(environments::api::routes())
         .merge(semantic::api::routes())
+        .merge(project_intel::routes())
         .fallback(serve_static)
         .with_state(state)
 }
 
 async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let background_scan = state.scan_status.lock().unwrap().clone();
     let conn = state.db.conn.lock().unwrap();
     let db_path = state.db.path.to_string_lossy().to_string();
     match analytics::get_status(&conn, &db_path, state.fireworks.is_configured()) {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            let mut json = serde_json::to_value(v).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert(
+                    "background_scan".to_string(),
+                    serde_json::to_value(background_scan).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            (StatusCode::OK, Json(json)).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -653,13 +674,33 @@ async fn api_analytics_activity(
 }
 
 async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    {
+        let mut status = state.scan_status.lock().unwrap();
+        status.scanning = true;
+        status.last_started_at = Some(chrono::Utc::now().to_rfc3339());
+        status.last_error = None;
+    }
     let mut conn = state.db.conn.lock().unwrap();
     match run_full_scan(&mut conn, &state.config) {
         Ok(summary) => {
             let _ = insights::invalidate_cache(&conn);
+            {
+                let mut status = state.scan_status.lock().unwrap();
+                status.scanning = false;
+                status.last_completed_at = Some(chrono::Utc::now().to_rfc3339());
+                status.last_error = None;
+            }
             (StatusCode::OK, Json(summary)).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            let message = e.to_string();
+            {
+                let mut status = state.scan_status.lock().unwrap();
+                status.scanning = false;
+                status.last_error = Some(message.clone());
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+        }
     }
 }
 

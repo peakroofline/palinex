@@ -5,6 +5,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::runner::{compute_context_condition, ExperimentIdentity, VERIFIER_VERSION};
+
 pub const OBJECTIVES: &[&str] = &[
     "best_quality",
     "best_value",
@@ -186,6 +188,43 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
         |_| Ok(()),
     )
     .is_ok()
+}
+
+/// Column names present on a table (lowercased). Used so optional
+/// experimental-configuration columns are only queried when they really exist.
+fn table_columns(conn: &Connection, table: &str) -> BTreeSet<String> {
+    let mut cols = BTreeSet::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for name in rows.flatten() {
+                cols.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    cols
+}
+
+/// Context conditions for optimized runs of Context A/B pairs. The schema does
+/// not persist the full system context on `arena_runs`, so the persisted
+/// `arena_ab_runs.context_preview` is hashed deterministically; baseline runs
+/// remain `"baseline"`.
+fn load_ab_context_conditions(conn: &Connection) -> BTreeMap<i64, String> {
+    let mut map = BTreeMap::new();
+    if !table_exists(conn, "arena_ab_runs") {
+        return map;
+    }
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT optimized_run_id, context_preview FROM arena_ab_runs")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        }) {
+            for (run_id, preview) in rows.flatten() {
+                map.insert(run_id, compute_context_condition(preview.as_deref()));
+            }
+        }
+    }
+    map
 }
 
 pub fn load_workload_weights(conn: &Connection) -> Result<(Vec<WorkloadWeight>, i64)> {
@@ -422,12 +461,13 @@ fn choose_open_weight_best(models: &[ModelLeaderboard]) -> Option<ModelRecommend
     ))
 }
 
-/// Matched-key for a per-task outcome: identical `benchmark_id` + `task_id`.
-/// Current `arena_runs` / `arena_results` schema does not persist
-/// `execution_mode` or `context_condition`, so benchmark + task is the
-/// strictest equivalent-condition key available. Matched mode additionally
-/// restricts rows to completed runs on validated tasks.
-type MatchedKey = (i64, i64);
+/// Matched-key for a per-task outcome: identical `benchmark_id`, `task_id`,
+/// `execution_mode`, `max_output_tokens`, `attempts_per_task`, and
+/// `context_condition` (the experimental identity plus the task). Runs that
+/// share a task but differ on any configuration dimension are never blended
+/// into the same matched cell. Matched mode additionally restricts rows to
+/// completed runs on validated tasks.
+type MatchedKey = (i64, ExperimentIdentity);
 
 #[derive(Default, Clone)]
 struct MatchedCell {
@@ -485,15 +525,38 @@ pub fn get_leaderboard_with_mode(
     // failures in matched mode.
     let mut matched_cells: BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>> = BTreeMap::new();
     if table_exists(conn, "arena_results") && table_exists(conn, "benchmark_tasks") {
-        let mut stmt = conn.prepare(
-            "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd, ar.benchmark_id,
-                    ar.status, t.validation_status
+        // Only query arena_runs columns that actually exist; experimental
+        // configuration columns that are absent default deterministically
+        // ("structured" execution mode, baseline context).
+        let run_columns = table_columns(conn, "arena_runs");
+        let ab_context_conditions = load_ab_context_conditions(conn);
+        let exec_mode_expr = if run_columns.contains("execution_mode") {
+            "ar.execution_mode"
+        } else {
+            "NULL"
+        };
+        let system_context_expr = if run_columns.contains("system_context") {
+            "ar.system_context"
+        } else {
+            "NULL"
+        };
+        let context_hash_expr = if run_columns.contains("context_hash") {
+            "ar.context_hash"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd, \
+             ar.benchmark_id, ar.status, t.validation_status, ar.max_output_tokens, \
+             ar.attempts_per_task, {exec_mode_expr}, {system_context_expr}, \
+             {context_hash_expr}, ar.id
              FROM arena_results r
              JOIN benchmark_tasks t ON t.id = r.task_id
              LEFT JOIN arena_runs ar ON ar.id = r.run_id
              WHERE r.status IN ('passed','failed','error')
                AND (?1 IS NULL OR ar.benchmark_id = ?1)",
-        )?;
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![benchmark_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -505,6 +568,12 @@ pub fn get_leaderboard_with_mode(
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<i64>>(14)?,
             ))
         })?;
         for row in rows {
@@ -518,6 +587,12 @@ pub fn get_leaderboard_with_mode(
                 row_benchmark_id,
                 run_status,
                 task_validation_status,
+                row_max_output_tokens,
+                row_attempts_per_task,
+                row_execution_mode,
+                row_system_context,
+                row_context_hash,
+                row_run_id,
             ) = row?;
             let acc = accs.entry(model.clone()).or_default();
             let cat_key = normalize_category(category.as_deref());
@@ -556,10 +631,40 @@ pub fn get_leaderboard_with_mode(
                     .map(|s| s.trim().eq_ignore_ascii_case("validated"))
                     .unwrap_or(false);
             if let (true, Some(bid)) = (matched_eligible, row_benchmark_id) {
+                let execution_mode = row_execution_mode
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "structured".to_string());
+                let max_output_tokens = row_max_output_tokens.unwrap_or(512);
+                let attempts_per_task = row_attempts_per_task.unwrap_or(1);
+                let context_condition = match row_system_context {
+                    Some(ctx) if !ctx.trim().is_empty() => compute_context_condition(Some(&ctx)),
+                    _ => match row_context_hash {
+                        Some(hash) if !hash.trim().is_empty() => {
+                            let hash = hash.trim();
+                            if hash.starts_with("context:") {
+                                hash.to_string()
+                            } else {
+                                format!("context:{}", hash)
+                            }
+                        }
+                        _ => row_run_id
+                            .and_then(|id| ab_context_conditions.get(&id).cloned())
+                            .unwrap_or_else(|| "baseline".to_string()),
+                    },
+                };
+                let identity = ExperimentIdentity {
+                    benchmark_id: bid,
+                    execution_mode,
+                    max_output_tokens,
+                    attempts_per_task,
+                    context_condition,
+                    verifier_version: VERIFIER_VERSION.to_string(),
+                };
                 let cell = matched_cells
                     .entry(model.clone())
                     .or_default()
-                    .entry((bid, task_id))
+                    .entry((task_id, identity))
                     .or_default();
                 cell.cost += cost_usd;
                 if latency_ms > 0 {
@@ -706,10 +811,12 @@ pub fn get_leaderboard_with_mode(
     if matched_mode {
         notes.push(
             "Matched mode: displayed model rows, comparative recommendations, and the escalation \
-             simulation all use only the shared task intersection (identical benchmark_id + \
-             task_id) across completed runs on validated tasks; incomplete, cancelled, \
-             provider-failure, and draft-task runs are excluded. Provider errors are excluded \
-             from test-failure counts and reported separately as provider_error_rate."
+             simulation all use only the shared task intersection under identical experimental \
+             identity (benchmark_id + task_id + execution_mode + max_output_tokens + \
+             attempts_per_task + context_condition) across completed runs on validated tasks; \
+             incomplete, cancelled, provider-failure, and draft-task runs are excluded. \
+             Provider errors are excluded from test-failure counts and reported separately as \
+             provider_error_rate."
                 .to_string(),
         );
     }
@@ -770,19 +877,33 @@ fn matched_analysis(
 ) -> MatchedAnalysisOutput {
     let compared_models: Vec<String> = matched_cells.keys().cloned().collect();
     let mut notes: Vec<String> = Vec::new();
+    // Configuration-mismatch detection: models that share a
+    // (benchmark_id, task_id) but ran under different experimental identities
+    // are never blended; the differing dimension is reported explicitly.
+    let (mismatched_task_count, mismatch_descriptions) = configuration_mismatches(&matched_cells);
+    let mismatch_summary = if mismatched_task_count > 0 {
+        Some(format!(
+            "Experimental configuration mismatch: models share {} task(s) but ran under \
+             different configurations ({}); those task cells are not matched or blended.",
+            mismatched_task_count,
+            mismatch_descriptions.join("; ")
+        ))
+    } else {
+        None
+    };
     // Shared task intersection: task keys where EVERY compared model has at
     // least one pass/fail test outcome (provider errors are not outcomes).
     let matched_keys: BTreeSet<MatchedKey> = if compared_models.len() >= 2 {
         let mut keys: BTreeSet<MatchedKey> = matched_cells[&compared_models[0]]
             .iter()
             .filter(|(_, cell)| cell.has_test_outcome())
-            .map(|(key, _)| *key)
+            .map(|(key, _)| key.clone())
             .collect();
         for model in &compared_models[1..] {
             let model_keys: BTreeSet<MatchedKey> = matched_cells[model]
                 .iter()
                 .filter(|(_, cell)| cell.has_test_outcome())
-                .map(|(key, _)| *key)
+                .map(|(key, _)| key.clone())
                 .collect();
             keys.retain(|key| model_keys.contains(key));
         }
@@ -790,7 +911,7 @@ fn matched_analysis(
     } else {
         BTreeSet::new()
     };
-    let mut matched_task_ids: Vec<i64> = matched_keys.iter().map(|(_, task_id)| *task_id).collect();
+    let mut matched_task_ids: Vec<i64> = matched_keys.iter().map(|key| key.0).collect();
     matched_task_ids.sort_unstable();
     matched_task_ids.dedup();
 
@@ -801,9 +922,17 @@ fn matched_analysis(
                  (found {}); comparative recommendations are withheld.",
                 compared_models.len()
             )
+        } else if let Some(ref mismatch) = mismatch_summary {
+            format!(
+                "Matched mode withheld comparative recommendations: configuration mismatch \
+                 across compared models. {mismatch} Comparative recommendations are withheld \
+                 to avoid misleading comparisons of incomparable experimental configurations \
+                 (for example different max_output_tokens or context_condition settings)."
+            )
         } else {
             format!(
                 "Compared models ({}) share no matched tasks (identical benchmark_id + task_id \
+                 + execution_mode + max_output_tokens + attempts_per_task + context_condition \
                  with pass/fail outcomes); comparative recommendations are withheld to avoid \
                  misleading easy-vs-hard workload comparisons.",
                 compared_models.join(", ")
@@ -947,6 +1076,9 @@ fn matched_analysis(
         daily_driver,
         escalation_model: escalation_model_rec,
     };
+    if let Some(ref mismatch) = mismatch_summary {
+        notes.push(mismatch.clone());
+    }
     notes.push(format!(
         "Matched task intersection across compared models: {} task(s).",
         matched_keys.len()
@@ -1065,9 +1197,96 @@ fn build_escalation_simulation(
         simulated_pass_rate: simulated_passed as f64 / task_count,
         simulated_cost_usd,
         estimated_cost_reduction_pct,
-        matched_tasks: matched_keys.iter().map(|(_, id)| *id).collect(),
+        matched_tasks: matched_keys.iter().map(|key| key.0).collect(),
         note: ESCALATION_SIMULATION_NOTE.to_string(),
     })
+}
+
+/// Detect tasks that compared models share (same `benchmark_id` + `task_id`)
+/// but ran under different experimental identities. Returns the number of such
+/// shared task cells and, per differing configuration dimension, a
+/// human-readable description of each model's values (for example
+/// `max_output_tokens: model-a=512, model-b=2048`).
+fn configuration_mismatches(
+    matched_cells: &BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>>,
+) -> (usize, Vec<String>) {
+    type IdentityDimensionGetter = fn(&ExperimentIdentity) -> String;
+    let dims: [(&'static str, IdentityDimensionGetter); 5] = [
+        ("execution_mode", |i: &ExperimentIdentity| {
+            i.execution_mode.clone()
+        }),
+        ("max_output_tokens", |i: &ExperimentIdentity| {
+            i.max_output_tokens.to_string()
+        }),
+        ("attempts_per_task", |i: &ExperimentIdentity| {
+            i.attempts_per_task.to_string()
+        }),
+        ("context_condition", |i: &ExperimentIdentity| {
+            i.context_condition.clone()
+        }),
+        ("verifier_version", |i: &ExperimentIdentity| {
+            i.verifier_version.clone()
+        }),
+    ];
+    // (benchmark_id, task_id) -> model -> distinct identities.
+    let mut by_task: BTreeMap<(i64, i64), BTreeMap<String, BTreeSet<ExperimentIdentity>>> =
+        BTreeMap::new();
+    for (model, cells) in matched_cells {
+        for (task_id, identity) in cells.keys() {
+            by_task
+                .entry((identity.benchmark_id, *task_id))
+                .or_default()
+                .entry(model.clone())
+                .or_default()
+                .insert(identity.clone());
+        }
+    }
+    let mut mismatched_tasks = 0usize;
+    let mut dim_values: BTreeMap<&'static str, BTreeMap<String, BTreeSet<String>>> =
+        BTreeMap::new();
+    for (_, per_model) in by_task {
+        if per_model.len() < 2 {
+            continue;
+        }
+        let distinct: BTreeSet<ExperimentIdentity> =
+            per_model.values().flatten().cloned().collect();
+        if distinct.len() <= 1 {
+            continue;
+        }
+        mismatched_tasks += 1;
+        for (dim_name, getter) in dims {
+            let per_model_signature: BTreeSet<String> = per_model
+                .values()
+                .map(|identities| {
+                    let values: BTreeSet<String> = identities.iter().map(&getter).collect();
+                    values.into_iter().collect::<Vec<_>>().join("|")
+                })
+                .collect();
+            if per_model_signature.len() > 1 {
+                let entry = dim_values.entry(dim_name).or_default();
+                for (model, identities) in &per_model {
+                    let values: BTreeSet<String> = identities.iter().map(&getter).collect();
+                    entry.entry(model.clone()).or_default().extend(values);
+                }
+            }
+        }
+    }
+    let descriptions: Vec<String> = dim_values
+        .into_iter()
+        .map(|(dim, per_model)| {
+            let parts: Vec<String> = per_model
+                .into_iter()
+                .map(|(model, values)| {
+                    format!(
+                        "{model}={}",
+                        values.into_iter().collect::<Vec<_>>().join("|")
+                    )
+                })
+                .collect();
+            format!("{dim}: {}", parts.join(", "))
+        })
+        .collect();
+    (mismatched_tasks, descriptions)
 }
 
 #[cfg(test)]
@@ -1599,5 +1818,73 @@ mod tests {
         // not treat cheap-model as having passed the task.
         assert!((sim.always_frontier_pass_rate - 0.0).abs() < 1e-9);
         assert!((sim.simulated_pass_rate - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn matched_mode_does_not_match_models_with_different_max_output_tokens() {
+        let conn = test_db();
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO benchmarks (id,name,version,origin,created_at,updated_at)
+             VALUES (8,'B','1','synthetic',?1,?1)",
+            params![now],
+        )
+        .unwrap();
+        for task_id in [81i64, 82i64] {
+            conn.execute(
+                "INSERT INTO benchmark_tasks (id,benchmark_id,title,category,origin,prompt,verification_type,verification_spec_json,validation_status,created_at)
+                 VALUES (?1,8,?2,'feature_dev','synthetic','p','exact_match','{}','validated',?3)",
+                params![task_id, format!("task{task_id}"), now],
+            )
+            .unwrap();
+        }
+        // Same benchmark and same tasks, but model-a ran with 512 max output
+        // tokens and model-b ran with 2048. The two configurations must not be
+        // blended into the same matched cell.
+        conn.execute(
+            "INSERT INTO arena_runs (id,benchmark_id,status,models_json,attempts_per_task,max_output_tokens,created_at)
+             VALUES (81,8,'completed','[\"model-a\"]',1,512,?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_runs (id,benchmark_id,status,models_json,attempts_per_task,max_output_tokens,created_at)
+             VALUES (82,8,'completed','[\"model-b\"]',1,2048,?1)",
+            params![now],
+        )
+        .unwrap();
+        let results = [
+            (81, 81, "model-a", "passed", 0.1),
+            (81, 82, "model-a", "passed", 0.1),
+            (82, 81, "model-b", "passed", 0.2),
+            (82, 82, "model-b", "failed", 0.2),
+        ];
+        for (idx, (run_id, task_id, model, status, cost)) in results.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+                 VALUES (?1,?2,?3,1,?4,'{}',100,?5,?6)",
+                params![run_id, task_id, model, status, cost, format!("{now}-{idx}")],
+            )
+            .unwrap();
+        }
+        let matched = get_leaderboard_with_mode(&conn, Some(8), None, "matched").unwrap();
+        assert_eq!(matched.mode, "matched");
+        assert!(matched.models.is_empty());
+        assert!(matched.recommendations.best_quality.is_none());
+        assert!(matched.recommendations.best_value.is_none());
+        assert!(matched.recommendations.lowest_latency.is_none());
+        assert!(matched.recommendations.daily_driver.is_none());
+        assert!(matched.recommendations.escalation_model.is_none());
+        assert!(matched.escalation_simulation.is_none());
+        assert_eq!(matched.matched_tasks.as_deref().map(|v| v.len()), Some(0));
+        let caveat = matched.matched_caveat.as_deref().unwrap();
+        assert!(caveat.contains("configuration mismatch"), "{caveat}");
+        assert!(caveat.contains("max_output_tokens"), "{caveat}");
+        assert!(caveat.contains("model-a=512"), "{caveat}");
+        assert!(caveat.contains("model-b=2048"), "{caveat}");
+        assert!(matched
+            .notes
+            .iter()
+            .any(|n| n.contains("max_output_tokens")));
     }
 }

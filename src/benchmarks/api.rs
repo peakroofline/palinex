@@ -11,7 +11,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use rusqlite::Connection;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::inference::{CancellationToken, SemanticBackend};
@@ -34,7 +36,11 @@ use super::schema::{
     Benchmark, BenchmarkDetail, FromSessionRequest, GenerateNlRequest, ImportBenchmarkResponse,
     StartContextAbRequest, ValidateBenchmarkRequest, ValidateBenchmarkResponse,
 };
-use super::suite_builder::{generate_personalized_suite, PersonalizedSuiteRequest};
+use super::suite_builder::{
+    generate_personalized_suite, ExtractedTaskRequirements, PersonalizedSuiteRequest,
+    REQUIREMENT_FAMILY_DUPLICATE_DEDUP, REQUIREMENT_FAMILY_FALSY_FALLBACK_OVERRIDE,
+    REQUIREMENT_FAMILY_MISSING_FIELD_SCHEMA, REQUIREMENT_FAMILY_TEMPORAL_BOUNDARY_WINDOW,
+};
 use super::templates::TemplateStressParams;
 use crate::workload;
 
@@ -135,7 +141,7 @@ async fn api_generate_nl(
     }
 }
 
-fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
         rusqlite::params![name],
@@ -145,211 +151,652 @@ fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn count_query(
-    conn: &rusqlite::Connection,
-    sql: &str,
-    from: Option<&str>,
-    to: Option<&str>,
-) -> i64 {
-    conn.query_row(sql, rusqlite::params![from, to], |row| row.get::<_, i64>(0))
-        .unwrap_or(0)
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    stmt.query_map([], |row| row.get::<_, String>(1))
+        .map(|rows| rows.flatten().any(|name| name == column))
+        .unwrap_or(false)
 }
 
-/// Derive deterministic stress parameters and compact human-readable evidence
-/// from aggregate SQL counts only. Raw transcript text is never returned.
-fn derive_stress_params_and_evidence(
-    conn: &rusqlite::Connection,
+#[derive(Debug, Clone)]
+struct EvidenceDocument {
+    scope_key: String,
+    evidence_ref: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrictionCategory {
+    DuplicateDedup,
+    MissingFieldSchema,
+    TemporalBoundaryWindow,
+    FalsyFallbackOverride,
+}
+
+struct FrictionRule {
+    pattern: &'static str,
+    operation: &'static str,
+    constraint: &'static str,
+    edge_case: &'static str,
+    friction: &'static str,
+}
+
+const DUPLICATE_RULES: &[FrictionRule] = &[
+    FrictionRule {
+        pattern: "dedup",
+        operation: "deduplicate_records",
+        constraint: "keep_first_occurrence",
+        edge_case: "duplicate_key",
+        friction: "deduplication",
+    },
+    FrictionRule {
+        pattern: "duplicate",
+        operation: "deduplicate_records",
+        constraint: "track_duplicate_ids",
+        edge_case: "duplicate_key",
+        friction: "duplicate_keys",
+    },
+    FrictionRule {
+        pattern: "idempoten",
+        operation: "enforce_idempotency",
+        constraint: "reject_replayed_operations",
+        edge_case: "idempotent_replay",
+        friction: "idempotency",
+    },
+    FrictionRule {
+        pattern: "double count",
+        operation: "avoid_double_counting",
+        constraint: "count_each_record_once",
+        edge_case: "double_count_guard",
+        friction: "double_counting",
+    },
+    FrictionRule {
+        pattern: "double-count",
+        operation: "avoid_double_counting",
+        constraint: "count_each_record_once",
+        edge_case: "double_count_guard",
+        friction: "double_counting",
+    },
+    FrictionRule {
+        pattern: "unique constraint",
+        operation: "respect_unique_constraints",
+        constraint: "enforce_unique_key",
+        edge_case: "unique_constraint_conflict",
+        friction: "unique_constraint",
+    },
+];
+
+const MISSING_FIELD_RULES: &[FrictionRule] = &[
+    FrictionRule {
+        pattern: "null",
+        operation: "handle_null_values",
+        constraint: "preserve_null_semantics",
+        edge_case: "null_field_value",
+        friction: "null_handling",
+    },
+    FrictionRule {
+        pattern: "missing field",
+        operation: "handle_missing_fields",
+        constraint: "explicit_missing_field_handling",
+        edge_case: "missing_model_key",
+        friction: "missing_fields",
+    },
+    FrictionRule {
+        pattern: "missing-field",
+        operation: "handle_missing_fields",
+        constraint: "explicit_missing_field_handling",
+        edge_case: "missing_model_key",
+        friction: "missing_fields",
+    },
+    FrictionRule {
+        pattern: "missing key",
+        operation: "handle_missing_keys",
+        constraint: "guard_missing_keys",
+        edge_case: "missing_timestamp",
+        friction: "missing_keys",
+    },
+    FrictionRule {
+        pattern: "missing-key",
+        operation: "handle_missing_keys",
+        constraint: "guard_missing_keys",
+        edge_case: "missing_timestamp",
+        friction: "missing_keys",
+    },
+    FrictionRule {
+        pattern: "keyerror",
+        operation: "handle_missing_keys",
+        constraint: "catch_key_errors",
+        edge_case: "missing_timestamp",
+        friction: "keyerror",
+    },
+    FrictionRule {
+        pattern: "nonetype",
+        operation: "handle_none_type",
+        constraint: "guard_none_values",
+        edge_case: "null_field_value",
+        friction: "nonetype",
+    },
+    FrictionRule {
+        pattern: "schema parse",
+        operation: "validate_schema_parse",
+        constraint: "fail_on_schema_mismatch",
+        edge_case: "schema_parse_error",
+        friction: "schema_parse",
+    },
+    FrictionRule {
+        pattern: "schema-parse",
+        operation: "validate_schema_parse",
+        constraint: "fail_on_schema_mismatch",
+        edge_case: "schema_parse_error",
+        friction: "schema_parse",
+    },
+    FrictionRule {
+        pattern: "schema_parse",
+        operation: "validate_schema_parse",
+        constraint: "fail_on_schema_mismatch",
+        edge_case: "schema_parse_error",
+        friction: "schema_parse",
+    },
+];
+
+const BOUNDARY_RULES: &[FrictionRule] = &[
+    FrictionRule {
+        pattern: "timezone",
+        operation: "normalize_timezone_utc",
+        constraint: "interpret_timestamps_in_utc",
+        edge_case: "timezone_boundary",
+        friction: "timezone",
+    },
+    FrictionRule {
+        pattern: "utc",
+        operation: "normalize_utc_time",
+        constraint: "use_utc_calendar_days",
+        edge_case: "timezone_boundary",
+        friction: "utc",
+    },
+    FrictionRule {
+        pattern: "midnight",
+        operation: "handle_midnight_crossing",
+        constraint: "split_sessions_at_midnight",
+        edge_case: "session_crosses_midnight",
+        friction: "midnight_crossing",
+    },
+    FrictionRule {
+        pattern: "date range",
+        operation: "apply_date_range_filter",
+        constraint: "clip_to_date_range",
+        edge_case: "inclusive_window_boundary",
+        friction: "date_range",
+    },
+    FrictionRule {
+        pattern: "date-range",
+        operation: "apply_date_range_filter",
+        constraint: "clip_to_date_range",
+        edge_case: "inclusive_window_boundary",
+        friction: "date_range",
+    },
+    FrictionRule {
+        pattern: "off-by-one",
+        operation: "prevent_off_by_one_errors",
+        constraint: "verify_boundary_offsets",
+        edge_case: "inclusive_window_boundary",
+        friction: "off_by_one",
+    },
+    FrictionRule {
+        pattern: "off by one",
+        operation: "prevent_off_by_one_errors",
+        constraint: "verify_boundary_offsets",
+        edge_case: "inclusive_window_boundary",
+        friction: "off_by_one",
+    },
+    FrictionRule {
+        pattern: "inclusive",
+        operation: "enforce_inclusive_bounds",
+        constraint: "include_window_endpoints",
+        edge_case: "inclusive_window_boundary",
+        friction: "inclusive_bounds",
+    },
+    FrictionRule {
+        pattern: "exclusive",
+        operation: "enforce_exclusive_bounds",
+        constraint: "respect_exclusive_limits",
+        edge_case: "exclusive_window_boundary",
+        friction: "exclusive_bounds",
+    },
+    FrictionRule {
+        pattern: "window",
+        operation: "aggregate_date_windows",
+        constraint: "zero_fill_empty_windows",
+        edge_case: "inclusive_window_boundary",
+        friction: "window_aggregation",
+    },
+    FrictionRule {
+        pattern: "boundary",
+        operation: "handle_boundary_conditions",
+        constraint: "handle_boundary_conditions",
+        edge_case: "inclusive_window_boundary",
+        friction: "boundary_conditions",
+    },
+    FrictionRule {
+        pattern: "timestamp",
+        operation: "parse_timestamps",
+        constraint: "parse_iso_timestamps",
+        edge_case: "missing_timestamp",
+        friction: "timestamp_parsing",
+    },
+];
+
+const FALSY_RULES: &[FrictionRule] = &[
+    FrictionRule {
+        pattern: "falsy",
+        operation: "preserve_falsy_values",
+        constraint: "preserve_falsy_overrides",
+        edge_case: "empty_string_override",
+        friction: "falsy_values",
+    },
+    FrictionRule {
+        pattern: "truthy",
+        operation: "avoid_truthiness_checks",
+        constraint: "avoid_truthiness_fallbacks",
+        edge_case: "empty_string_override",
+        friction: "truthiness_bug",
+    },
+    FrictionRule {
+        pattern: "empty string",
+        operation: "preserve_empty_string",
+        constraint: "preserve_empty_string_override",
+        edge_case: "empty_string_override",
+        friction: "empty_string_override",
+    },
+    FrictionRule {
+        pattern: "\"\"",
+        operation: "preserve_empty_string",
+        constraint: "preserve_empty_string_override",
+        edge_case: "empty_string_override",
+        friction: "empty_string_literal",
+    },
+    FrictionRule {
+        pattern: "fallback",
+        operation: "apply_fallback_semantics",
+        constraint: "fallback_only_for_null_or_missing",
+        edge_case: "null_fallback_only",
+        friction: "fallback_semantics",
+    },
+    FrictionRule {
+        pattern: "override",
+        operation: "preserve_explicit_overrides",
+        constraint: "explicit_overrides_win",
+        edge_case: "zero_value_override",
+        friction: "explicit_overrides",
+    },
+    FrictionRule {
+        pattern: "zero value",
+        operation: "preserve_zero_values",
+        constraint: "preserve_zero_overrides",
+        edge_case: "zero_value_override",
+        friction: "zero_value_override",
+    },
+    FrictionRule {
+        pattern: "zero-value",
+        operation: "preserve_zero_values",
+        constraint: "preserve_zero_overrides",
+        edge_case: "zero_value_override",
+        friction: "zero_value_override",
+    },
+    FrictionRule {
+        pattern: "coalesce",
+        operation: "use_nullish_coalescing",
+        constraint: "coalesce_only_nullish",
+        edge_case: "null_fallback_only",
+        friction: "nullish_coalescing",
+    },
+    FrictionRule {
+        pattern: "nullish",
+        operation: "use_nullish_coalescing",
+        constraint: "coalesce_only_nullish",
+        edge_case: "null_fallback_only",
+        friction: "nullish_coalescing",
+    },
+];
+
+impl FrictionCategory {
+    const ALL: [FrictionCategory; 4] = [
+        FrictionCategory::DuplicateDedup,
+        FrictionCategory::MissingFieldSchema,
+        FrictionCategory::TemporalBoundaryWindow,
+        FrictionCategory::FalsyFallbackOverride,
+    ];
+
+    fn family(self) -> &'static str {
+        match self {
+            FrictionCategory::DuplicateDedup => REQUIREMENT_FAMILY_DUPLICATE_DEDUP,
+            FrictionCategory::MissingFieldSchema => REQUIREMENT_FAMILY_MISSING_FIELD_SCHEMA,
+            FrictionCategory::TemporalBoundaryWindow => REQUIREMENT_FAMILY_TEMPORAL_BOUNDARY_WINDOW,
+            FrictionCategory::FalsyFallbackOverride => REQUIREMENT_FAMILY_FALSY_FALLBACK_OVERRIDE,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            FrictionCategory::DuplicateDedup => "duplicate-key/deduplication friction",
+            FrictionCategory::MissingFieldSchema => "missing-field/schema-parse friction",
+            FrictionCategory::TemporalBoundaryWindow => "temporal/window-boundary friction",
+            FrictionCategory::FalsyFallbackOverride => "falsy/fallback override friction",
+        }
+    }
+
+    fn rules(self) -> &'static [FrictionRule] {
+        match self {
+            FrictionCategory::DuplicateDedup => DUPLICATE_RULES,
+            FrictionCategory::MissingFieldSchema => MISSING_FIELD_RULES,
+            FrictionCategory::TemporalBoundaryWindow => BOUNDARY_RULES,
+            FrictionCategory::FalsyFallbackOverride => FALSY_RULES,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CategoryAccumulator {
+    matched_keys: BTreeSet<String>,
+    evidence_refs: BTreeSet<String>,
+    operations: BTreeSet<String>,
+    constraints: BTreeSet<String>,
+    edge_cases: BTreeSet<String>,
+    friction: BTreeSet<String>,
+}
+
+fn summarize_refs(refs: &[String]) -> String {
+    const MAX_REFS: usize = 6;
+    if refs.len() <= MAX_REFS {
+        refs.join(", ")
+    } else {
+        format!(
+            "{}, +{} more",
+            refs[..MAX_REFS].join(", "),
+            refs.len() - MAX_REFS
+        )
+    }
+}
+
+/// Extract grounded, domain-specific task requirements and stress parameters
+/// from task objectives or session/event evidence. Raw transcript text is only
+/// scanned for domain keywords and is never returned.
+pub(crate) fn extract_grounded_task_requirements(
+    conn: &Connection,
+    project_id: Option<i64>,
     from: Option<&str>,
     to: Option<&str>,
-) -> anyhow::Result<(TemplateStressParams, Vec<String>)> {
+) -> anyhow::Result<(
+    TemplateStressParams,
+    Vec<ExtractedTaskRequirements>,
+    Vec<String>,
+)> {
     let has_sessions = table_exists(conn, "sessions");
     let has_events = table_exists(conn, "events") && has_sessions;
-    let has_tool_calls = table_exists(conn, "tool_calls") && has_sessions;
     let has_tasks = table_exists(conn, "tasks");
+    let has_task_sessions = table_exists(conn, "task_sessions") && has_sessions;
+    let has_identity = table_exists(conn, "project_identity");
+    let has_task_session_col = has_tasks && column_exists(conn, "tasks", "session_id");
 
-    let event_period = "JOIN sessions s ON s.id = e.session_id
-        WHERE (?1 IS NULL OR substr(COALESCE(s.started_at,''),1,10) >= ?1)
-          AND (?2 IS NULL OR substr(COALESCE(s.started_at,''),1,10) <= ?2)";
-    let tool_period = "JOIN sessions s ON s.id = tc.session_id
-        WHERE (?1 IS NULL OR substr(COALESCE(s.started_at,''),1,10) >= ?1)
-          AND (?2 IS NULL OR substr(COALESCE(s.started_at,''),1,10) <= ?2)";
-    let task_period = "WHERE (?1 IS NULL OR substr(COALESCE(created_at,''),1,10) >= ?1)
-          AND (?2 IS NULL OR substr(COALESCE(created_at,''),1,10) <= ?2)";
+    let session_project_clause = if has_identity {
+        "(?3 IS NULL OR s.project_id = ?3 OR s.project_id IN (SELECT project_id FROM project_identity WHERE canonical_project_id = ?3))"
+    } else {
+        "(?3 IS NULL OR s.project_id = ?3)"
+    };
+    let task_project_clause = if has_identity {
+        "(?3 IS NULL OR t.project_id = ?3 OR t.project_id IN (SELECT project_id FROM project_identity WHERE canonical_project_id = ?3))"
+    } else {
+        "(?3 IS NULL OR t.project_id = ?3)"
+    };
 
-    let event_duplicate_groups = if has_events {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM (
-                    SELECT e.session_id, e.content, COUNT(*) AS c
-                    FROM events e {event_period}
-                      AND e.content IS NOT NULL AND trim(e.content) != ''
-                    GROUP BY e.session_id, e.content
-                    HAVING c >= 2
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let tool_duplicate_groups = if has_tool_calls {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM (
-                    SELECT tc.session_id, tc.tool_name, COUNT(*) AS c
-                    FROM tool_calls tc {tool_period}
-                    GROUP BY tc.session_id, tc.tool_name
-                    HAVING c >= 2
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let duplicate_groups = event_duplicate_groups + tool_duplicate_groups;
-
-    let missing_events = if has_events {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM events e {event_period}
-                 AND (
-                    e.content IS NULL OR trim(e.content) = ''
-                    OR (e.event_type = 'tool_use' AND (e.tool_name IS NULL OR trim(e.tool_name) = ''))
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let missing_tasks = if has_tasks {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM tasks {task_period}
-                 AND (
-                    objective IS NULL OR trim(objective) = ''
-                    OR category IS NULL OR trim(category) = ''
-                    OR complexity IS NULL OR trim(complexity) = ''
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let missing_fields = missing_events + missing_tasks;
-
-    let boundary_events = if has_events {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM events e {event_period}
-                 AND (
-                    e.is_error = 1
-                    OR lower(COALESCE(e.content,'')) LIKE '%boundary%'
-                    OR lower(COALESCE(e.content,'')) LIKE '%edge case%'
-                    OR lower(COALESCE(e.content,'')) LIKE '%clamp%'
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let boundary_tool_errors = if has_tool_calls {
-        count_query(
-            conn,
-            &format!("SELECT COUNT(*) FROM tool_calls tc {tool_period} AND tc.is_error = 1"),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let boundary_signals = boundary_events + boundary_tool_errors;
-
-    let fallback_events = if has_events {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM events e {event_period}
-                 AND (
-                    lower(COALESCE(e.content,'')) LIKE '%fallback%'
-                    OR lower(COALESCE(e.content,'')) LIKE '%config%'
-                    OR lower(COALESCE(e.content,'')) LIKE '%falsy%'
-                    OR lower(COALESCE(e.content,'')) LIKE '%default%'
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let fallback_tasks = if has_tasks {
-        count_query(
-            conn,
-            &format!(
-                "SELECT COUNT(*) FROM tasks {task_period}
-                 AND (
-                    lower(COALESCE(objective,'')) LIKE '%fallback%'
-                    OR lower(COALESCE(objective,'')) LIKE '%config%'
-                    OR lower(COALESCE(objective,'')) LIKE '%falsy%'
-                    OR lower(COALESCE(objective,'')) LIKE '%default%'
-                 )"
-            ),
-            from,
-            to,
-        )
-    } else {
-        0
-    };
-    let fallback_signals = fallback_events + fallback_tasks;
-
-    let stress = TemplateStressParams {
-        duplicate_boost: duplicate_groups > 0,
-        missing_field_boost: missing_fields > 0,
-        boundary_boost: boundary_signals > 0,
-        falsy_boost: fallback_signals > 0,
-    };
-    let mut evidence = Vec::new();
-    if stress.duplicate_boost {
-        evidence.push(format!(
-            "Duplicate patterns detected in corpus ({duplicate_groups} repeated group(s)); duplicate-record stress boost enabled."
-        ));
+    let mut scoped_session_ids: Vec<String> = Vec::new();
+    if has_sessions {
+        let sql = format!(
+            "SELECT s.id FROM sessions s
+             WHERE (?1 IS NULL OR substr(COALESCE(s.started_at,''),1,10) >= ?1)
+               AND (?2 IS NULL OR substr(COALESCE(s.started_at,''),1,10) <= ?2)
+               AND {session_project_clause}
+             ORDER BY s.id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![from, to, project_id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            scoped_session_ids.push(row?);
+        }
     }
-    if stress.missing_field_boost {
-        evidence.push(format!(
-            "Missing or null fields detected in corpus ({missing_fields} record(s)); missing-field stress boost enabled."
-        ));
+
+    let mut docs: Vec<EvidenceDocument> = Vec::new();
+    let has_scoped_tasks = if has_tasks {
+        let sql = format!(
+            "SELECT COUNT(*) FROM tasks t
+             WHERE (?1 IS NULL OR substr(COALESCE(t.created_at,''),1,10) >= ?1)
+               AND (?2 IS NULL OR substr(COALESCE(t.created_at,''),1,10) <= ?2)
+               AND {task_project_clause}"
+        );
+        conn.query_row(&sql, rusqlite::params![from, to, project_id], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+            > 0
+    } else {
+        false
+    };
+
+    if has_scoped_tasks {
+        let sql = if has_task_session_col {
+            format!(
+                "SELECT t.id, COALESCE(t.title,''), COALESCE(t.objective,''), COALESCE(t.session_id,'')
+                 FROM tasks t
+                 WHERE (?1 IS NULL OR substr(COALESCE(t.created_at,''),1,10) >= ?1)
+                   AND (?2 IS NULL OR substr(COALESCE(t.created_at,''),1,10) <= ?2)
+                   AND {task_project_clause}
+                 ORDER BY t.id"
+            )
+        } else {
+            format!(
+                "SELECT t.id, COALESCE(t.title,''), COALESCE(t.objective,''), ''
+                 FROM tasks t
+                 WHERE (?1 IS NULL OR substr(COALESCE(t.created_at,''),1,10) >= ?1)
+                   AND (?2 IS NULL OR substr(COALESCE(t.created_at,''),1,10) <= ?2)
+                   AND {task_project_clause}
+                 ORDER BY t.id"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![from, to, project_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut tasks: Vec<(i64, String, String, String)> = Vec::new();
+        for row in rows {
+            tasks.push(row?);
+        }
+        for (task_id, title, objective, session_id) in tasks {
+            let mut linked_sessions: Vec<String> = Vec::new();
+            if !session_id.trim().is_empty() {
+                linked_sessions.push(session_id);
+            } else if has_task_sessions {
+                let mut link_stmt = conn.prepare(
+                    "SELECT session_id FROM task_sessions WHERE task_id = ?1 ORDER BY session_id",
+                )?;
+                let link_rows = link_stmt
+                    .query_map(rusqlite::params![task_id], |row| row.get::<_, String>(0))?;
+                for link in link_rows {
+                    linked_sessions.push(link?);
+                }
+            }
+            let mut text = format!("{title} {objective}");
+            if has_events {
+                for sid in &linked_sessions {
+                    if let Ok(mut ev_stmt) = conn.prepare(
+                        "SELECT COALESCE(content,'') FROM events
+                         WHERE session_id = ?1 AND is_error = 1
+                           AND content IS NOT NULL AND trim(content) != ''
+                         ORDER BY seq",
+                    ) {
+                        if let Ok(ev_rows) =
+                            ev_stmt.query_map(rusqlite::params![sid], |row| row.get::<_, String>(0))
+                        {
+                            for ev in ev_rows.flatten() {
+                                text.push(' ');
+                                text.push_str(&ev);
+                            }
+                        }
+                    }
+                }
+            }
+            let target_sessions = if !linked_sessions.is_empty() && !scoped_session_ids.is_empty() {
+                scoped_session_ids.clone()
+            } else {
+                linked_sessions
+            };
+            if target_sessions.is_empty() {
+                docs.push(EvidenceDocument {
+                    scope_key: format!("task:{task_id}"),
+                    evidence_ref: format!("task:{task_id}"),
+                    text,
+                });
+            } else {
+                for sid in target_sessions {
+                    docs.push(EvidenceDocument {
+                        scope_key: format!("session:{sid}"),
+                        evidence_ref: format!("session:{sid}"),
+                        text: text.clone(),
+                    });
+                }
+            }
+        }
+    } else if has_sessions && !scoped_session_ids.is_empty() {
+        for sid in &scoped_session_ids {
+            let mut text = conn
+                .query_row(
+                    "SELECT COALESCE(title,'') FROM sessions WHERE id = ?1",
+                    rusqlite::params![sid],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap_or_default();
+            if has_events {
+                let mut ev_stmt = conn.prepare(
+                    "SELECT COALESCE(content,'') FROM events
+                     WHERE session_id = ?1 AND content IS NOT NULL AND trim(content) != ''
+                     ORDER BY seq",
+                )?;
+                let ev_rows =
+                    ev_stmt.query_map(rusqlite::params![sid], |row| row.get::<_, String>(0))?;
+                for ev in ev_rows {
+                    text.push(' ');
+                    text.push_str(&ev?);
+                }
+            }
+            docs.push(EvidenceDocument {
+                scope_key: format!("session:{sid}"),
+                evidence_ref: format!("session:{sid}"),
+                text,
+            });
+        }
     }
-    if stress.boundary_boost {
-        evidence.push(format!(
-            "Boundary or error signals detected in corpus ({boundary_signals} signal(s)); boundary-condition stress boost enabled."
-        ));
+
+    let distinct_doc_keys: BTreeSet<String> =
+        docs.iter().map(|doc| doc.scope_key.clone()).collect();
+    let total_scope_sessions = scoped_session_ids.len().max(distinct_doc_keys.len());
+
+    let mut accumulators: Vec<(FrictionCategory, CategoryAccumulator)> = FrictionCategory::ALL
+        .iter()
+        .copied()
+        .map(|category| (category, CategoryAccumulator::default()))
+        .collect();
+    for doc in &docs {
+        let lower = doc.text.to_ascii_lowercase();
+        if lower.trim().is_empty() {
+            continue;
+        }
+        for (category, acc) in accumulators.iter_mut() {
+            let mut matched = false;
+            for rule in category.rules() {
+                if lower.contains(rule.pattern) {
+                    matched = true;
+                    acc.operations.insert(rule.operation.to_string());
+                    acc.constraints.insert(rule.constraint.to_string());
+                    acc.edge_cases.insert(rule.edge_case.to_string());
+                    acc.friction.insert(rule.friction.to_string());
+                }
+            }
+            if matched {
+                acc.matched_keys.insert(doc.scope_key.clone());
+                acc.evidence_refs.insert(doc.evidence_ref.clone());
+            }
+        }
     }
-    if stress.falsy_boost {
-        evidence.push(format!(
-            "Config-fallback or falsy default patterns detected in corpus ({fallback_signals} signal(s)); falsy-value stress boost enabled."
+
+    let mut stress = TemplateStressParams::default();
+    let mut requirements: Vec<ExtractedTaskRequirements> = Vec::new();
+    let mut evidence_summary: Vec<String> = Vec::new();
+    let mut all_edge_cases: BTreeSet<String> = BTreeSet::new();
+
+    for (category, acc) in accumulators {
+        let matched_sessions = acc.matched_keys.len();
+        if matched_sessions == 0 {
+            continue;
+        }
+        let prevalence_ratio = if total_scope_sessions > 0 {
+            (matched_sessions as f64 / total_scope_sessions as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let threshold_met =
+            matched_sessions >= 2 && (total_scope_sessions < 10 || prevalence_ratio >= 0.08);
+        if !threshold_met {
+            continue;
+        }
+        match category {
+            FrictionCategory::DuplicateDedup => stress.duplicate_boost = true,
+            FrictionCategory::MissingFieldSchema => stress.missing_field_boost = true,
+            FrictionCategory::TemporalBoundaryWindow => stress.boundary_boost = true,
+            FrictionCategory::FalsyFallbackOverride => stress.falsy_boost = true,
+        }
+        let evidence_refs: Vec<String> = acc.evidence_refs.iter().cloned().collect();
+        let operations: Vec<String> = acc.operations.iter().cloned().collect();
+        let constraints: Vec<String> = acc.constraints.iter().cloned().collect();
+        let edge_cases: Vec<String> = acc.edge_cases.iter().cloned().collect();
+        let historical_friction: Vec<String> = acc.friction.iter().cloned().collect();
+        all_edge_cases.extend(edge_cases.iter().cloned());
+        evidence_summary.push(format!(
+            "{} of {} sessions ({:.1}%) involved {} (refs: {})",
+            matched_sessions,
+            total_scope_sessions,
+            prevalence_ratio * 100.0,
+            category.description(),
+            summarize_refs(&evidence_refs)
         ));
+        requirements.push(ExtractedTaskRequirements {
+            task_family: category.family().to_string(),
+            operations,
+            constraints,
+            edge_cases,
+            historical_friction,
+            evidence_refs,
+            matched_session_count: matched_sessions,
+            prevalence_ratio,
+        });
     }
-    if evidence.is_empty() {
-        evidence.push(
-            "Corpus scan found no duplicate, missing-field, boundary, or config-fallback stress signals; baseline templates used."
+
+    stress.edge_cases = all_edge_cases.into_iter().collect();
+    if evidence_summary.is_empty() {
+        evidence_summary.push(
+            "No recurring domain-specific friction threshold met; baseline balanced parameters used."
                 .to_string(),
         );
     }
-    Ok((stress, evidence))
+    Ok((stress, requirements, evidence_summary))
 }
 
 async fn api_generate_personalized(
@@ -402,20 +849,32 @@ async fn api_generate_personalized(
             req.fingerprint_method = Some("deterministic".to_string());
         }
     }
-    if req.stress_params.is_none() || req.evidence_summary.is_none() {
+    if req.stress_params.is_none()
+        || req.evidence_summary.is_none()
+        || req.extracted_requirements.is_none()
+    {
         let period_from = req.period_from.clone();
         let period_to = req.period_to.clone();
+        let project_id = req.project_id;
         let derived = match run_read_only(state.db.clone(), move |conn| {
-            derive_stress_params_and_evidence(conn, period_from.as_deref(), period_to.as_deref())
+            extract_grounded_task_requirements(
+                conn,
+                project_id,
+                period_from.as_deref(),
+                period_to.as_deref(),
+            )
         })
         .await
         {
             Ok(derived) => derived,
             Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
-        let (derived_params, derived_evidence) = derived;
+        let (derived_params, derived_requirements, derived_evidence) = derived;
         if req.stress_params.is_none() {
             req.stress_params = Some(derived_params);
+        }
+        if req.extracted_requirements.is_none() {
+            req.extracted_requirements = Some(derived_requirements);
         }
         if req.evidence_summary.is_none() {
             req.evidence_summary = Some(derived_evidence);
@@ -862,6 +1321,9 @@ mod tests {
             db,
             fireworks,
             config: AppConfig::default(),
+            scan_status: Arc::new(std::sync::Mutex::new(
+                crate::server::ScanRuntimeStatus::default(),
+            )),
         })
     }
 
@@ -1084,6 +1546,263 @@ mod tests {
 
         let missing_get = api_get_ab_run(State(state), Path(99999)).await;
         assert_eq!(missing_get.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn benchmark_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../../migrations/001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../../migrations/007_benchmarks_arena.sql"))
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn grounded_extraction_ignores_generic_noise() {
+        let conn = benchmark_test_conn();
+        for idx in 0..4 {
+            let session_id = format!("noise-{idx}");
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, started_at, ended_at)
+                 VALUES (?1, 'claude_code', '2026-01-01T10:00:00Z', '2026-01-01T11:00:00Z')",
+                rusqlite::params![session_id],
+            )
+            .unwrap();
+            for seq in 0..3 {
+                conn.execute(
+                    "INSERT INTO tool_calls (session_id, event_seq, tool_name, is_error, timestamp)
+                     VALUES (?1, ?2, 'Read', 0, '2026-01-01T10:05:00Z')",
+                    rusqlite::params![session_id, seq],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO events (session_id, seq, role, event_type, content, is_error)
+                 VALUES (?1, 10, 'tool', 'tool_result', '', 0)",
+                rusqlite::params![session_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (session_id, seq, role, event_type, content, is_error)
+                 VALUES (?1, 11, 'tool', 'tool_result', NULL, 0)",
+                rusqlite::params![session_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (session_id, seq, role, event_type, content, is_error)
+                 VALUES (?1, 12, 'tool', 'tool_result', ?2, 1)",
+                rusqlite::params![
+                    session_id,
+                    "ModuleNotFoundError: No module named 'missing_dependency'"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (session_id, seq, role, event_type, content, is_error)
+                 VALUES (?1, 13, 'user', 'message', ?2, 0)",
+                rusqlite::params![
+                    session_id,
+                    "Please update config and default settings in the application."
+                ],
+            )
+            .unwrap();
+        }
+        let (stress, requirements, evidence) =
+            extract_grounded_task_requirements(&conn, None, None, None).unwrap();
+        assert!(!stress.duplicate_boost);
+        assert!(!stress.missing_field_boost);
+        assert!(!stress.boundary_boost);
+        assert!(!stress.falsy_boost);
+        assert!(stress.edge_cases.is_empty());
+        assert!(requirements.is_empty());
+        assert_eq!(
+            evidence,
+            vec![
+                "No recurring domain-specific friction threshold met; baseline balanced parameters used."
+                    .to_string()
+            ]
+        );
+    }
+
+    fn seed_two_project_histories(conn: &Connection) -> (i64, i64) {
+        conn.execute(
+            "INSERT INTO projects (name, root_path, created_at, updated_at)
+             VALUES ('Project A', '/tmp/api-project-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let project_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO projects (name, root_path, created_at, updated_at)
+             VALUES ('Project B', '/tmp/api-project-b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let project_b = conn.last_insert_rowid();
+        for (sid, project_id, started_at) in [
+            ("api-sA1", project_a, "2026-01-02T10:00:00Z"),
+            ("api-sA2", project_a, "2026-01-03T10:00:00Z"),
+            ("api-sB1", project_b, "2026-01-04T10:00:00Z"),
+            ("api-sB2", project_b, "2026-01-05T10:00:00Z"),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, project_id, started_at, ended_at)
+                 VALUES (?1, 'claude_code', ?2, ?3, ?3)",
+                rusqlite::params![sid, project_id, started_at],
+            )
+            .unwrap();
+        }
+        for (project_id, title, objective, session_id) in [
+            (
+                project_a,
+                "UTC midnight window repair",
+                "Deduplicate duplicate keys in an inclusive UTC date range window",
+                "api-sA1",
+            ),
+            (
+                project_a,
+                "Midnight boundary dedup",
+                "Handle timezone UTC midnight off-by-one window boundaries and deduplicate ids",
+                "api-sA2",
+            ),
+            (
+                project_b,
+                "Falsy override repair",
+                "Preserve falsy empty string and zero value override in fallback handling",
+                "api-sB1",
+            ),
+            (
+                project_b,
+                "Missing field schema parse",
+                "Handle KeyError NoneType missing field and null values during schema parse",
+                "api-sB2",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO tasks (project_id, title, objective, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '2026-01-06T00:00:00Z', '2026-01-06T00:00:00Z')",
+                rusqlite::params![project_id, title, objective],
+            )
+            .unwrap();
+            let task_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO task_sessions (task_id, session_id) VALUES (?1, ?2)",
+                rusqlite::params![task_id, session_id],
+            )
+            .unwrap();
+        }
+        (project_a, project_b)
+    }
+
+    #[test]
+    fn grounded_extraction_differentiates_project_histories() {
+        let conn = benchmark_test_conn();
+        let (project_a, project_b) = seed_two_project_histories(&conn);
+        let (params_a, requirements_a, evidence_a) =
+            extract_grounded_task_requirements(&conn, Some(project_a), None, None).unwrap();
+        let (params_b, requirements_b, evidence_b) =
+            extract_grounded_task_requirements(&conn, Some(project_b), None, None).unwrap();
+
+        assert_ne!(params_a, params_b);
+        assert_ne!(requirements_a, requirements_b);
+        assert!(params_a.duplicate_boost);
+        assert!(params_a.boundary_boost);
+        assert!(!params_a.missing_field_boost);
+        assert!(!params_a.falsy_boost);
+        assert!(params_b.missing_field_boost);
+        assert!(params_b.falsy_boost);
+        assert!(!params_b.duplicate_boost);
+        assert!(!params_b.boundary_boost);
+
+        assert!(requirements_a
+            .iter()
+            .all(|req| req.matched_session_count == 2));
+        assert!(requirements_a
+            .iter()
+            .all(|req| (req.prevalence_ratio - 1.0).abs() < 1e-9));
+        assert!(requirements_a.iter().all(|req| req
+            .evidence_refs
+            .iter()
+            .all(|r| r.starts_with("session:") || r.starts_with("task:"))));
+        assert!(requirements_a
+            .iter()
+            .all(|req| !req.evidence_refs.iter().any(|r| r.contains("Deduplicate"))));
+
+        assert!(evidence_a.iter().any(|line| line
+            .contains("2 of 2 sessions (100.0%) involved duplicate-key/deduplication friction")));
+        assert!(evidence_a.iter().any(|line| line
+            .contains("2 of 2 sessions (100.0%) involved temporal/window-boundary friction")));
+        assert!(evidence_a
+            .iter()
+            .any(|line| line.contains("session:api-sA1")));
+        assert!(evidence_b
+            .iter()
+            .any(|line| line.contains("missing-field/schema-parse friction")));
+        assert!(evidence_b
+            .iter()
+            .any(|line| line.contains("falsy/fallback override friction")));
+        assert!(evidence_b
+            .iter()
+            .any(|line| line.contains("session:api-sB1")));
+        assert!(evidence_a
+            .iter()
+            .all(|line| !line.contains("Preserve falsy")));
+    }
+
+    fn seed_event_corpus(total_sessions: usize, matching_sessions: usize) -> Connection {
+        let conn = benchmark_test_conn();
+        for idx in 0..total_sessions {
+            let session_id = format!("corpus-{idx}");
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, started_at, ended_at)
+                 VALUES (?1, 'claude_code', '2026-02-01T10:00:00Z', '2026-02-01T11:00:00Z')",
+                rusqlite::params![session_id],
+            )
+            .unwrap();
+            let content = if idx < matching_sessions {
+                "Fix duplicate key handling and deduplicate ids"
+            } else {
+                "Routine repository inspection"
+            };
+            conn.execute(
+                "INSERT INTO events (session_id, seq, role, event_type, content, is_error)
+                 VALUES (?1, 1, 'user', 'message', ?2, 0)",
+                rusqlite::params![session_id, content],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn grounded_extraction_enforces_recurring_thresholds() {
+        let (low_params, low_reqs, _) =
+            extract_grounded_task_requirements(&seed_event_corpus(22, 1), None, None, None)
+                .unwrap();
+        assert!(!low_params.duplicate_boost);
+        assert!(low_reqs.is_empty());
+
+        let (ok_params, ok_reqs, ok_evidence) =
+            extract_grounded_task_requirements(&seed_event_corpus(22, 2), None, None, None)
+                .unwrap();
+        assert!(ok_params.duplicate_boost);
+        assert_eq!(ok_reqs.len(), 1);
+        assert_eq!(ok_reqs[0].matched_session_count, 2);
+        assert!((ok_reqs[0].prevalence_ratio - 2.0 / 22.0).abs() < 1e-9);
+        assert!(ok_evidence
+            .iter()
+            .any(|line| line.contains("2 of 22 sessions (9.1%)")));
+
+        let (below_prevalence_params, below_prevalence_reqs, _) =
+            extract_grounded_task_requirements(&seed_event_corpus(30, 2), None, None, None)
+                .unwrap();
+        assert!(!below_prevalence_params.duplicate_boost);
+        assert!(below_prevalence_reqs.is_empty());
+
+        let (small_params, small_reqs, _) =
+            extract_grounded_task_requirements(&seed_event_corpus(4, 2), None, None, None).unwrap();
+        assert!(small_params.duplicate_boost);
+        assert_eq!(small_reqs.len(), 1);
     }
 }
 

@@ -35,6 +35,23 @@ pub const MIN_TASK_COUNT: usize = 4;
 pub const MAX_TASK_COUNT: usize = 32;
 pub const DEFAULT_TASK_COUNT: usize = 12;
 
+pub const REQUIREMENT_FAMILY_DUPLICATE_DEDUP: &str = "duplicate_dedup";
+pub const REQUIREMENT_FAMILY_MISSING_FIELD_SCHEMA: &str = "missing_field_schema";
+pub const REQUIREMENT_FAMILY_TEMPORAL_BOUNDARY_WINDOW: &str = "temporal_boundary_window";
+pub const REQUIREMENT_FAMILY_FALSY_FALLBACK_OVERRIDE: &str = "falsy_fallback_override";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ExtractedTaskRequirements {
+    pub task_family: String,
+    pub operations: Vec<String>,
+    pub constraints: Vec<String>,
+    pub edge_cases: Vec<String>,
+    pub historical_friction: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub matched_session_count: usize,
+    pub prevalence_ratio: f64,
+}
+
 fn default_task_count() -> usize {
     DEFAULT_TASK_COUNT
 }
@@ -69,6 +86,10 @@ pub struct PersonalizedSuiteRequest {
     pub stress_params: Option<TemplateStressParams>,
     #[serde(default)]
     pub evidence_summary: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_id: Option<i64>,
+    #[serde(default)]
+    pub extracted_requirements: Option<Vec<ExtractedTaskRequirements>>,
 }
 
 impl Default for PersonalizedSuiteRequest {
@@ -86,6 +107,8 @@ impl Default for PersonalizedSuiteRequest {
             period_to: None,
             stress_params: None,
             evidence_summary: None,
+            project_id: None,
+            extracted_requirements: None,
         }
     }
 }
@@ -110,6 +133,54 @@ fn compute_fingerprint_hash(
         period_from.unwrap_or(""),
         period_to.unwrap_or("")
     ))
+}
+
+fn stress_params_from_requirements(
+    requirements: &[ExtractedTaskRequirements],
+) -> TemplateStressParams {
+    let mut stress = TemplateStressParams::default();
+    let mut edge_cases: BTreeSet<String> = BTreeSet::new();
+    for requirement in requirements {
+        match requirement.task_family.as_str() {
+            REQUIREMENT_FAMILY_DUPLICATE_DEDUP => stress.duplicate_boost = true,
+            REQUIREMENT_FAMILY_MISSING_FIELD_SCHEMA => stress.missing_field_boost = true,
+            REQUIREMENT_FAMILY_TEMPORAL_BOUNDARY_WINDOW => stress.boundary_boost = true,
+            REQUIREMENT_FAMILY_FALSY_FALLBACK_OVERRIDE => stress.falsy_boost = true,
+            _ => {}
+        }
+        edge_cases.extend(requirement.edge_cases.iter().cloned());
+    }
+    stress.edge_cases = edge_cases.into_iter().collect();
+    stress
+}
+
+fn requirement_matches_template(
+    requirement: &ExtractedTaskRequirements,
+    template_id: &str,
+) -> bool {
+    match requirement.task_family.as_str() {
+        REQUIREMENT_FAMILY_DUPLICATE_DEDUP => matches!(
+            template_id,
+            "csv_schema_normalize" | "nested_json_rollup" | "buggy_state_machine"
+        ),
+        REQUIREMENT_FAMILY_MISSING_FIELD_SCHEMA => matches!(
+            template_id,
+            "csv_schema_normalize"
+                | "nested_json_rollup"
+                | "rank_filter_tiebreak"
+                | "buggy_config_fallback"
+        ),
+        REQUIREMENT_FAMILY_TEMPORAL_BOUNDARY_WINDOW => {
+            matches!(template_id, "utc_range_window" | "nested_json_rollup")
+        }
+        REQUIREMENT_FAMILY_FALSY_FALLBACK_OVERRIDE => {
+            matches!(
+                template_id,
+                "buggy_config_fallback" | "constraint_preserving_edit"
+            )
+        }
+        _ => false,
+    }
 }
 
 fn stress_reasons(stress: &TemplateStressParams) -> Vec<String> {
@@ -675,7 +746,22 @@ pub async fn generate_personalized_suite(
                 &fingerprint_method,
             )
         });
-    let effective_stress_params = req.stress_params.clone().unwrap_or_default();
+    let extracted_requirements: Vec<ExtractedTaskRequirements> =
+        req.extracted_requirements.clone().unwrap_or_default();
+    let mut effective_stress_params = match req.stress_params.clone() {
+        Some(params) => params,
+        None if !extracted_requirements.is_empty() => {
+            stress_params_from_requirements(&extracted_requirements)
+        }
+        None => TemplateStressParams::default(),
+    };
+    if effective_stress_params.edge_cases.is_empty() && !extracted_requirements.is_empty() {
+        let mut merged_edge_cases: BTreeSet<String> = BTreeSet::new();
+        for requirement in &extracted_requirements {
+            merged_edge_cases.extend(requirement.edge_cases.iter().cloned());
+        }
+        effective_stress_params.edge_cases = merged_edge_cases.into_iter().collect();
+    }
     let evidence_summary: Vec<String> = req
         .evidence_summary
         .clone()
@@ -727,7 +813,7 @@ pub async fn generate_personalized_suite(
             &slot.template_id,
             slot.seed,
             &slot.difficulty,
-            req.stress_params.as_ref(),
+            Some(&effective_stress_params),
         )?;
         let report = verify_template_instance(&instance).with_context(|| {
             format!(
@@ -755,11 +841,13 @@ pub async fn generate_personalized_suite(
             "from": req.period_from,
             "to": req.period_to,
         },
+        "project_id": req.project_id,
         "suite_type": suite_type,
         "requested_capability_weights": weights,
         "realized_capability_counts": realized_capability_counts,
         "stress_params": effective_stress_params,
         "evidence_summary": evidence_summary,
+        "extracted_requirements": extracted_requirements,
         "template_version": "1",
         "seed": base_seed,
     });
@@ -787,6 +875,24 @@ pub async fn generate_personalized_suite(
             &instance.capability,
             &effective_stress_params,
         );
+        let matching_requirements: Vec<ExtractedTaskRequirements> = extracted_requirements
+            .iter()
+            .filter(|requirement| requirement_matches_template(requirement, &slot.template_id))
+            .cloned()
+            .collect();
+        let mut task_evidence_refs: BTreeSet<String> = BTreeSet::new();
+        let mut task_edge_cases: BTreeSet<String> = BTreeSet::new();
+        let mut task_matched_session_count = 0usize;
+        let mut task_prevalence_ratio = 0.0f64;
+        for requirement in &matching_requirements {
+            task_evidence_refs.extend(requirement.evidence_refs.iter().cloned());
+            task_edge_cases.extend(requirement.edge_cases.iter().cloned());
+            task_matched_session_count =
+                task_matched_session_count.max(requirement.matched_session_count);
+            task_prevalence_ratio = task_prevalence_ratio.max(requirement.prevalence_ratio);
+        }
+        let task_evidence_refs: Vec<String> = task_evidence_refs.into_iter().collect();
+        let task_edge_cases: Vec<String> = task_edge_cases.into_iter().collect();
         let why_generated = json!({
             "fingerprint_method": fingerprint_method,
             "fingerprint_hash": fingerprint_hash,
@@ -799,10 +905,16 @@ pub async fn generate_personalized_suite(
                 "from": req.period_from,
                 "to": req.period_to,
             },
+            "project_id": req.project_id,
             "requested_capability_weights": weights,
             "realized_capability_counts": realized_capability_counts,
             "stress_params": effective_stress_params,
             "evidence_summary": task_evidence,
+            "extracted_requirements": matching_requirements,
+            "evidence_refs": task_evidence_refs,
+            "matched_session_count": task_matched_session_count,
+            "prevalence_ratio": task_prevalence_ratio,
+            "edge_cases": task_edge_cases,
             "template_version": "1",
         });
         if let Ok(mut spec_value) = serde_json::from_str::<Value>(&task.verification_spec_json) {
@@ -854,6 +966,7 @@ pub async fn generate_personalized_suite(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::benchmarks::templates::{TEMPLATE_BUGGY_CONFIG_FALLBACK, TEMPLATE_UTC_RANGE_WINDOW};
     use crate::inference::{CompletionResponse, TokenUsage};
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -953,6 +1066,8 @@ mod tests {
             period_to: None,
             stress_params: None,
             evidence_summary: None,
+            project_id: None,
+            extracted_requirements: None,
         };
         let detail =
             generate_personalized_suite(db.clone(), None, "mock", &req, &CancellationToken::new())
@@ -1012,6 +1127,8 @@ mod tests {
             period_to: None,
             stress_params: None,
             evidence_summary: None,
+            project_id: None,
+            extracted_requirements: None,
         };
         let detail = generate_personalized_suite(
             db,
@@ -1059,6 +1176,8 @@ mod tests {
             period_to: None,
             stress_params: None,
             evidence_summary: None,
+            project_id: None,
+            extracted_requirements: None,
         };
         let detail = generate_personalized_suite(db, None, "mock", &req, &CancellationToken::new())
             .await
@@ -1105,6 +1224,8 @@ mod tests {
             evidence_summary: Some(vec![
                 "Frequent debugging friction observed in episodes".to_string()
             ]),
+            project_id: None,
+            extracted_requirements: None,
         };
         let detail = generate_personalized_suite(db, None, "mock", &req, &CancellationToken::new())
             .await
@@ -1185,6 +1306,7 @@ mod tests {
             missing_field_boost: true,
             boundary_boost: false,
             falsy_boost: true,
+            edge_cases: Vec::new(),
         };
         let req = PersonalizedSuiteRequest {
             name: Some("Stress suite".to_string()),
@@ -1202,6 +1324,8 @@ mod tests {
                 "Duplicate-record stress boost enabled".to_string(),
                 "Missing-field stress boost enabled".to_string(),
             ]),
+            project_id: None,
+            extracted_requirements: None,
         };
         let detail = generate_personalized_suite(db, None, "mock", &req, &CancellationToken::new())
             .await
@@ -1235,5 +1359,298 @@ mod tests {
                 .iter()
                 .any(|item| item.as_str().unwrap_or("").contains("stress")));
         }
+    }
+
+    fn seed_project_history_db() -> (Connection, i64, i64) {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO projects (name, root_path, created_at, updated_at)
+             VALUES ('Project A', '/tmp/project-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let project_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO projects (name, root_path, created_at, updated_at)
+             VALUES ('Project B', '/tmp/project-b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let project_b = conn.last_insert_rowid();
+
+        for (sid, project_id, started_at, title) in [
+            (
+                "sA1",
+                project_a,
+                "2026-01-02T10:00:00Z",
+                "UTC window aggregation",
+            ),
+            (
+                "sA2",
+                project_a,
+                "2026-01-03T10:00:00Z",
+                "Midnight dedup repair",
+            ),
+            (
+                "sB1",
+                project_b,
+                "2026-01-04T10:00:00Z",
+                "Falsy config fallback",
+            ),
+            (
+                "sB2",
+                project_b,
+                "2026-01-05T10:00:00Z",
+                "Missing field schema parse",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, project_id, started_at, ended_at, title)
+                 VALUES (?1, 'claude_code', ?2, ?3, ?3, ?4)",
+                rusqlite::params![sid, project_id, started_at, title],
+            )
+            .unwrap();
+        }
+
+        for (project_id, title, objective, session_id) in [
+            (
+                project_a,
+                "Aggregate UTC date range window across midnight",
+                "Deduplicate duplicate event IDs before UTC window aggregation",
+                "sA1",
+            ),
+            (
+                project_a,
+                "Fix midnight UTC boundary window",
+                "Deduplicate duplicate rows and apply inclusive date range window boundaries in UTC",
+                "sA2",
+            ),
+            (
+                project_b,
+                "Repair falsy config fallback override",
+                "Preserve falsy empty string and zero value override in fallback handling",
+                "sB1",
+            ),
+            (
+                project_b,
+                "Handle missing field schema parse errors",
+                "Handle KeyError NoneType missing field and null values during schema parse",
+                "sB2",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO tasks (project_id, title, objective, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '2026-01-06T00:00:00Z', '2026-01-06T00:00:00Z')",
+                rusqlite::params![project_id, title, objective],
+            )
+            .unwrap();
+            let task_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO task_sessions (task_id, session_id) VALUES (?1, ?2)",
+                rusqlite::params![task_id, session_id],
+            )
+            .unwrap();
+        }
+        (conn, project_a, project_b)
+    }
+
+    fn why_for_template(detail: &BenchmarkDetail, template_id: &str) -> Value {
+        for task in &detail.tasks {
+            let report: Value = serde_json::from_str(&task.validation_report_json).unwrap();
+            if report["template_id"].as_str() == Some(template_id) {
+                let hidden = detail
+                    .hidden_tests
+                    .iter()
+                    .find(|hidden| hidden.task_id == task.id)
+                    .expect("hidden test for task");
+                let spec: Value = serde_json::from_str(&hidden.verification_spec_json).unwrap();
+                return spec["why_generated"].clone();
+            }
+        }
+        panic!("no generated task for template {template_id}");
+    }
+
+    #[tokio::test]
+    async fn project_history_produces_distinct_requirements_and_generated_suites() {
+        let (conn, project_a, project_b) = seed_project_history_db();
+        let (params_a, requirements_a, evidence_a) =
+            crate::benchmarks::api::extract_grounded_task_requirements(
+                &conn,
+                Some(project_a),
+                None,
+                None,
+            )
+            .unwrap();
+        let (params_b, requirements_b, evidence_b) =
+            crate::benchmarks::api::extract_grounded_task_requirements(
+                &conn,
+                Some(project_b),
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_ne!(params_a, params_b);
+        assert_ne!(requirements_a, requirements_b);
+        assert!(params_a.duplicate_boost && params_a.boundary_boost);
+        assert!(!params_a.missing_field_boost && !params_a.falsy_boost);
+        assert!(params_b.missing_field_boost && params_b.falsy_boost);
+        assert!(!params_b.duplicate_boost && !params_b.boundary_boost);
+        assert_ne!(evidence_a, evidence_b);
+
+        let db = Arc::new(Mutex::new(conn));
+        let req_a = PersonalizedSuiteRequest {
+            name: Some("Project A suite".to_string()),
+            suite_type: "daily_driver".to_string(),
+            task_count: 12,
+            seed: Some(42),
+            capability_weights: None,
+            use_fireworks_params: false,
+            fingerprint_method: None,
+            fingerprint_hash: None,
+            period_from: None,
+            period_to: None,
+            stress_params: Some(params_a),
+            evidence_summary: Some(evidence_a),
+            project_id: Some(project_a),
+            extracted_requirements: Some(requirements_a),
+        };
+        let req_b = PersonalizedSuiteRequest {
+            name: Some("Project B suite".to_string()),
+            suite_type: "daily_driver".to_string(),
+            task_count: 12,
+            seed: Some(42),
+            capability_weights: None,
+            use_fireworks_params: false,
+            fingerprint_method: None,
+            fingerprint_hash: None,
+            period_from: None,
+            period_to: None,
+            stress_params: Some(params_b),
+            evidence_summary: Some(evidence_b),
+            project_id: Some(project_b),
+            extracted_requirements: Some(requirements_b),
+        };
+        let detail_a = generate_personalized_suite(
+            db.clone(),
+            None,
+            "mock",
+            &req_a,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let detail_b = generate_personalized_suite(
+            db.clone(),
+            None,
+            "mock",
+            &req_b,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let differing_prompts = detail_a
+            .tasks
+            .iter()
+            .zip(detail_b.tasks.iter())
+            .filter(|(a, b)| a.prompt != b.prompt)
+            .count();
+        let differing_specs = {
+            let guard = db.lock().unwrap();
+            detail_a
+                .tasks
+                .iter()
+                .zip(detail_b.tasks.iter())
+                .filter(|(a, b)| {
+                    let sa: String = guard
+                        .query_row(
+                            "SELECT verification_spec_json FROM benchmark_tasks WHERE id = ?1",
+                            [a.id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let sb: String = guard
+                        .query_row(
+                            "SELECT verification_spec_json FROM benchmark_tasks WHERE id = ?1",
+                            [b.id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    sa != sb
+                })
+                .count()
+        };
+        assert!(
+            differing_prompts > 0,
+            "project-specific requirements must change generated task prompts"
+        );
+        assert!(
+            differing_specs > 0,
+            "project-specific requirements must change generated task parameters"
+        );
+
+        let manifest_a = parse_manifest(&detail_a);
+        let manifest_b = parse_manifest(&detail_b);
+        assert_eq!(manifest_a["project_id"], project_a);
+        assert_eq!(manifest_b["project_id"], project_b);
+        assert!(!manifest_a["extracted_requirements"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!manifest_b["extracted_requirements"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_ne!(
+            manifest_a["extracted_requirements"],
+            manifest_b["extracted_requirements"]
+        );
+        assert!(manifest_a["stress_params"]["edge_cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("session_crosses_midnight")));
+        assert!(manifest_b["stress_params"]["edge_cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("empty_string_override")));
+
+        let why_a = why_for_template(&detail_a, TEMPLATE_UTC_RANGE_WINDOW);
+        assert_eq!(why_a["matched_session_count"], 2);
+        assert!((why_a["prevalence_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(why_a["evidence_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("session:sA1")));
+        assert!(why_a["edge_cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("session_crosses_midnight")));
+        assert!(!why_a["extracted_requirements"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let why_b = why_for_template(&detail_b, TEMPLATE_BUGGY_CONFIG_FALLBACK);
+        assert_eq!(why_b["matched_session_count"], 2);
+        assert!((why_b["prevalence_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(why_b["evidence_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("session:sB1")));
+        assert!(why_b["edge_cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("empty_string_override")));
+        assert!(!why_b["extracted_requirements"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 }

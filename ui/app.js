@@ -4769,14 +4769,19 @@ function palinexApp() {
       await Promise.all([this.loadWorkloadFingerprint(), this.loadActivityMetrics()]);
     },
 
+    workloadDateRangeParams() {
+      const resolved = this.dateRangeResolved();
+      const params = new URLSearchParams();
+      if (resolved.from) params.set("from", resolved.from);
+      if (resolved.to) params.set("to", resolved.to);
+      return params;
+    },
+
     async loadWorkloadFingerprint() {
       this.workloadLoading = true;
       this.workloadError = "";
       try {
-        const resolved = this.dateRangeResolved();
-        const params = new URLSearchParams();
-        if (resolved.from) params.set("from", resolved.from);
-        if (resolved.to) params.set("to", resolved.to);
+        const params = this.workloadDateRangeParams();
         this.workload = await this.cachedApiJson("/api/workload/fingerprint", params);
       } catch (err) {
         this.workload = null;
@@ -4790,7 +4795,8 @@ function palinexApp() {
       this.activityLoading = true;
       this.activityError = "";
       try {
-        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity");
+        const params = this.workloadDateRangeParams();
+        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity", params);
       } catch (err) {
         this.activityMetrics = null;
         this.activityError = "Could not load activity metrics: " + err.message;
