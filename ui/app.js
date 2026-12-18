@@ -4373,7 +4373,7 @@ function palinexApp() {
           models,
           attempts_per_task: Number(this.arenaAttempts) || 1,
           concurrency: Number(this.arenaConcurrency) || 2,
-          max_output_tokens: Number(this.arenaMaxTokens) || 1024,
+          max_output_tokens: Number(this.arenaMaxTokens) || 2048,
           spend_limit_usd: Number(this.arenaSpendCap) > 0 ? Number(this.arenaSpendCap) : null,
           allow_local_exec: !!this.benchAllowLocalExec,
           execution_mode: this.arenaExecutionMode || "patch",
@@ -4532,7 +4532,7 @@ function palinexApp() {
           artifact_id: Number(this.abArtifactId),
           attempts_per_task: Number(this.arenaAttempts) || 1,
           concurrency: Number(this.arenaConcurrency) || 2,
-          max_output_tokens: Number(this.arenaMaxTokens) || 1024,
+          max_output_tokens: Number(this.arenaMaxTokens) || 2048,
           spend_limit_usd: Number(this.arenaSpendCap) > 0 ? Number(this.arenaSpendCap) : null,
           allow_local_exec: !!this.benchAllowLocalExec,
         };

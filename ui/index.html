@@ -2955,6 +2955,9 @@
                         <span x-text="'With Context ' + Math.round((abDetail.optimized_pass_rate || 0) * 100) + '%'"></span>
                         <span class="ab-delta" :class="abDeltaClass(abDetail.pass_rate_delta)" x-text="formatDeltaPct(abDetail.pass_rate_delta)"></span>
                       </div>
+                      <template x-if="abDetail.comparison_conclusive === false">
+                        <div class="state state-error" role="alert" x-text="abDetail.inconclusive_reason || 'Comparison is inconclusive.'"></div>
+                      </template>
                       <div class="table-scroll" x-show="(abDetail.models || []).length > 0">
                         <table class="data-table compact">
                           <thead>
@@ -2975,7 +2978,7 @@
                                 <td class="num" x-text="Math.round((m.optimized_pass_rate || 0) * 100) + '%'"></td>
                                 <td class="num" :class="abDeltaClass(m.pass_rate_delta)" x-text="formatDeltaPct(m.pass_rate_delta)"></td>
                                 <td class="num" x-text="formatDeltaMs(m.latency_delta_ms)"></td>
-                                <td class="num" x-text="formatDeltaUsd(m.cost_delta_usd)"></td>
+                                <td class="num" x-text="abDetail.cost_comparison_valid === false ? 'inconclusive' : formatDeltaUsd(m.cost_delta_usd)"></td>
                               </tr>
                             </template>
                           </tbody>

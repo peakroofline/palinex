@@ -784,7 +784,7 @@ pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
     }
     let attempts = req.attempts_per_task.unwrap_or(1).clamp(1, 10);
     let concurrency = req.concurrency.unwrap_or(2).clamp(1, 32);
-    let max_output_tokens = req.max_output_tokens.unwrap_or(512).clamp(32, 8192);
+    let max_output_tokens = req.max_output_tokens.unwrap_or(2048).clamp(32, 8192);
     let spend_limit = req.spend_limit_usd;
     if let Some(limit) = spend_limit {
         if !limit.is_finite() || limit < 0.0 {
@@ -1596,6 +1596,25 @@ pub struct AbModelComparison {
     pub baseline_cost_usd: f64,
     pub optimized_cost_usd: f64,
     pub cost_delta_usd: f64,
+    pub baseline_completed_responses: i64,
+    pub baseline_failed: i64,
+    pub baseline_errors: i64,
+    pub baseline_skipped: i64,
+    pub baseline_evaluation_coverage: f64,
+    pub baseline_evaluated_pass_rate: Option<f64>,
+    pub optimized_completed_responses: i64,
+    pub optimized_failed: i64,
+    pub optimized_errors: i64,
+    pub optimized_skipped: i64,
+    pub optimized_evaluation_coverage: f64,
+    pub optimized_evaluated_pass_rate: Option<f64>,
+    pub matched_evaluated_tasks: i64,
+    pub paired_baseline_pass_rate: Option<f64>,
+    pub paired_optimized_pass_rate: Option<f64>,
+    pub paired_pass_rate_delta: Option<f64>,
+    pub comparison_conclusive: bool,
+    pub cost_comparison_valid: bool,
+    pub inconclusive_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1669,6 +1688,25 @@ pub struct ContextAbRunDetail {
     pub baseline_cost_usd: f64,
     pub optimized_cost_usd: f64,
     pub cost_delta_usd: f64,
+    pub baseline_completed_responses: i64,
+    pub baseline_failed: i64,
+    pub baseline_errors: i64,
+    pub baseline_skipped: i64,
+    pub baseline_evaluation_coverage: f64,
+    pub baseline_evaluated_pass_rate: Option<f64>,
+    pub optimized_completed_responses: i64,
+    pub optimized_failed: i64,
+    pub optimized_errors: i64,
+    pub optimized_skipped: i64,
+    pub optimized_evaluation_coverage: f64,
+    pub optimized_evaluated_pass_rate: Option<f64>,
+    pub matched_evaluated_tasks: i64,
+    pub paired_baseline_pass_rate: Option<f64>,
+    pub paired_optimized_pass_rate: Option<f64>,
+    pub paired_pass_rate_delta: Option<f64>,
+    pub comparison_conclusive: bool,
+    pub cost_comparison_valid: bool,
+    pub inconclusive_reason: Option<String>,
     pub models: Vec<AbModelComparison>,
     pub tasks: Vec<ArenaTaskInfo>,
     pub matrix: Vec<AbTaskComparisonCell>,
@@ -1697,10 +1735,15 @@ struct SideStats {
     passed: i64,
     failed: i64,
     errors: i64,
+    completed_responses: i64,
+    skipped: i64,
+    evaluation_coverage: f64,
+    evaluated_pass_rate: Option<f64>,
     pass_rate: f64,
     median_latency_ms: Option<f64>,
     cost_usd: f64,
     latest_status: Option<String>,
+    missing_cost: bool,
 }
 
 fn median_f64(values: &[f64]) -> Option<f64> {
@@ -1717,7 +1760,11 @@ fn median_f64(values: &[f64]) -> Option<f64> {
     }
 }
 
-fn summarize_side<'a, I>(rows: I) -> SideStats
+fn row_has_known_cost(r: &ArenaResultRow) -> bool {
+    r.cost_usd.is_finite() && (r.cost_usd > 0.0 || model_is_explicitly_free(&r.model))
+}
+
+fn summarize_side<'a, I>(rows: I, scheduled: i64) -> SideStats
 where
     I: IntoIterator<Item = &'a ArenaResultRow>,
 {
@@ -1728,6 +1775,7 @@ where
     let mut latencies = Vec::new();
     let mut cost_usd = 0.0f64;
     let mut latest_status = None;
+    let mut missing_cost = false;
 
     for r in rows {
         if !matches!(r.status.as_str(), "passed" | "failed" | "error") {
@@ -1740,10 +1788,16 @@ where
             "passed" => {
                 passed += 1;
                 latencies.push(r.latency_ms as f64);
+                if !row_has_known_cost(r) {
+                    missing_cost = true;
+                }
             }
             "failed" => {
                 failed += 1;
                 latencies.push(r.latency_ms as f64);
+                if !row_has_known_cost(r) {
+                    missing_cost = true;
+                }
             }
             "error" => {
                 errors += 1;
@@ -1757,27 +1811,179 @@ where
     } else {
         0.0
     };
+    let completed_responses = passed + failed;
+    let scheduled = scheduled.max(0);
+    let skipped = (scheduled - attempts).max(0);
+    let evaluation_coverage = if scheduled > 0 {
+        completed_responses as f64 / scheduled as f64
+    } else {
+        0.0
+    };
+    let evaluated_pass_rate = if completed_responses > 0 {
+        Some(passed as f64 / completed_responses as f64)
+    } else {
+        None
+    };
 
     SideStats {
         attempts,
         passed,
         failed,
         errors,
+        completed_responses,
+        skipped,
+        evaluation_coverage,
+        evaluated_pass_rate,
         pass_rate,
         median_latency_ms: median_f64(&latencies),
         cost_usd,
         latest_status,
+        missing_cost,
+    }
+}
+
+fn scheduled_for_model(run: &ArenaRun, model: &str) -> i64 {
+    let model_count = run.models.len() as i64;
+    if model_count <= 0 || !run.models.iter().any(|m| m == model) {
+        0
+    } else {
+        run.total_requests.max(0) / model_count
+    }
+}
+
+fn paired_metrics<K, F>(
+    baseline_rows: &[&ArenaResultRow],
+    optimized_rows: &[&ArenaResultRow],
+    key: F,
+) -> (i64, Option<f64>, Option<f64>, Option<f64>)
+where
+    K: std::hash::Hash + Eq,
+    F: Fn(&ArenaResultRow) -> K,
+{
+    let mut baseline: HashMap<K, (i64, i64)> = HashMap::new();
+    for r in baseline_rows {
+        if matches!(r.status.as_str(), "passed" | "failed") {
+            let entry = baseline.entry(key(r)).or_insert((0, 0));
+            entry.1 += 1;
+            if r.status == "passed" {
+                entry.0 += 1;
+            }
+        }
+    }
+    let mut optimized: HashMap<K, (i64, i64)> = HashMap::new();
+    for r in optimized_rows {
+        if matches!(r.status.as_str(), "passed" | "failed") {
+            let entry = optimized.entry(key(r)).or_insert((0, 0));
+            entry.1 += 1;
+            if r.status == "passed" {
+                entry.0 += 1;
+            }
+        }
+    }
+    let mut matched = 0i64;
+    let mut baseline_passed = 0i64;
+    let mut baseline_completed = 0i64;
+    let mut optimized_passed = 0i64;
+    let mut optimized_completed = 0i64;
+    for (k, &(b_passed, b_completed)) in &baseline {
+        if let Some(&(o_passed, o_completed)) = optimized.get(k) {
+            matched += 1;
+            baseline_passed += b_passed;
+            baseline_completed += b_completed;
+            optimized_passed += o_passed;
+            optimized_completed += o_completed;
+        }
+    }
+    let paired_baseline = if baseline_completed > 0 {
+        Some(baseline_passed as f64 / baseline_completed as f64)
+    } else {
+        None
+    };
+    let paired_optimized = if optimized_completed > 0 {
+        Some(optimized_passed as f64 / optimized_completed as f64)
+    } else {
+        None
+    };
+    let paired_delta = delta_opt(paired_baseline, paired_optimized);
+    (matched, paired_baseline, paired_optimized, paired_delta)
+}
+
+struct ComparisonFlags {
+    comparison_conclusive: bool,
+    cost_comparison_valid: bool,
+    inconclusive_reason: Option<String>,
+}
+
+fn comparison_flags(
+    baseline_run: &ArenaRun,
+    optimized_run: &ArenaRun,
+    baseline: &SideStats,
+    optimized: &SideStats,
+    matched_evaluated_tasks: i64,
+) -> ComparisonFlags {
+    let missing_cost = baseline.missing_cost || optimized.missing_cost;
+    let comparison_conclusive = baseline_run.status == "completed"
+        && optimized_run.status == "completed"
+        && baseline.errors == 0
+        && optimized.errors == 0
+        && baseline.skipped == 0
+        && optimized.skipped == 0
+        && matched_evaluated_tasks > 0
+        && !missing_cost;
+    let cost_comparison_valid =
+        comparison_conclusive && baseline.errors == 0 && optimized.errors == 0 && !missing_cost;
+    let inconclusive_reason = if comparison_conclusive {
+        None
+    } else {
+        let mut issues = Vec::new();
+        if baseline_run.status != "completed" || optimized_run.status != "completed" {
+            issues.push(format!(
+                "baseline status '{}' and optimized status '{}'",
+                baseline_run.status, optimized_run.status
+            ));
+        }
+        if baseline.errors > 0 || optimized.errors > 0 {
+            issues.push(format!(
+                "{} baseline provider error(s) and {} optimized provider error(s)",
+                baseline.errors, optimized.errors
+            ));
+        }
+        if baseline.skipped > 0 || optimized.skipped > 0 {
+            issues.push(format!(
+                "{} baseline skipped task(s) and {} optimized skipped task(s)",
+                baseline.skipped, optimized.skipped
+            ));
+        }
+        if matched_evaluated_tasks == 0 {
+            issues.push("no tasks had verifiable responses on both sides".to_string());
+        }
+        if missing_cost {
+            issues.push("missing cost data for one or more evaluated responses".to_string());
+        }
+        if issues.is_empty() {
+            issues.push("comparison requirements were not met".to_string());
+        }
+        Some(format!(
+            "Incomplete comparison: {}; cost and pass-rate deltas are inconclusive.",
+            issues.join("; ")
+        ))
+    };
+    ComparisonFlags {
+        comparison_conclusive,
+        cost_comparison_valid,
+        inconclusive_reason,
     }
 }
 
 fn combined_ab_status(baseline: &str, optimized: &str) -> String {
-    if baseline == "running" || optimized == "running" {
-        return "running".to_string();
-    }
-    if baseline == "queued" && optimized == "queued" {
-        return "queued".to_string();
-    }
-    if baseline == "queued" || optimized == "queued" {
+    if baseline == "running"
+        || optimized == "running"
+        || baseline == "queued"
+        || optimized == "queued"
+    {
+        if baseline == "queued" && optimized == "queued" {
+            return "queued".to_string();
+        }
         return "running".to_string();
     }
     if baseline == "completed" && optimized == "completed" {
@@ -1789,7 +1995,13 @@ fn combined_ab_status(baseline: &str, optimized: &str) -> String {
     if baseline == "cancelled" || optimized == "cancelled" {
         return "cancelled".to_string();
     }
-    baseline.to_string()
+    if baseline == "budget_exhausted" || optimized == "budget_exhausted" {
+        return "budget_exhausted".to_string();
+    }
+    if baseline == "provider_failure" || optimized == "provider_failure" {
+        return "provider_failure".to_string();
+    }
+    "partially_completed".to_string()
 }
 
 fn make_context_preview(content: &str) -> String {
@@ -2094,8 +2306,12 @@ pub fn list_ab_runs(conn: &Connection) -> Result<Vec<ContextAbRunSummary>> {
         };
         let baseline_results = load_run_results(conn, meta.baseline_run_id)?;
         let optimized_results = load_run_results(conn, meta.optimized_run_id)?;
-        let base_stats = summarize_side(baseline_results.iter());
-        let opt_stats = summarize_side(optimized_results.iter());
+        let base_stats =
+            summarize_side(baseline_results.iter(), baseline_run.total_requests.max(0));
+        let opt_stats = summarize_side(
+            optimized_results.iter(),
+            optimized_run.total_requests.max(0),
+        );
         let status = combined_ab_status(&baseline_run.status, &optimized_run.status);
         let models = ordered_ab_models(&baseline_run, &optimized_run);
         summaries.push(ContextAbRunSummary {
@@ -2148,8 +2364,16 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
     };
     let baseline_results = load_run_results(conn, meta.baseline_run_id)?;
     let optimized_results = load_run_results(conn, meta.optimized_run_id)?;
-    let base_overall = summarize_side(baseline_results.iter());
-    let opt_overall = summarize_side(optimized_results.iter());
+    let baseline_refs: Vec<&ArenaResultRow> = baseline_results.iter().collect();
+    let optimized_refs: Vec<&ArenaResultRow> = optimized_results.iter().collect();
+    let base_overall = summarize_side(
+        baseline_refs.iter().copied(),
+        baseline_run.total_requests.max(0),
+    );
+    let opt_overall = summarize_side(
+        optimized_refs.iter().copied(),
+        optimized_run.total_requests.max(0),
+    );
 
     let mut task_stmt = conn.prepare(
         "SELECT id, title, category, difficulty FROM benchmark_tasks WHERE benchmark_id = ?1 ORDER BY id ASC",
@@ -2168,8 +2392,37 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
     let model_names = ordered_ab_models(&baseline_run, &optimized_run);
     let mut models = Vec::with_capacity(model_names.len());
     for model in &model_names {
-        let b_stats = summarize_side(baseline_results.iter().filter(|r| r.model == *model));
-        let o_stats = summarize_side(optimized_results.iter().filter(|r| r.model == *model));
+        let b_model: Vec<&ArenaResultRow> = baseline_refs
+            .iter()
+            .copied()
+            .filter(|r| r.model == *model)
+            .collect();
+        let o_model: Vec<&ArenaResultRow> = optimized_refs
+            .iter()
+            .copied()
+            .filter(|r| r.model == *model)
+            .collect();
+        let b_stats = summarize_side(
+            b_model.iter().copied(),
+            scheduled_for_model(&baseline_run, model),
+        );
+        let o_stats = summarize_side(
+            o_model.iter().copied(),
+            scheduled_for_model(&optimized_run, model),
+        );
+        let (
+            matched_evaluated_tasks,
+            paired_baseline_pass_rate,
+            paired_optimized_pass_rate,
+            paired_pass_rate_delta,
+        ) = paired_metrics(&b_model, &o_model, |r| r.task_id);
+        let flags = comparison_flags(
+            &baseline_run,
+            &optimized_run,
+            &b_stats,
+            &o_stats,
+            matched_evaluated_tasks,
+        );
         models.push(AbModelComparison {
             model: model.clone(),
             baseline_attempts: b_stats.attempts,
@@ -2185,6 +2438,25 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
             baseline_cost_usd: b_stats.cost_usd,
             optimized_cost_usd: o_stats.cost_usd,
             cost_delta_usd: o_stats.cost_usd - b_stats.cost_usd,
+            baseline_completed_responses: b_stats.completed_responses,
+            baseline_failed: b_stats.failed,
+            baseline_errors: b_stats.errors,
+            baseline_skipped: b_stats.skipped,
+            baseline_evaluation_coverage: b_stats.evaluation_coverage,
+            baseline_evaluated_pass_rate: b_stats.evaluated_pass_rate,
+            optimized_completed_responses: o_stats.completed_responses,
+            optimized_failed: o_stats.failed,
+            optimized_errors: o_stats.errors,
+            optimized_skipped: o_stats.skipped,
+            optimized_evaluation_coverage: o_stats.evaluation_coverage,
+            optimized_evaluated_pass_rate: o_stats.evaluated_pass_rate,
+            matched_evaluated_tasks,
+            paired_baseline_pass_rate,
+            paired_optimized_pass_rate,
+            paired_pass_rate_delta,
+            comparison_conclusive: flags.comparison_conclusive,
+            cost_comparison_valid: flags.cost_comparison_valid,
+            inconclusive_reason: flags.inconclusive_reason,
         });
     }
 
@@ -2195,15 +2467,21 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
                 baseline_results
                     .iter()
                     .filter(|r| r.task_id == task.id && r.model == *model),
+                0,
             );
             let o_stats = summarize_side(
                 optimized_results
                     .iter()
                     .filter(|r| r.task_id == task.id && r.model == *model),
+                0,
             );
             let pass_rate_delta = o_stats.pass_rate - b_stats.pass_rate;
             let outcome = if b_stats.attempts == 0 || o_stats.attempts == 0 {
                 "pending"
+            } else if (b_stats.errors > 0 && b_stats.completed_responses == 0)
+                || (o_stats.errors > 0 && o_stats.completed_responses == 0)
+            {
+                "error"
             } else if pass_rate_delta > 1e-9 {
                 "improved"
             } else if pass_rate_delta < -1e-9 {
@@ -2243,6 +2521,21 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
         }
     }
 
+    let (
+        matched_evaluated_tasks,
+        paired_baseline_pass_rate,
+        paired_optimized_pass_rate,
+        paired_pass_rate_delta,
+    ) = paired_metrics(&baseline_refs, &optimized_refs, |r| {
+        (r.task_id, r.model.clone())
+    });
+    let overall_flags = comparison_flags(
+        &baseline_run,
+        &optimized_run,
+        &base_overall,
+        &opt_overall,
+        matched_evaluated_tasks,
+    );
     let status = combined_ab_status(&baseline_run.status, &optimized_run.status);
     Ok(Some(ContextAbRunDetail {
         id: meta.id,
@@ -2261,6 +2554,25 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
         baseline_cost_usd: base_overall.cost_usd,
         optimized_cost_usd: opt_overall.cost_usd,
         cost_delta_usd: opt_overall.cost_usd - base_overall.cost_usd,
+        baseline_completed_responses: base_overall.completed_responses,
+        baseline_failed: base_overall.failed,
+        baseline_errors: base_overall.errors,
+        baseline_skipped: base_overall.skipped,
+        baseline_evaluation_coverage: base_overall.evaluation_coverage,
+        baseline_evaluated_pass_rate: base_overall.evaluated_pass_rate,
+        optimized_completed_responses: opt_overall.completed_responses,
+        optimized_failed: opt_overall.failed,
+        optimized_errors: opt_overall.errors,
+        optimized_skipped: opt_overall.skipped,
+        optimized_evaluation_coverage: opt_overall.evaluation_coverage,
+        optimized_evaluated_pass_rate: opt_overall.evaluated_pass_rate,
+        matched_evaluated_tasks,
+        paired_baseline_pass_rate,
+        paired_optimized_pass_rate,
+        paired_pass_rate_delta,
+        comparison_conclusive: overall_flags.comparison_conclusive,
+        cost_comparison_valid: overall_flags.cost_comparison_valid,
+        inconclusive_reason: overall_flags.inconclusive_reason,
         models,
         tasks,
         matrix,
@@ -2931,6 +3243,380 @@ mod tests {
             Some("Custom hint")
         );
         assert_eq!(created.response.artifact_id, None);
+    }
+
+    fn ab_fixture(conn: &Connection, model: &str) -> (i64, i64, i64, Vec<i64>) {
+        let benchmark_id = benchmark_with_tasks(conn);
+        let created = create_ab_run(
+            conn,
+            &StartContextAbRequest {
+                benchmark_id,
+                models: vec![model.to_string()],
+                artifact_id: None,
+                optimized_context: Some("Use the hint.".to_string()),
+                context_label: None,
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(64),
+                spend_limit_usd: None,
+                allow_local_exec: false,
+            },
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM benchmark_tasks WHERE benchmark_id = ?1 ORDER BY id ASC")
+            .unwrap();
+        let task_ids = stmt
+            .query_map(params![benchmark_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<i64>>>()
+            .unwrap();
+        (
+            created.response.id,
+            created.response.baseline_run_id,
+            created.response.optimized_run_id,
+            task_ids,
+        )
+    }
+
+    fn set_ab_run_status(conn: &Connection, run_id: i64, status: &str) {
+        conn.execute(
+            "UPDATE arena_runs SET status=?1 WHERE id=?2",
+            params![status, run_id],
+        )
+        .unwrap();
+    }
+
+    fn insert_ab_result(
+        conn: &Connection,
+        run_id: i64,
+        task_id: i64,
+        model: &str,
+        status: &str,
+        cost_usd: f64,
+        error_message: Option<&str>,
+    ) {
+        let (response_text, verifier_json) = if status == "error" {
+            (
+                None,
+                json!({
+                    "passed": false,
+                    "reason": "provider error",
+                    "error": error_message.unwrap_or("provider error"),
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                Some("response".to_string()),
+                json!({"passed": status == "passed"}).to_string(),
+            )
+        };
+        conn.execute(
+            "INSERT INTO arena_results (
+                run_id, task_id, model, attempt, status, response_text,
+                verifier_output_json, input_tokens, output_tokens, latency_ms,
+                cost_usd, error_message, created_at
+             ) VALUES (?1,?2,?3,1,?4,?5,?6,10,10,10,?7,?8,'2026-01-01T00:00:00Z')",
+            params![
+                run_id,
+                task_id,
+                model,
+                status,
+                response_text,
+                verifier_json,
+                cost_usd,
+                error_message
+            ],
+        )
+        .unwrap();
+    }
+
+    fn cell_for<'a>(
+        detail: &'a ContextAbRunDetail,
+        task_id: i64,
+        model: &str,
+    ) -> &'a AbTaskComparisonCell {
+        detail
+            .matrix
+            .iter()
+            .find(|c| c.task_id == task_id && c.model == model)
+            .unwrap()
+    }
+
+    #[test]
+    fn ab_both_completed_is_conclusive() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.01, None);
+            insert_ab_result(&conn, opt, *task, "model-a", "passed", 0.01, None);
+        }
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "completed");
+        assert!(detail.comparison_conclusive);
+        assert!(detail.cost_comparison_valid);
+        assert_eq!(detail.inconclusive_reason, None);
+        assert_eq!(detail.matched_evaluated_tasks, 2);
+        assert_eq!(detail.baseline_completed_responses, 2);
+        assert_eq!(detail.optimized_completed_responses, 2);
+        assert_eq!(detail.baseline_skipped, 0);
+        assert!((detail.baseline_evaluation_coverage - 1.0).abs() < 1e-9);
+        assert_eq!(detail.baseline_evaluated_pass_rate, Some(1.0));
+        assert_eq!(detail.optimized_evaluated_pass_rate, Some(1.0));
+        assert_eq!(detail.paired_baseline_pass_rate, Some(1.0));
+        assert_eq!(detail.paired_optimized_pass_rate, Some(1.0));
+        assert_eq!(detail.paired_pass_rate_delta, Some(0.0));
+        let model = &detail.models[0];
+        assert!(model.comparison_conclusive);
+        assert!(model.cost_comparison_valid);
+        assert_eq!(model.matched_evaluated_tasks, 2);
+    }
+
+    #[test]
+    fn ab_completed_baseline_partial_optimized_is_not_conclusive() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "partially_completed");
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.01, None);
+        }
+        insert_ab_result(&conn, opt, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(
+            &conn,
+            opt,
+            tasks[1],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "partially_completed");
+        assert!(!detail.comparison_conclusive);
+        assert!(!detail.cost_comparison_valid);
+        assert_eq!(detail.optimized_errors, 1);
+        assert_eq!(detail.optimized_completed_responses, 1);
+        assert!(detail
+            .inconclusive_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("provider error"));
+    }
+
+    #[test]
+    fn ab_partial_baseline_completed_optimized_is_not_conclusive() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "partially_completed");
+        set_ab_run_status(&conn, opt, "completed");
+        for task in &tasks {
+            insert_ab_result(&conn, opt, *task, "model-a", "passed", 0.01, None);
+        }
+        insert_ab_result(&conn, base, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(
+            &conn,
+            base,
+            tasks[1],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "partially_completed");
+        assert!(!detail.comparison_conclusive);
+        assert!(!detail.cost_comparison_valid);
+        assert_eq!(detail.baseline_errors, 1);
+        assert_eq!(detail.baseline_completed_responses, 1);
+    }
+
+    #[test]
+    fn ab_both_partially_completed_is_not_conclusive() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "partially_completed");
+        set_ab_run_status(&conn, opt, "partially_completed");
+        insert_ab_result(&conn, base, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(
+            &conn,
+            base,
+            tasks[1],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        insert_ab_result(&conn, opt, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(
+            &conn,
+            opt,
+            tasks[1],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "partially_completed");
+        assert!(!detail.comparison_conclusive);
+        assert!(!detail.cost_comparison_valid);
+        assert_eq!(detail.baseline_errors, 1);
+        assert_eq!(detail.optimized_errors, 1);
+    }
+
+    #[test]
+    fn ab_provider_errors_are_separated_and_never_improved_or_regressed() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "provider_failure");
+        insert_ab_result(&conn, base, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(&conn, base, tasks[1], "model-a", "failed", 0.01, None);
+        insert_ab_result(
+            &conn,
+            opt,
+            tasks[0],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        insert_ab_result(
+            &conn,
+            opt,
+            tasks[1],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "provider_failure");
+        assert!(!detail.comparison_conclusive);
+        assert!(!detail.cost_comparison_valid);
+        assert_eq!(detail.baseline_failed, 1);
+        assert_eq!(detail.baseline_errors, 0);
+        assert_eq!(detail.baseline_completed_responses, 2);
+        assert_eq!(detail.optimized_failed, 0);
+        assert_eq!(detail.optimized_errors, 2);
+        assert_eq!(detail.optimized_completed_responses, 0);
+        assert_eq!(detail.baseline_evaluated_pass_rate, Some(0.5));
+        assert_eq!(detail.optimized_evaluated_pass_rate, None);
+        assert!((detail.baseline_pass_rate - 0.5).abs() < 1e-9);
+        assert!((detail.optimized_pass_rate - 0.0).abs() < 1e-9);
+        assert_eq!(cell_for(&detail, tasks[0], "model-a").outcome, "error");
+        assert_eq!(cell_for(&detail, tasks[1], "model-a").outcome, "error");
+        let model = &detail.models[0];
+        assert_eq!(model.optimized_errors, 2);
+        assert_eq!(model.optimized_evaluated_pass_rate, None);
+    }
+
+    #[test]
+    fn ab_budget_exhaustion_is_not_conclusive() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "budget_exhausted");
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.01, None);
+        }
+        insert_ab_result(&conn, opt, tasks[0], "model-a", "passed", 0.01, None);
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "budget_exhausted");
+        assert!(!detail.comparison_conclusive);
+        assert!(!detail.cost_comparison_valid);
+        assert_eq!(detail.optimized_skipped, 1);
+        assert!((detail.optimized_evaluation_coverage - 0.5).abs() < 1e-9);
+        assert_eq!(detail.optimized_evaluated_pass_rate, Some(1.0));
+        assert!(detail
+            .inconclusive_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("budget_exhausted"));
+    }
+
+    #[test]
+    fn ab_paired_metrics_use_only_matched_evaluated_tasks() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        insert_ab_result(&conn, base, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(&conn, base, tasks[1], "model-a", "passed", 0.01, None);
+        insert_ab_result(&conn, opt, tasks[0], "model-a", "failed", 0.01, None);
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.matched_evaluated_tasks, 1);
+        assert_eq!(detail.paired_baseline_pass_rate, Some(1.0));
+        assert_eq!(detail.paired_optimized_pass_rate, Some(0.0));
+        assert_eq!(detail.paired_pass_rate_delta, Some(-1.0));
+        assert!((detail.baseline_pass_rate - 1.0).abs() < 1e-9);
+        assert!((detail.optimized_pass_rate - 0.0).abs() < 1e-9);
+        assert_eq!(detail.optimized_skipped, 1);
+        assert!(!detail.comparison_conclusive);
+        let model = &detail.models[0];
+        assert_eq!(model.matched_evaluated_tasks, 1);
+        assert_eq!(model.paired_pass_rate_delta, Some(-1.0));
+    }
+
+    #[test]
+    fn ab_missing_cost_data_invalidates_cost_comparison() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.0, None);
+            insert_ab_result(&conn, opt, *task, "model-a", "passed", 0.01, None);
+        }
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert!(!detail.comparison_conclusive);
+        assert!(!detail.cost_comparison_valid);
+        assert!(detail
+            .inconclusive_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing cost"));
+        assert!(!detail.models[0].cost_comparison_valid);
+    }
+
+    #[test]
+    fn ab_verification_failures_are_separated_from_provider_errors() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "partially_completed");
+        insert_ab_result(&conn, base, tasks[0], "model-a", "failed", 0.01, None);
+        insert_ab_result(&conn, base, tasks[1], "model-a", "passed", 0.01, None);
+        insert_ab_result(
+            &conn,
+            opt,
+            tasks[0],
+            "model-a",
+            "error",
+            0.0,
+            Some("provider failure"),
+        );
+        insert_ab_result(&conn, opt, tasks[1], "model-a", "passed", 0.01, None);
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.status, "partially_completed");
+        assert_eq!(detail.baseline_failed, 1);
+        assert_eq!(detail.baseline_errors, 0);
+        assert_eq!(detail.baseline_completed_responses, 2);
+        assert_eq!(detail.optimized_failed, 0);
+        assert_eq!(detail.optimized_errors, 1);
+        assert_eq!(detail.optimized_completed_responses, 1);
+        assert_eq!(detail.baseline_evaluated_pass_rate, Some(0.5));
+        assert_eq!(detail.optimized_evaluated_pass_rate, Some(1.0));
+        assert!((detail.optimized_pass_rate - 0.5).abs() < 1e-9);
+        assert_eq!(cell_for(&detail, tasks[0], "model-a").outcome, "error");
+        assert_eq!(
+            cell_for(&detail, tasks[1], "model-a").outcome,
+            "unchanged_pass"
+        );
     }
 }
 
