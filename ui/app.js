@@ -1,6 +1,46 @@
 const LONG_EVENT_CHARS = 2400;
 
+// Lightweight in-memory response cache for heavy read-only GET endpoints.
+// Entries are keyed by (endpoint + query params + lastIndexedAt), so any new
+// scan (which updates sources.last_scanned_at) produces fresh keys. The cache
+// is cleared on Rescan, Discover and on every non-GET mutation.
+const UI_API_CACHE_LIMIT = 32;
+const uiApiCache = new Map();
+
+function clearUiApiCache() {
+  uiApiCache.clear();
+}
+
+const GENERATION_MANIFEST_MARKER = "GENERATION_MANIFEST_JSON:";
+
+function splitBenchmarkDescription(raw) {
+  const text = String(raw || "");
+  const idx = text.indexOf(GENERATION_MANIFEST_MARKER);
+  if (idx === -1) return { description: text.trim(), manifest: null };
+  const description = text.slice(0, idx).trim();
+  const manifestText = text.slice(idx + GENERATION_MANIFEST_MARKER.length).trim();
+  let manifest = null;
+  try {
+    manifest = JSON.parse(manifestText);
+  } catch {
+    manifest = null;
+  }
+  return { description, manifest };
+}
+
+function cleanBenchmarkDescription(raw) {
+  return splitBenchmarkDescription(raw).description;
+}
+
+function uiApiCacheUrl(endpoint, params) {
+  if (!params) return endpoint;
+  const query = params instanceof URLSearchParams ? params.toString() : String(params || "");
+  return query ? endpoint + "?" + query : endpoint;
+}
+
 async function fetchJson(url, options) {
+  const method = options && options.method ? String(options.method).toUpperCase() : "GET";
+  if (method !== "GET") clearUiApiCache();
   const res = await fetch(url, options);
   if (!res.ok) {
     let message = res.status + " " + res.statusText;
@@ -415,6 +455,7 @@ function palinexApp() {
     compareMode: initialCompareMode,
     usageMetric: "tokens",
     chartMode: "total",
+    usageGranularity: "auto",
     hiddenChartModels: {},
     modelSort: "cost",
     modelFamilyFilter: "all",
@@ -482,9 +523,12 @@ function palinexApp() {
     evolutionLoading: false,
     evolutionError: "",
     evolutionMetric: "tokens",
-    evolutionBreakdown: "none",
-    evolutionMode: "total",
+    evolutionBreakdown: "model",
+    evolutionMode: "stacked",
     evolutionGranularity: "auto",
+    harnessAttribution: null,
+    harnessAttributionLoading: false,
+    harnessAttributionError: "",
     hiddenEvolutionSeries: {},
     selectedEvolutionModel: null,
     projectLifecycleFilter: "all",
@@ -619,6 +663,21 @@ function palinexApp() {
     benchDetail: null,
     benchDetailLoading: false,
     benchDetailError: "",
+    benchAllowLocalExec: false,
+    benchAdvisor: null,
+    benchAdvisorLoading: false,
+    benchAdvisorError: "",
+    advisorTasks: 50,
+    advisorEvalMode: "patch",
+    advisorObjective: "authoring",
+    advisorSyncBusy: false,
+    advisorSyncNotice: "",
+    advisorSyncError: "",
+    benchLibraryFilter: "all",
+    benchAudits: [],
+    benchAuditBusy: false,
+    benchAuditNotice: "",
+    benchAuditError: "",
     benchValidateBusy: false,
     benchValidateNotice: "",
     benchEditingTasks: false,
@@ -649,6 +708,9 @@ function palinexApp() {
     arenaConcurrency: 2,
     arenaMaxTokens: 2048,
     arenaSpendCap: 1,
+    arenaExecutionMode: "patch",
+    arenaMaxTurns: 8,
+    arenaAllowDraftExperimental: false,
     arenaRuns: [],
     arenaRunsLoading: false,
     arenaRunsError: "",
@@ -675,11 +737,40 @@ function palinexApp() {
       { key: "lowest_latency", label: "Lowest latency" },
       { key: "open_weight_best", label: "Open-weight only" },
     ],
+    leaderboardModeOptions: [
+      { key: "matched", label: "Matched comparison" },
+      { key: "exploratory", label: "All runs (exploratory)" },
+    ],
     leaderboardBenchmarkId: "",
     leaderboardObjective: "best_quality",
+    leaderboardMode: "matched",
     leaderboard: null,
     leaderboardLoading: false,
     leaderboardError: "",
+
+    workloadSuiteTypeOptions: [
+      { key: "daily_driver", label: "Daily Driver" },
+      { key: "pain_points", label: "Pain Points" },
+      { key: "expensive_work", label: "Expensive Work" },
+      { key: "context_efficiency", label: "Context Efficiency" },
+    ],
+    workloadTaskCountOptions: [4, 8, 12, 16],
+    workload: null,
+    workloadLoading: false,
+    workloadError: "",
+    workloadRefining: false,
+    workloadRefineError: "",
+    workloadRefineNotice: "",
+    activityMetrics: null,
+    activityLoading: false,
+    activityError: "",
+    personalSuiteType: "daily_driver",
+    personalTaskCount: 8,
+    personalSeed: "",
+    personalUseFireworksParams: false,
+    personalBusy: false,
+    personalError: "",
+    personalNotice: "",
 
     envStatusOptions: [
       { key: "", label: "All statuses" },
@@ -697,6 +788,9 @@ function palinexApp() {
     environmentsDiscoverBusy: false,
     environmentsDiscoverNotice: "",
     environmentsDiscoverError: "",
+    envBackends: null,
+    envBackendsLoading: false,
+    envBackendsError: "",
     envSelectedId: null,
     envDetail: null,
     envDetailLoading: false,
@@ -711,6 +805,19 @@ function palinexApp() {
     envExportBusy: false,
     envExportJson: "",
     envSendBusy: false,
+    envMineBusy: false,
+    envMineError: "",
+    envMineResult: null,
+    envVerifyConfirm: false,
+    envVerifyBusy: false,
+    envVerifyError: "",
+    envVerifyResult: null,
+    envVerifications: [],
+    envVerificationsLoading: false,
+    envCompileBusy: false,
+    envCompileError: "",
+    envCompileResult: null,
+    envCompileContextMode: "blind_repo_tree",
 
     scanning: false,
     scanNotice: "",
@@ -765,7 +872,41 @@ function palinexApp() {
     },
 
     isDemoMode() {
-      return /(?:^|[\\/])palinex-demo\.db$/i.test(String(this.status?.db_path || ""));
+      return Boolean(this.status?.demo_mode) || /(?:^|[\\/])palinex-demo\.db$/i.test(String(this.status?.db_path || ""));
+    },
+
+    isPersonalizedBenchmark(benchmark) {
+      if (!benchmark) return false;
+      return /personalized/i.test(String(benchmark.name || "")) || /personalized/i.test(String(benchmark.description || ""));
+    },
+
+    findPersonalizedBenchmark() {
+      const rows = this.benchmarks || [];
+      return (
+        rows.find((b) => /personalized daily driver suite/i.test(String(b.name || ""))) ||
+        rows.find((b) => this.isPersonalizedBenchmark(b)) ||
+        null
+      );
+    },
+
+    benchmarkIsDemoSeeded() {
+      const id = Number(this.leaderboardBenchmarkId);
+      const benchmark = (this.benchmarks || []).find((b) => Number(b.id) === id);
+      if (!benchmark) return false;
+      const split = splitBenchmarkDescription(benchmark.description);
+      return Boolean(split.manifest && split.manifest.demo_seeded);
+    },
+
+    isEscalationDemo() {
+      const sim = this.leaderboard?.escalation_simulation;
+      return Boolean(
+        this.isDemoMode() ||
+          sim?.demo_mode ||
+          sim?.seeded ||
+          sim?.seeded_demo ||
+          this.leaderboard?.demo_mode ||
+          this.benchmarkIsDemoSeeded()
+      );
     },
 
     fireworksModelReady() {
@@ -821,6 +962,7 @@ function palinexApp() {
     pageTitle() {
       const titles = {
         overview: "Overview",
+        workload: "Workload",
         projects: "Projects",
         sessions: "Sessions",
         evolution: "Evolution",
@@ -871,9 +1013,8 @@ function palinexApp() {
       try {
         localStorage.setItem("palinex-compare", this.compareMode || "none");
       } catch {}
-      const url = "/api/overview?" + params.toString();
       try {
-        const data = await fetchJson(url);
+        const data = await this.cachedApiJson("/api/overview", params);
         if (token !== overviewReq) return;
         this.overview = data;
         this.registerModelNames((data.top_models || []).map((m) => m.model));
@@ -940,6 +1081,7 @@ function palinexApp() {
 
     reloadCurrentAnalyticsView() {
       if (this.view === "overview") this.loadOverview();
+      else if (this.view === "workload") this.loadWorkloadView();
       else if (this.view === "evolution") this.loadEvolution();
       else if (this.view === "insights") this.loadInsights();
       else if (this.view === "opportunities") this.loadOpportunities();
@@ -1217,6 +1359,8 @@ function palinexApp() {
             id = segments[1];
           }
         }
+      } else if (segments[0] === "workload") {
+        view = "workload";
       } else if (segments[0] === "evolution") {
         view = "evolution";
       } else if (segments[0] === "insights") {
@@ -1225,7 +1369,7 @@ function palinexApp() {
         view = "opportunities";
       } else if (segments[0] === "optimizer") {
         view = "optimizer";
-      } else if (segments[0] === "benchmarks") {
+      } else if (segments[0] === "benchmarks" || segments[0] === "arena") {
         view = "benchmarks";
       } else if (segments[0] === "environments") {
         view = "environments";
@@ -1302,9 +1446,11 @@ function palinexApp() {
             this.renderCharts();
           });
         }
+      } else if (view === "workload") {
+        await this.loadWorkloadView();
       } else if (view === "evolution") {
         this.updateUrlWithDateRange();
-        await this.loadEvolution();
+        await Promise.all([this.loadEvolution(), this.loadHarnessAttribution()]);
       } else if (view === "insights") {
         this.insightCategory = params.get("category") || "all";
         const insightProjectRaw = params.get("project_id") || params.get("project");
@@ -1358,7 +1504,7 @@ function palinexApp() {
         this.optimizerNotice = "";
         await this.loadOptimizer();
       } else if (view === "benchmarks") {
-        const tabParam = params.get("tab");
+        const tabParam = params.get("tab") || (segments[0] === "arena" ? "runs" : "library");
         this.benchTab = ["library", "create", "runs", "results"].includes(tabParam) ? tabParam : "library";
         const modeParam = params.get("mode");
         if (["description", "session", "import"].includes(modeParam)) this.benchCreateMode = modeParam;
@@ -1372,7 +1518,7 @@ function palinexApp() {
           this.benchCreateSessionId = sessionParam;
         }
         await this.loadBenchmarks();
-        const tasks = [];
+        const tasks = [this.loadModelAdvisor()];
         if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
         if (this.benchTab === "create" && this.benchCreateMode === "session") tasks.push(this.loadBenchSessionOptions());
         if (this.benchTab === "runs" || this.benchTab === "results") {
@@ -1398,14 +1544,29 @@ function palinexApp() {
         this.leaderboardObjective = this.leaderboardObjectiveOptions.some((o) => o.key === objParam)
           ? objParam
           : "best_quality";
-        await Promise.all([this.loadBenchmarks(), this.loadLeaderboard()]);
+        const modeParam = params.get("mode");
+        this.leaderboardMode = modeParam === "exploratory" ? "exploratory" : "matched";
+        await this.loadBenchmarks();
+        if (!this.leaderboardBenchmarkId) {
+          const selected = this.benchSelectedId
+            ? (this.benchmarks || []).find((b) => Number(b.id) === Number(this.benchSelectedId))
+            : null;
+          if (this.isDemoMode()) {
+            const personalized = this.findPersonalizedBenchmark();
+            const scope = selected && this.isPersonalizedBenchmark(selected) ? selected : personalized || selected;
+            if (scope) this.leaderboardBenchmarkId = String(scope.id);
+          } else if (selected) {
+            this.leaderboardBenchmarkId = String(selected.id);
+          }
+        }
+        await this.loadLeaderboard();
       } else if (view === "environments") {
         this.environmentsStatusFilter = params.get("status") || "";
         const projectParam = params.get("project_id") || params.get("project");
         this.environmentsProjectFilter = projectParam && /^\d+$/.test(projectParam) ? Number(projectParam) : null;
         const idParam = params.get("id");
         this.envSelectedId = idParam && /^\d+$/.test(idParam) ? Number(idParam) : null;
-        await this.loadEnvironments();
+        await Promise.all([this.loadEnvironments(), this.loadEnvironmentBackends()]);
         if (this.envSelectedId) await this.openEnvironmentDetail(this.envSelectedId);
       } else if (view === "sources" || view === "settings") {
         await this.loadDataQuality();
@@ -1762,6 +1923,38 @@ function palinexApp() {
       this.$nextTick(() => this.renderCharts());
     },
 
+    setUsageGranularity(granularity) {
+      if (!["auto", "daily", "weekly", "monthly"].includes(granularity)) return;
+      if (this.usageGranularity === granularity) return;
+      this.usageGranularity = granularity;
+      this.$nextTick(() => this.renderCharts());
+    },
+
+    resolvedUsageGranularity(daysCount) {
+      if (this.usageGranularity !== "auto") return this.usageGranularity;
+      if (daysCount <= 45) return "daily";
+      if (daysCount <= 200) return "weekly";
+      return "monthly";
+    },
+
+    usageBucketKey(day, granularity) {
+      if (granularity === "monthly") return String(day).slice(0, 7);
+      if (granularity === "weekly") {
+        const d = new Date(day + "T00:00:00Z");
+        if (Number.isNaN(d.getTime())) return day;
+        const dow = (d.getUTCDay() + 6) % 7; // Monday = 0
+        d.setUTCDate(d.getUTCDate() - dow);
+        return d.toISOString().slice(0, 10);
+      }
+      return day;
+    },
+
+    formatUsageBucketLabel(key, granularity) {
+      if (granularity === "monthly") return key;
+      if (granularity === "weekly") return "Wk " + formatDayShort(key);
+      return formatDayShort(key);
+    },
+
     setupChartObserver() {
       const el = document.getElementById("chart-daily");
       if (!el) return;
@@ -1794,7 +1987,8 @@ function palinexApp() {
         charts.daily = echarts.init(el, null, { renderer: "canvas" });
       }
 
-      const days = Array.from(new Set(rows.map((r) => r.day))).sort();
+      const rawDays = Array.from(new Set(rows.map((r) => r.day))).sort();
+      const granularity = this.resolvedUsageGranularity(rawDays.length);
       const legend = this.chartLegend();
       const palette = this.chartPalette();
       const metric = this.usageMetric;
@@ -1802,42 +1996,39 @@ function palinexApp() {
       const metricValue = (row) =>
         metric === "tokens" ? Number(row.tokens || 0) : Number(row.cost_usd || 0);
 
+      const allNames = legend.map((item) => item.name);
+      const topSet = new Set(allNames.filter((name) => name !== "Other"));
+      const hasOther = allNames.includes("Other");
+      const bucketSet = new Set();
+      const values = new Map();
+      for (const row of rows) {
+        const bucket = this.usageBucketKey(row.day, granularity);
+        bucketSet.add(bucket);
+        const modelKey = topSet.has(row.model) ? row.model : hasOther ? "Other" : null;
+        if (!modelKey) continue;
+        const key = bucket + "|" + modelKey;
+        values.set(key, (values.get(key) || 0) + metricValue(row));
+      }
+      const buckets = Array.from(bucketSet).sort();
+      const colorByName = new Map(legend.map((item) => [item.name, item.color]));
+      const visibleNames = allNames.filter((name) => this.isChartModelVisible(name));
+      const useStackedBars = this.chartMode === "total" && buckets.length <= 90;
+
       let series;
       if (this.chartMode === "total") {
-        const byDay = new Map();
-        for (const row of rows) {
-          byDay.set(row.day, (byDay.get(row.day) || 0) + metricValue(row));
-        }
-        series = [
-          {
-            name: metric === "tokens" ? "Tokens" : "Est. cost",
-            type: "line",
-            smooth: false,
-            symbol: "none",
-            showSymbol: false,
-            sampling: "lttb",
-            lineStyle: { width: 1.75, color: primaryColor },
-            itemStyle: { color: primaryColor },
-            areaStyle: { opacity: 0.14, color: primaryColor },
-            emphasis: { disabled: true },
-            data: days.map((day) => byDay.get(day) || 0),
-          },
-        ];
-      } else {
-        const allNames = legend.map((item) => item.name);
-        const topSet = new Set(allNames.filter((name) => name !== "Other"));
-        const hasOther = allNames.includes("Other");
-        const values = new Map();
-        for (const row of rows) {
-          const modelKey = topSet.has(row.model) ? row.model : hasOther ? "Other" : null;
-          if (!modelKey) continue;
-          const key = row.day + "|" + modelKey;
-          values.set(key, (values.get(key) || 0) + metricValue(row));
-        }
-        const colorByName = new Map(legend.map((item) => [item.name, item.color]));
-        const visibleNames = allNames.filter((name) => this.isChartModelVisible(name));
         series = visibleNames.map((name) => {
           const color = colorByName.get(name) || primaryColor;
+          if (useStackedBars) {
+            return {
+              name,
+              type: "bar",
+              stack: "usage",
+              barMaxWidth: 28,
+              itemStyle: { color },
+              emphasis: { focus: "series" },
+              data: buckets.map((bucket) => values.get(bucket + "|" + name) || 0),
+            };
+          }
           return {
             name,
             type: "line",
@@ -1845,12 +2036,26 @@ function palinexApp() {
             smooth: false,
             symbol: "none",
             showSymbol: false,
-            sampling: "lttb",
-            lineStyle: { width: 1.5, color },
+            lineStyle: { width: 1.25, color },
             itemStyle: { color },
-            areaStyle: { opacity: metric === "tokens" ? 0.12 : 0.08, color },
-            emphasis: { disabled: true },
-            data: days.map((day) => values.get(day + "|" + name) || 0),
+            areaStyle: { opacity: 0.38, color },
+            emphasis: { focus: "series" },
+            data: buckets.map((bucket) => values.get(bucket + "|" + name) || 0),
+          };
+        });
+      } else {
+        series = visibleNames.map((name) => {
+          const color = colorByName.get(name) || primaryColor;
+          return {
+            name,
+            type: "line",
+            smooth: false,
+            symbol: "none",
+            showSymbol: false,
+            lineStyle: { width: 1.85, color },
+            itemStyle: { color },
+            emphasis: { focus: "series" },
+            data: buckets.map((bucket) => values.get(bucket + "|" + name) || 0),
           };
         });
       }
@@ -1875,23 +2080,29 @@ function palinexApp() {
           borderWidth: 1,
           padding: [8, 10],
           textStyle: { color: text, fontSize: 12 },
-          axisPointer: { type: "line", lineStyle: { color: border } },
+          axisPointer: { type: useStackedBars ? "shadow" : "line", lineStyle: { color: border } },
           formatter: (params) => {
             if (!Array.isArray(params) || params.length === 0) return "";
-            const day = escapeHtml(String(params[0].axisValue ?? ""));
-            const lines = [`<div style="font-weight:600;margin-bottom:4px">${day}</div>`];
-            let total = 0;
-            for (const p of params) {
-              const value = Number(p.value || 0);
-              total += value;
-              const label = escapeHtml(String(p.seriesName || ""));
+            const rawBucket = String(params[0].axisValue ?? "");
+            const head = escapeHtml(
+              granularity === "weekly" ? "Week of " + rawBucket : rawBucket
+            );
+            const items = params
+              .map((p) => ({
+                marker: p.marker || "",
+                name: String(p.seriesName || ""),
+                value: Number(p.value || 0),
+              }))
+              .filter((item) => item.value > 0)
+              .sort((a, b) => b.value - a.value);
+            const total = items.reduce((sum, item) => sum + item.value, 0);
+            const lines = [
+              `<div style="display:flex;justify-content:space-between;gap:16px;font-weight:600;margin-bottom:4px"><span>${head}</span><span style="font-variant-numeric:tabular-nums">${formatValue(total)}</span></div>`,
+            ];
+            for (const item of items) {
+              const pct = total > 0 ? ((item.value / total) * 100).toFixed(1) + "%" : "0.0%";
               lines.push(
-                `<div style="display:flex;justify-content:space-between;gap:16px"><span>${p.marker || ""}${label}</span><span style="font-variant-numeric:tabular-nums">${formatValue(value)}</span></div>`
-              );
-            }
-            if (params.length > 1) {
-              lines.push(
-                `<div style="border-top:1px solid ${escapeHtml(cssVar("--border"))};margin-top:4px;padding-top:4px;display:flex;justify-content:space-between;gap:16px"><span>Total</span><span style="font-variant-numeric:tabular-nums">${formatValue(total)}</span></div>`
+                `<div style="display:flex;justify-content:space-between;gap:14px"><span>${item.marker}${escapeHtml(item.name)}</span><span style="font-variant-numeric:tabular-nums">${formatValue(item.value)} <span style="color:${escapeHtml(muted)};font-size:11px">(${pct})</span></span></div>`
               );
             }
             if (metric === "tokens") {
@@ -1904,11 +2115,16 @@ function palinexApp() {
         },
         xAxis: {
           type: "category",
-          data: days,
-          boundaryGap: false,
+          data: buckets,
+          boundaryGap: useStackedBars,
           axisLine: { lineStyle: { color: grid } },
           axisTick: { show: false },
-          axisLabel: { color: muted, fontSize: 11, hideOverlap: true, formatter: (value) => formatDayShort(value) },
+          axisLabel: {
+            color: muted,
+            fontSize: 11,
+            hideOverlap: true,
+            formatter: (value) => this.formatUsageBucketLabel(value, granularity),
+          },
         },
         yAxis: {
           type: "value",
@@ -2112,6 +2328,7 @@ function palinexApp() {
       this.scanning = true;
       this.scanNotice = "";
       this.scanNoticeIsError = false;
+      clearUiApiCache();
       try {
         const s = await fetchJson("/api/scan", { method: "POST" });
         let msg = `Scanned ${formatNumber(s.files_scanned)} updated file(s), ${formatNumber(s.files_skipped)} unchanged; indexed ${formatNumber(s.sessions_indexed)} session(s), ${formatNumber(s.events_indexed)} event(s).`;
@@ -2121,8 +2338,10 @@ function palinexApp() {
           msg += ` ${errors.length} source issue(s): ${errors.slice(0, 2).join("; ")}${errors.length > 2 ? "…" : ""}`;
         }
         this.scanNotice = msg;
+        clearUiApiCache();
         await Promise.all([this.loadStatus(), this.loadProjects()]);
         if (this.view === "overview" || this.overview) await this.loadOverview();
+        if (this.view === "workload") await this.loadWorkloadView();
         if (this.view === "sessions") {
           await this.loadSessions(false);
           if (this.selectedSessionId) await this.loadSessionDetail(this.selectedSessionId);
@@ -2177,6 +2396,32 @@ function palinexApp() {
       }
     },
 
+    async loadHarnessAttribution() {
+      this.harnessAttributionLoading = true;
+      this.harnessAttributionError = "";
+      const dates = resolveDateRangeDates(this.dateRange.kind, this.dateRange.from, this.dateRange.to);
+      const params = new URLSearchParams();
+      if (dates.from) params.set("from", dates.from);
+      if (dates.to) params.set("to", dates.to);
+      params.set("min_sessions", "2");
+      try {
+        this.harnessAttribution = await this.cachedApiJson(
+          "/api/analytics/harness-attribution",
+          params
+        );
+      } catch (err) {
+        this.harnessAttribution = null;
+        this.harnessAttributionError = "Could not load harness attribution: " + err.message;
+      } finally {
+        this.harnessAttributionLoading = false;
+      }
+    },
+
+    openAttributionEnvironments(cell) {
+      const ids = cell?.linked_environment_ids || [];
+      this.navigate(ids.length ? "#/environments?id=" + encodeURIComponent(ids[0]) : "#/environments");
+    },
+
     async loadEvolution() {
       const token = ++evolutionReq;
       this.evolutionLoading = true;
@@ -2186,7 +2431,7 @@ function palinexApp() {
       params.set("breakdown", this.evolutionBreakdown);
       params.set("granularity", this.evolutionGranularity);
       try {
-        const data = await fetchJson("/api/evolution?" + params.toString());
+        const data = await this.cachedApiJson("/api/evolution", params);
         if (token !== evolutionReq) return;
         this.evolution = data;
         this.hiddenEvolutionSeries = {};
@@ -2350,6 +2595,7 @@ function palinexApp() {
       const isBreakdown = breakdown !== "none" && mode !== "total";
       const totals = (ev.buckets || []).map((b) => bucketMetricValue(b, ev.metric));
       const visible = display.filter((item) => this.isEvolutionSeriesVisible(item.key));
+      const useEvolutionBars = isBreakdown && mode === "stacked" && labels.length <= 90;
       let series;
       if (!isBreakdown) {
         const item = display[0] || { values: totals, color: cssVar("--chart-primary") };
@@ -2373,6 +2619,17 @@ function palinexApp() {
             mode === "percentage"
               ? item.values.map((v, idx) => (totals[idx] > 0 ? (v / totals[idx]) * 100 : 0))
               : item.values;
+          if (useEvolutionBars) {
+            return {
+              name: item.label,
+              type: "bar",
+              stack: "evolution",
+              barMaxWidth: 28,
+              itemStyle: { color: item.color },
+              emphasis: { focus: "series" },
+              data: values,
+            };
+          }
           return {
             name: item.label,
             type: "line",
@@ -2382,8 +2639,8 @@ function palinexApp() {
             showSymbol: false,
             lineStyle: { width: 1.5, color: item.color },
             itemStyle: { color: item.color },
-            areaStyle: { opacity: mode === "percentage" ? 0.18 : 0.12, color: item.color },
-            emphasis: { disabled: true },
+            areaStyle: { opacity: mode === "percentage" ? 0.34 : 0.35, color: item.color },
+            emphasis: { focus: "series" },
             data: values,
           };
         });
@@ -2410,22 +2667,31 @@ function palinexApp() {
           borderWidth: 1,
           padding: [8, 10],
           textStyle: { color: text, fontSize: 12 },
-          axisPointer: { type: "line", lineStyle: { color: border } },
+          axisPointer: { type: useEvolutionBars ? "shadow" : "line", lineStyle: { color: border } },
           formatter: (params) => {
             if (!Array.isArray(params) || params.length === 0) return "";
             const head = escapeHtml(String(params[0].axisValue ?? ""));
-            const lines = [`<div style="font-weight:600;margin-bottom:4px">${head}</div>`];
-            let total = 0;
-            for (const p of params) {
-              const value = Number(p.value || 0);
-              total += value;
+            const items = params
+              .map((p) => ({
+                marker: p.marker || "",
+                name: String(p.seriesName || ""),
+                value: Number(p.value || 0),
+              }))
+              .filter((item) => item.value > 0)
+              .sort((a, b) => b.value - a.value);
+            const total = items.reduce((sum, item) => sum + item.value, 0);
+            const totalDisplay =
+              mode === "percentage" && isBreakdown ? "" : formatValue(total);
+            const lines = [
+              `<div style="display:flex;justify-content:space-between;gap:16px;font-weight:600;margin-bottom:4px"><span>${head}</span><span style="font-variant-numeric:tabular-nums">${totalDisplay}</span></div>`,
+            ];
+            for (const item of items) {
+              const pct =
+                mode !== "percentage" && items.length > 1 && total > 0
+                  ? ` <span style="color:${escapeHtml(muted)};font-size:11px">(${((item.value / total) * 100).toFixed(1)}%)</span>`
+                  : "";
               lines.push(
-                `<div style="display:flex;justify-content:space-between;gap:16px"><span>${p.marker || ""}${escapeHtml(String(p.seriesName || ""))}</span><span style="font-variant-numeric:tabular-nums">${formatValue(value)}</span></div>`
-              );
-            }
-            if (params.length > 1 && mode !== "percentage") {
-              lines.push(
-                `<div style="border-top:1px solid ${escapeHtml(cssVar("--border"))};margin-top:4px;padding-top:4px;display:flex;justify-content:space-between;gap:16px"><span>Total</span><span style="font-variant-numeric:tabular-nums">${formatValue(total)}</span></div>`
+                `<div style="display:flex;justify-content:space-between;gap:14px"><span>${item.marker}${escapeHtml(item.name)}</span><span style="font-variant-numeric:tabular-nums">${formatValue(item.value)}${pct}</span></div>`
               );
             }
             return lines.join("");
@@ -2434,7 +2700,7 @@ function palinexApp() {
         xAxis: {
           type: "category",
           data: labels,
-          boundaryGap: false,
+          boundaryGap: useEvolutionBars,
           axisLine: { lineStyle: { color: grid } },
           axisTick: { show: false },
           axisLabel: { color: muted, fontSize: 11, hideOverlap: true },
@@ -2532,7 +2798,7 @@ function palinexApp() {
       if (this.insightProjectId) params.set("project_id", String(this.insightProjectId));
       if (this.insightSource) params.set("source", this.insightSource);
       try {
-        const data = await fetchJson("/api/insights?" + params.toString());
+        const data = await this.cachedApiJson("/api/insights", params);
         if (token !== insightsReq) return;
         this.insights = Array.isArray(data) ? data : [];
         this.expandedInsights = {};
@@ -2850,7 +3116,7 @@ function palinexApp() {
       if (this.opportunityProjectId) params.set("project_id", String(this.opportunityProjectId));
       if (this.opportunitySource) params.set("source", this.opportunitySource);
       try {
-        const data = await fetchJson("/api/opportunities?" + params.toString());
+        const data = await this.cachedApiJson("/api/opportunities", params);
         if (token !== opportunitiesReq) return;
         this.opportunities = data;
         const sections = data.sections || [];
@@ -3486,8 +3752,11 @@ function palinexApp() {
       this.benchEditingTasks = false;
       this.benchTaskDrafts = {};
       this.benchValidateNotice = "";
+      this.benchAuditNotice = "";
+      this.benchAuditError = "";
       try {
         this.benchDetail = await fetchJson("/api/benchmarks/" + encodeURIComponent(id));
+        await this.loadBenchAudits(id);
       } catch (err) {
         this.benchDetail = null;
         this.benchDetailError = "Could not load benchmark: " + err.message;
@@ -3496,8 +3765,193 @@ function palinexApp() {
       }
     },
 
+    async loadBenchAudits(id) {
+      const benchmarkId = id || this.benchSelectedId;
+      if (!benchmarkId) {
+        this.benchAudits = [];
+        return;
+      }
+      try {
+        const audits = await fetchJson("/api/benchmarks/" + encodeURIComponent(benchmarkId) + "/audits");
+        this.benchAudits = Array.isArray(audits) ? audits : [];
+      } catch {
+        this.benchAudits = [];
+      }
+    },
+
+    async runBenchmarkAudit() {
+      if (!this.benchSelectedId || this.benchAuditBusy) return;
+      this.benchAuditBusy = true;
+      this.benchAuditNotice = "";
+      this.benchAuditError = "";
+      try {
+        const body = {};
+        if (this.semanticStatus?.model && this.semanticStatus.model !== "unconfigured") {
+          body.auditor_model = this.semanticStatus.model;
+        }
+        const data = await fetchJson("/api/benchmarks/" + encodeURIComponent(this.benchSelectedId) + "/audit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        this.benchAuditNotice = "Audit complete: " + this.fmtNum(data.audited_tasks) + " task(s), " + this.fmtNum(data.downgraded_tasks) + " downgraded to draft.";
+        await this.loadBenchmarkDetail(this.benchSelectedId);
+        await this.loadBenchmarks();
+      } catch (err) {
+        this.benchAuditError = "Audit failed: " + err.message;
+      } finally {
+        this.benchAuditBusy = false;
+      }
+    },
+
+    async loadModelAdvisor() {
+      this.benchAdvisorLoading = true;
+      this.benchAdvisorError = "";
+      const params = new URLSearchParams();
+      params.set("tasks", String(this.advisorTasks || 50));
+      params.set("eval_mode", this.advisorEvalMode || "patch");
+      params.set("objective", this.advisorObjective || "authoring");
+      try {
+        this.benchAdvisor = await this.cachedApiJson(
+          "/api/benchmarks/model-advisor",
+          params
+        );
+      } catch (err) {
+        this.benchAdvisor = null;
+        this.benchAdvisorError = "Could not load model advisor: " + err.message;
+      } finally {
+        this.benchAdvisorLoading = false;
+      }
+    },
+
+    setAdvisorTasks(value) {
+      this.advisorTasks = Number(value) || 50;
+      this.loadModelAdvisor();
+    },
+
+    setAdvisorEvalMode(mode) {
+      if (!["patch", "agentic"].includes(mode)) return;
+      this.advisorEvalMode = mode;
+      this.loadModelAdvisor();
+    },
+
+    setAdvisorObjective(objective) {
+      if (!["authoring", "triage", "daily_driver"].includes(objective)) return;
+      this.advisorObjective = objective;
+      this.loadModelAdvisor();
+    },
+
+    async syncAaCatalog() {
+      if (this.advisorSyncBusy) return;
+      this.advisorSyncBusy = true;
+      this.advisorSyncNotice = "";
+      this.advisorSyncError = "";
+      try {
+        const data = await fetchJson("/api/benchmarks/model-advisor/sync-aa", { method: "POST" });
+        this.advisorSyncNotice = "Synced " + this.fmtNum(data.models_count) + " model(s) from Artificial Analysis API v2.";
+        await this.loadModelAdvisor();
+      } catch (err) {
+        this.advisorSyncError = "AA sync unavailable: " + err.message;
+      } finally {
+        this.advisorSyncBusy = false;
+      }
+    },
+
+    advisorRows() {
+      const adv = this.benchAdvisor;
+      if (!adv) return [];
+      if (this.advisorObjective === "triage") {
+        return (adv.triage_recommendations || []).slice(0, 6);
+      }
+      if (this.advisorObjective === "daily_driver") {
+        const rows = [];
+        const add = (slot, rec) => {
+          if (rec) rows.push({ ...rec, slot });
+        };
+        add("Best quality", adv.daily_driver?.best_quality);
+        add("Best value", adv.daily_driver?.best_value);
+        add("Lowest cost", adv.daily_driver?.lowest_cost);
+        return rows;
+      }
+      return (adv.authoring_recommendations || []).slice(0, 6);
+    },
+
+    filteredBenchmarks() {
+      const list = this.benchmarks || [];
+      if (this.benchLibraryFilter === "executable") {
+        return list.filter((b) => !!b.has_executable_tasks);
+      }
+      if (this.benchLibraryFilter === "synthetic") {
+        return list.filter((b) => b.origin === "synthetic");
+      }
+      return list;
+    },
+
+    setBenchLibraryFilter(filter) {
+      if (!["all", "executable", "synthetic"].includes(filter)) return;
+      this.benchLibraryFilter = filter;
+    },
+
+    benchmarkHasExecutableTasks() {
+      return (this.benchDetail?.hidden_tests || []).some((h) => h.verification_type === "git_patch_test");
+    },
+
+    taskHiddenTest(task) {
+      return (this.benchDetail?.hidden_tests || []).find((h) => h.task_id === task?.id) || null;
+    },
+
+    taskVerificationType(task) {
+      return this.taskHiddenTest(task)?.verification_type || "";
+    },
+
+    taskVerificationSpec(task) {
+      const hidden = this.taskHiddenTest(task);
+      if (!hidden) return null;
+      return this.safeJsonParse(hidden.verification_spec_json);
+    },
+
+    taskTargetFiles(task) {
+      const spec = this.taskVerificationSpec(task);
+      return Array.isArray(spec?.target_files) ? spec.target_files : [];
+    },
+
+    taskVerifyCmd(task) {
+      const spec = this.taskVerificationSpec(task);
+      return spec?.verify_cmd || "";
+    },
+
+    taskContextMode(task) {
+      const spec = this.taskVerificationSpec(task);
+      return spec?.context_mode || "";
+    },
+
+    taskUnverifiedWarning(task) {
+      const report = this.safeJsonParse(task?.validation_report_json);
+      const check = (report?.checks || []).find((c) => c.name === "environment_execution_verified");
+      return check?.details || "";
+    },
+
+    auditForTask(taskId) {
+      return (this.benchAudits || []).find((a) => a.task_id === taskId) || null;
+    },
+
+    auditBadgeLabel(audit) {
+      if (!audit) return "";
+      if (audit.leakage_risk === "high" || audit.verdict === "fail") return "High Leakage";
+      if (audit.verdict === "needs_review") return "Needs Review";
+      return "Audit Pass";
+    },
+
+    auditBadgeClass(audit) {
+      if (!audit) return "";
+      if (audit.leakage_risk === "high" || audit.verdict === "fail") return "audit-high";
+      if (audit.verdict === "needs_review") return "audit-review";
+      return "audit-pass";
+    },
+
     async selectBenchmark(id, tab = null) {
       this.closeMobileSidebar();
+      if (id) this.leaderboardBenchmarkId = String(id);
       const nextTab = tab || (this.benchTab === "create" ? "library" : this.benchTab);
       this.navigate(this.benchHash({ tab: nextTab, benchmark: id }));
     },
@@ -3508,6 +3962,86 @@ function palinexApp() {
       } catch {
         return null;
       }
+    },
+
+    benchmarkDescriptionText() {
+      return cleanBenchmarkDescription(this.benchDetail?.benchmark?.description);
+    },
+
+    taskWhyGenerated(task) {
+      if (!task) return null;
+      const hidden = (this.benchDetail?.hidden_tests || []).find((h) => h.task_id === task.id);
+      if (!hidden) return null;
+      const spec = this.safeJsonParse(hidden.verification_spec_json);
+      const why = spec && typeof spec === "object" ? spec.why_generated : null;
+      return why && typeof why === "object" ? why : null;
+    },
+
+    benchmarkWhyGenerated() {
+      const detail = this.benchDetail;
+      if (!detail) return null;
+      const split = splitBenchmarkDescription(detail.benchmark?.description);
+      if (split.manifest && typeof split.manifest === "object") return split.manifest;
+      for (const task of detail.tasks || []) {
+        const why = this.taskWhyGenerated(task);
+        if (why) {
+          return {
+            fingerprint_method: why.fingerprint_method || "deterministic",
+            fingerprint_hash: why.fingerprint_hash || "",
+            capability: why.capability || "",
+            period: why.period || { from: null, to: null },
+            requested_capability_weights: why.requested_capability_weights || {},
+            realized_capability_counts: why.realized_capability_counts || {},
+            stress_params: why.stress_params || {},
+            evidence_summary: Array.isArray(why.evidence_summary) ? why.evidence_summary : [],
+            template_version: why.template_version || "1",
+            seed: why.seed ?? null,
+          };
+        }
+      }
+      return null;
+    },
+
+    whyPeriodLabel(manifest) {
+      const from = manifest?.period?.from;
+      const to = manifest?.period?.to;
+      if (!from && !to) return "All recorded dates";
+      return (from || "…") + " → " + (to || "…");
+    },
+
+    whyWeightsLabel(weights) {
+      const entries = Object.entries(weights || {})
+        .filter(([, value]) => Number(value) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+      if (!entries.length) return "Suite type defaults";
+      return entries.map(([key, value]) => key + " " + Math.round(Number(value) * 100) + "%").join(" · ");
+    },
+
+    whyCountsLabel(counts) {
+      const entries = Object.entries(counts || {})
+        .filter(([, value]) => Number(value) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+      if (!entries.length) return "—";
+      return entries.map(([key, value]) => key + " ×" + Number(value)).join(" · ");
+    },
+
+    whyEvidenceList(manifest) {
+      const reasons = (Array.isArray(manifest?.evidence_summary) ? manifest.evidence_summary : [])
+        .map((item) => String(item || "").trim())
+        .filter(Boolean);
+      const stress = manifest?.stress_params || {};
+      const stressLabels = [
+        ["duplicate_boost", "duplicate", "Duplicate-record stress boost active"],
+        ["missing_field_boost", "missing-field", "Missing-field stress boost active"],
+        ["boundary_boost", "boundary", "Boundary-condition stress boost active"],
+        ["falsy_boost", "falsy", "Falsy-value stress boost active"],
+      ];
+      for (const [key, needle, label] of stressLabels) {
+        if (stress[key] && !reasons.some((reason) => reason.toLowerCase().includes(needle))) {
+          reasons.push(label);
+        }
+      }
+      return reasons;
     },
 
     taskConstraints(task) {
@@ -3789,7 +4323,7 @@ function palinexApp() {
         }
       } else {
         try {
-          const data = await fetchJson("/api/overview?range=all");
+          const data = await this.cachedApiJson("/api/overview", new URLSearchParams({ range: "all" }));
           for (const m of (data.top_models || [])) {
             if (m.model) pool.add(m.model);
           }
@@ -3841,6 +4375,10 @@ function palinexApp() {
           concurrency: Number(this.arenaConcurrency) || 2,
           max_output_tokens: Number(this.arenaMaxTokens) || 1024,
           spend_limit_usd: Number(this.arenaSpendCap) > 0 ? Number(this.arenaSpendCap) : null,
+          allow_local_exec: !!this.benchAllowLocalExec,
+          execution_mode: this.arenaExecutionMode || "patch",
+          max_turns: Number(this.arenaMaxTurns) || 8,
+          allow_draft_experimental: !!this.arenaAllowDraftExperimental,
         };
         const data = await fetchJson("/api/arena/runs", {
           method: "POST",
@@ -3927,7 +4465,23 @@ function palinexApp() {
     },
 
     arenaFinishedRuns() {
-      return (this.arenaRuns || []).filter((r) => ["completed", "cancelled", "failed"].includes(r.status));
+      return (this.arenaRuns || []).filter((r) =>
+        ["completed", "budget_exhausted", "provider_failure", "partially_completed", "cancelled", "failed"].includes(r.status)
+      );
+    },
+
+    arenaRunStatusLabel(status) {
+      const labels = {
+        completed: "completed",
+        budget_exhausted: "budget exhausted",
+        provider_failure: "provider failure",
+        partially_completed: "partially completed",
+        cancelled: "cancelled",
+        failed: "failed",
+        running: "running",
+        queued: "queued",
+      };
+      return labels[status] || status || "—";
     },
 
     async loadAbArtifacts() {
@@ -3980,6 +4534,7 @@ function palinexApp() {
           concurrency: Number(this.arenaConcurrency) || 2,
           max_output_tokens: Number(this.arenaMaxTokens) || 1024,
           spend_limit_usd: Number(this.arenaSpendCap) > 0 ? Number(this.arenaSpendCap) : null,
+          allow_local_exec: !!this.benchAllowLocalExec,
         };
         const data = await fetchJson("/api/arena/ab-runs", {
           method: "POST",
@@ -4123,6 +4678,25 @@ function palinexApp() {
       return this.safeJsonParse(row?.verifier_output_json);
     },
 
+    arenaInspectVerifierDetails(row) {
+      const output = this.arenaInspectVerifierOutput(row);
+      return output?.details || null;
+    },
+
+    arenaInspectIsPatch(row) {
+      const details = this.arenaInspectVerifierDetails(row);
+      return !!(
+        details &&
+        details.patch_applied !== undefined &&
+        !Array.isArray(details.tool_trace)
+      );
+    },
+
+    arenaInspectIsAgentic(row) {
+      const details = this.arenaInspectVerifierDetails(row);
+      return !!(details && Array.isArray(details.tool_trace));
+    },
+
     // ---- Leaderboard ----
 
     async loadLeaderboard() {
@@ -4131,6 +4705,7 @@ function palinexApp() {
       const params = new URLSearchParams();
       if (this.leaderboardBenchmarkId) params.set("benchmark_id", String(this.leaderboardBenchmarkId));
       if (this.leaderboardObjective) params.set("objective", this.leaderboardObjective);
+      params.set("mode", this.leaderboardMode === "exploratory" ? "exploratory" : "matched");
       try {
         this.leaderboard = await fetchJson("/api/leaderboard?" + params.toString());
       } catch (err) {
@@ -4150,10 +4725,17 @@ function palinexApp() {
       this.navigate(this.leaderboardHash());
     },
 
+    setLeaderboardMode(mode) {
+      if (mode !== "matched" && mode !== "exploratory") return;
+      this.leaderboardMode = mode;
+      this.navigate(this.leaderboardHash());
+    },
+
     leaderboardHash() {
       const params = new URLSearchParams();
       if (this.leaderboardBenchmarkId) params.set("benchmark", String(this.leaderboardBenchmarkId));
       if (this.leaderboardObjective && this.leaderboardObjective !== "best_quality") params.set("objective", this.leaderboardObjective);
+      if (this.leaderboardMode === "exploratory") params.set("mode", "exploratory");
       const q = params.toString();
       return "#/leaderboard" + (q ? "?" + q : "");
     },
@@ -4181,6 +4763,168 @@ function palinexApp() {
       return weights.map((w) => w.category + " " + Math.round(w.weight * 100) + "%").join(" · ");
     },
 
+    // ---- Workload Fingerprint & Active-Time Accounting ----
+
+    async loadWorkloadView() {
+      await Promise.all([this.loadWorkloadFingerprint(), this.loadActivityMetrics()]);
+    },
+
+    async loadWorkloadFingerprint() {
+      this.workloadLoading = true;
+      this.workloadError = "";
+      try {
+        const resolved = this.dateRangeResolved();
+        const params = new URLSearchParams();
+        if (resolved.from) params.set("from", resolved.from);
+        if (resolved.to) params.set("to", resolved.to);
+        this.workload = await this.cachedApiJson("/api/workload/fingerprint", params);
+      } catch (err) {
+        this.workload = null;
+        this.workloadError = "Could not load workload fingerprint: " + err.message;
+      } finally {
+        this.workloadLoading = false;
+      }
+    },
+
+    async loadActivityMetrics() {
+      this.activityLoading = true;
+      this.activityError = "";
+      try {
+        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity");
+      } catch (err) {
+        this.activityMetrics = null;
+        this.activityError = "Could not load activity metrics: " + err.message;
+      } finally {
+        this.activityLoading = false;
+      }
+    },
+
+    async refineWorkload() {
+      if (this.workloadRefining) return;
+      if (!this.semanticStatus) await this.loadSemanticStatus();
+      if (!this.fireworksModelReady()) {
+        this.workloadRefineError = "Fireworks is not configured. Set FIREWORKS_API_KEY and FIREWORKS_MODEL to enable semantic refinement.";
+        return;
+      }
+      this.workloadRefining = true;
+      this.workloadRefineError = "";
+      this.workloadRefineNotice = "";
+      try {
+        const resolved = this.dateRangeResolved();
+        const data = await fetchJson("/api/workload/refine", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            from: resolved.from || null,
+            to: resolved.to || null,
+          }),
+        });
+        this.workload = data;
+        this.workloadRefineNotice = "Semantic refinement complete: method is now " + (data.method || "semantic_refined") + ".";
+      } catch (err) {
+        this.workloadRefineError = "Refinement failed: " + err.message;
+      } finally {
+        this.workloadRefining = false;
+      }
+    },
+
+    setPersonalSuiteType(suiteType) {
+      if (!this.workloadSuiteTypeOptions.some((s) => s.key === suiteType)) return;
+      this.personalSuiteType = suiteType;
+    },
+
+    setPersonalTaskCount(count) {
+      const value = parseInt(count, 10);
+      this.personalTaskCount = this.workloadTaskCountOptions.includes(value) ? value : 8;
+    },
+
+    async generatePersonalSuite() {
+      if (this.personalBusy) return;
+      this.personalBusy = true;
+      this.personalError = "";
+      this.personalNotice = "";
+      const suiteType = this.personalSuiteType || "daily_driver";
+      const selectedSuite = (this.workload?.suites || []).find((s) => s.suite_type === suiteType);
+      const weights = selectedSuite?.capability_weights || null;
+      const resolved = this.dateRangeResolved();
+      const fingerprintMethod =
+        this.workload?.method === "semantic_refined" || this.workload?.refinement_applied
+          ? "semantic_refined"
+          : "deterministic";
+      const parsedTaskCount = parseInt(this.personalTaskCount, 10);
+      const taskCount = this.workloadTaskCountOptions.includes(parsedTaskCount) ? parsedTaskCount : 8;
+      this.personalTaskCount = taskCount;
+      const body = {
+        suite_type: suiteType,
+        task_count: taskCount,
+        seed: String(this.personalSeed || "").trim() ? Number(String(this.personalSeed).trim()) : null,
+        use_fireworks_params: !!this.personalUseFireworksParams,
+        capability_weights: weights && Object.keys(weights).length ? weights : null,
+        fingerprint_method: fingerprintMethod,
+        period_from: this.workload?.from || resolved.from || null,
+        period_to: this.workload?.to || resolved.to || null,
+      };
+      if (body.seed === null || Number.isNaN(body.seed)) body.seed = null;
+      try {
+        const detail = await fetchJson("/api/benchmarks/generate-personalized", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        this.personalNotice = "Generated verified suite with " + this.fmtNum((detail.tasks || []).length) + " task(s).";
+        const benchmarkId = detail.benchmark?.id;
+        if (benchmarkId) this.leaderboardBenchmarkId = String(benchmarkId);
+        await this.loadBenchmarks();
+        if (benchmarkId) {
+          this.view = "benchmarks";
+          this.benchTab = "library";
+          this.benchSelectedId = Number(benchmarkId) || benchmarkId;
+          this.sidebarMobileOpen = false;
+          this.navigate(this.benchHash({ tab: "library", benchmark: benchmarkId }));
+          await this.loadBenchmarkDetail(benchmarkId);
+        }
+      } catch (err) {
+        this.personalError = "Generation failed: " + err.message;
+      } finally {
+        this.personalBusy = false;
+      }
+    },
+
+    workloadMethodLabel(method) {
+      return method === "semantic_refined" ? "semantic refined" : "deterministic";
+    },
+
+    fmtDurationSecs(secs) {
+      if (secs === null || secs === undefined || Number.isNaN(Number(secs))) return "—";
+      const total = Math.max(0, Math.round(Number(secs)));
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const seconds = total % 60;
+      if (hours > 0) return hours + "h " + minutes + "m " + seconds + "s";
+      if (minutes > 0) return minutes + "m " + seconds + "s";
+      return seconds + "s";
+    },
+
+    recommendedTaskCountFor(suiteType) {
+      const suite = (this.workload?.suites || []).find((s) => s.suite_type === suiteType);
+      return suite ? this.fmtNum(suite.recommended_task_count) : "—";
+    },
+
+    taskParametricInfo(task) {
+      if (!task || !task.validation_report_json) return null;
+      try {
+        const report = JSON.parse(task.validation_report_json);
+        if (report && typeof report === "object" && report.template_id && Number.isFinite(Number(report.mutants_rejected))) {
+          return {
+            templateId: String(report.template_id),
+            mutantsRejected: Number(report.mutants_rejected),
+            mutantsChecked: Number.isFinite(Number(report.mutants_checked)) ? Number(report.mutants_checked) : null,
+          };
+        }
+      } catch {}
+      return null;
+    },
+
     // ---- Environment Lab ----
 
     async loadEnvironments() {
@@ -4196,6 +4940,29 @@ function palinexApp() {
       } finally {
         this.environmentsLoading = false;
       }
+    },
+
+    async loadEnvironmentBackends() {
+      this.envBackendsLoading = true;
+      this.envBackendsError = "";
+      try {
+        this.envBackends = await fetchJson("/api/environments/backends");
+      } catch (err) {
+        this.envBackends = null;
+        this.envBackendsError = "Could not load execution backends: " + err.message;
+      } finally {
+        this.envBackendsLoading = false;
+      }
+    },
+
+    envExecutionModeLabel(mode) {
+      const value = String(mode || "").trim();
+      if (value === "remote_sandbox_api") return "Experimental remote sandbox API";
+      if (value === "docker_isolated") return "Docker isolated";
+      if (value === "built_in_verifiers_only") return "Built-in verifier mode";
+      if (value === "local_worktree_isolated") return "Local worktree isolated";
+      if (value === "disabled") return "Disabled";
+      return value || "unknown";
     },
 
     filteredEnvironments() {
@@ -4224,6 +4991,7 @@ function palinexApp() {
       this.environmentsDiscoverNotice = "";
       try {
         const data = await fetchJson("/api/environments/discover", { method: "POST" });
+        clearUiApiCache();
         this.environmentsDiscoverNotice = "Discovery complete: " + (data.candidates || []).length + " candidate(s) found, " + data.upserted + " upserted.";
         await this.loadEnvironments();
       } catch (err) {
@@ -4241,16 +5009,139 @@ function palinexApp() {
       this.envPreflightResult = null;
       this.envExportJson = "";
       this.envNotice = "";
+      this.envMineResult = null;
+      this.envVerifyResult = null;
+      this.envCompileResult = null;
+      this.envMineError = "";
+      this.envVerifyError = "";
+      this.envCompileError = "";
+      this.envVerifyConfirm = false;
+      this.envCompileContextMode = "blind_repo_tree";
       try {
         const detail = await fetchJson("/api/environments/" + encodeURIComponent(id));
         this.envDetail = detail;
         this.envEditBaseCommit = detail.base_commit || "";
         this.envEditVerifyCmd = detail.verify_cmd || "";
+        await this.loadEnvironmentVerifications(id);
       } catch (err) {
         this.envDetail = null;
         this.envDetailError = "Could not load environment: " + err.message;
       } finally {
         this.envDetailLoading = false;
+      }
+    },
+
+    async loadEnvironmentVerifications(id) {
+      const envId = id || this.envSelectedId;
+      if (!envId) {
+        this.envVerifications = [];
+        return;
+      }
+      this.envVerificationsLoading = true;
+      try {
+        const rows = await fetchJson("/api/environments/" + encodeURIComponent(envId) + "/verifications");
+        this.envVerifications = Array.isArray(rows) ? rows : [];
+      } catch {
+        this.envVerifications = [];
+      } finally {
+        this.envVerificationsLoading = false;
+      }
+    },
+
+    envLatestProof() {
+      return this.envVerifyResult || (this.envVerifications || [])[0] || null;
+    },
+
+    async mineEnvironmentGit() {
+      if (!this.envSelectedId || this.envMineBusy) return;
+      this.envMineBusy = true;
+      this.envMineError = "";
+      this.envNotice = "";
+      this.envNoticeError = false;
+      try {
+        const body = {};
+        if (this.envEditBaseCommit.trim()) body.base_commit = this.envEditBaseCommit.trim();
+        const data = await fetchJson("/api/environments/" + encodeURIComponent(this.envSelectedId) + "/mine-git", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        this.envMineResult = data;
+        this.envDetail = {
+          ...this.envDetail,
+          base_commit: data.base_commit,
+          end_commit: data.end_commit,
+          test_patch: data.test_patch,
+          code_patch: data.code_patch,
+        };
+        this.envEditBaseCommit = data.base_commit || this.envEditBaseCommit;
+        this.envNotice = "Mined episode: base " + String(data.base_commit || "").slice(0, 10) + " to end " + String(data.end_commit || "").slice(0, 10) + ". Test patch and code patch separated.";
+        await this.loadEnvironments();
+      } catch (err) {
+        this.envMineError = "Mine failed: " + err.message;
+      } finally {
+        this.envMineBusy = false;
+      }
+    },
+
+    async runEnvironmentVerifyGate() {
+      if (!this.envSelectedId || this.envVerifyBusy) return;
+      if (!this.envVerifyConfirm) {
+        this.envVerifyError = "Confirm isolated temporary worktree execution first.";
+        return;
+      }
+      this.envVerifyBusy = true;
+      this.envVerifyError = "";
+      this.envNotice = "";
+      this.envNoticeError = false;
+      try {
+        const data = await fetchJson("/api/environments/" + encodeURIComponent(this.envSelectedId) + "/verify-gate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm_execution: true, timeout_secs: 60, prefer_docker: false }),
+        });
+        this.envVerifyResult = data;
+        this.envNotice = data.verified_fail_to_pass
+          ? "Fail-to-pass verification passed. Environment promoted to verified."
+          : "Verification did not prove fail-before / pass-after. Environment was not promoted.";
+        await this.openEnvironmentDetail(this.envSelectedId);
+        this.envVerifyResult = data;
+        await this.loadEnvironments();
+      } catch (err) {
+        this.envVerifyError = "Verify gate failed: " + err.message;
+      } finally {
+        this.envVerifyBusy = false;
+      }
+    },
+
+    async compileEnvironmentBenchmark() {
+      if (!this.envSelectedId || this.envCompileBusy) return;
+      this.envCompileBusy = true;
+      this.envCompileError = "";
+      this.envNotice = "";
+      this.envNoticeError = false;
+      try {
+        const detail = await fetchJson("/api/environments/" + encodeURIComponent(this.envSelectedId) + "/compile-benchmark", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            dry_run: false,
+            context_mode: this.envCompileContextMode || "blind_repo_tree",
+          }),
+        });
+        this.envCompileResult = {
+          benchmark_id: detail.benchmark?.id,
+          name: detail.benchmark?.name,
+          task_count: (detail.tasks || []).length,
+          validation_status: detail.tasks?.[0]?.validation_status || "draft",
+          context_mode: this.envCompileContextMode || "blind_repo_tree",
+        };
+        this.envNotice = "Compiled executable benchmark #" + this.envCompileResult.benchmark_id + " (" + this.envCompileResult.validation_status + ").";
+        await this.loadBenchmarks();
+      } catch (err) {
+        this.envCompileError = "Compile failed: " + err.message;
+      } finally {
+        this.envCompileBusy = false;
       }
     },
 
@@ -4260,6 +5151,14 @@ function palinexApp() {
       this.envPreflightResult = null;
       this.envExportJson = "";
       this.envNotice = "";
+      this.envMineResult = null;
+      this.envVerifyResult = null;
+      this.envCompileResult = null;
+      this.envVerifications = [];
+      this.envMineError = "";
+      this.envVerifyError = "";
+      this.envCompileError = "";
+      this.envVerifyConfirm = false;
       const params = new URLSearchParams();
       if (this.environmentsStatusFilter) params.set("status", this.environmentsStatusFilter);
       if (this.environmentsProjectFilter) params.set("project_id", String(this.environmentsProjectFilter));
@@ -4361,7 +5260,7 @@ function palinexApp() {
       return src ? src.display_name || src.name : name;
     },
 
-    lastIndexedLabel() {
+    lastIndexedAt() {
       const sources = this.status?.sources || [];
       let latest = null;
       for (const src of sources) {
@@ -4369,8 +5268,28 @@ function palinexApp() {
         const d = parseDate(src.last_scanned_at);
         if (d && (!latest || d > latest)) latest = d;
       }
+      return latest ? latest.toISOString() : "";
+    },
+
+    // Cached GET for heavy analytics endpoints. Reuses the in-memory response
+    // while (endpoint + query params + lastIndexedAt) is unchanged; cleared by
+    // Rescan, Discover and write mutations via fetchJson/clearUiApiCache.
+    async cachedApiJson(endpoint, params) {
+      const url = uiApiCacheUrl(endpoint, params);
+      const key = url + "|" + (this.lastIndexedAt() || "");
+      if (uiApiCache.has(key)) return uiApiCache.get(key);
+      const data = await fetchJson(url);
+      if (uiApiCache.size >= UI_API_CACHE_LIMIT) {
+        uiApiCache.delete(uiApiCache.keys().next().value);
+      }
+      uiApiCache.set(key, data);
+      return data;
+    },
+
+    lastIndexedLabel() {
+      const latest = this.lastIndexedAt();
       if (!latest) return "Not scanned yet";
-      return "Indexed " + formatRelativeShort(latest.toISOString());
+      return "Indexed " + formatRelativeShort(latest);
     },
 
     isToolEvent(ev) {
@@ -4420,5 +5339,6 @@ function palinexApp() {
     formatDateOnly,
     formatDaysSince,
     formatBucketLabel,
+    cleanBenchmarkDescription,
   };
 }

@@ -18,7 +18,7 @@ use super::schema::{
     PortableBenchmarkMeta, PortableHiddenTest, PortableTask, ValidateBenchmarkResponse,
     BENCHMARK_EXPORT_FORMAT, VALID_VERIFICATION_TYPES,
 };
-use super::verifiers::{validate_task, validate_task_parts, ValidationReport};
+use super::verifiers::{validate_task_parts, validate_task_with_options, ValidationReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -46,6 +46,7 @@ fn row_to_benchmark(row: &rusqlite::Row<'_>) -> rusqlite::Result<Benchmark> {
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
         task_count: row.get(8)?,
+        has_executable_tasks: row.get::<_, i64>(9)? != 0,
     })
 }
 
@@ -53,7 +54,8 @@ pub fn list_benchmarks(conn: &Connection) -> Result<Vec<Benchmark>> {
     let mut stmt = conn.prepare(
         "SELECT b.id, b.name, b.description, b.version, b.origin, b.language,
                 b.created_at, b.updated_at,
-                (SELECT COUNT(*) FROM benchmark_tasks t WHERE t.benchmark_id = b.id)
+                (SELECT COUNT(*) FROM benchmark_tasks t WHERE t.benchmark_id = b.id),
+                EXISTS(SELECT 1 FROM benchmark_tasks t WHERE t.benchmark_id = b.id AND t.verification_type = 'git_patch_test')
          FROM benchmarks b
          ORDER BY b.created_at DESC, b.id DESC",
     )?;
@@ -66,7 +68,8 @@ pub fn get_benchmark_row(conn: &Connection, benchmark_id: i64) -> Result<Option<
         .query_row(
             "SELECT b.id, b.name, b.description, b.version, b.origin, b.language,
                     b.created_at, b.updated_at,
-                    (SELECT COUNT(*) FROM benchmark_tasks t WHERE t.benchmark_id = b.id)
+                    (SELECT COUNT(*) FROM benchmark_tasks t WHERE t.benchmark_id = b.id),
+                    EXISTS(SELECT 1 FROM benchmark_tasks t WHERE t.benchmark_id = b.id AND t.verification_type = 'git_patch_test')
              FROM benchmarks b WHERE b.id = ?1",
             params![benchmark_id],
             row_to_benchmark,
@@ -265,9 +268,18 @@ pub fn update_task_validation(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn validate_benchmark_tasks(
     conn: &Connection,
     benchmark_id: i64,
+) -> Result<ValidateBenchmarkResponse> {
+    validate_benchmark_tasks_with_options(conn, benchmark_id, false)
+}
+
+pub fn validate_benchmark_tasks_with_options(
+    conn: &Connection,
+    benchmark_id: i64,
+    run_execution_check: bool,
 ) -> Result<ValidateBenchmarkResponse> {
     if get_benchmark_row(conn, benchmark_id)?.is_none() {
         return Err(anyhow!("benchmark not found: {benchmark_id}"));
@@ -276,7 +288,7 @@ pub fn validate_benchmark_tasks(
     let mut validated = 0usize;
     let mut failed = 0usize;
     for task in &tasks {
-        let report = validate_task(task);
+        let report = validate_task_with_options(task, run_execution_check);
         if report.passed {
             validated += 1;
         } else {

@@ -996,7 +996,7 @@ fn new_objective_cue(text: &str, intent: &str, gap_secs: Option<i64>) -> bool {
     if !new_prefixes.iter().any(|p| starts(p)) {
         return false;
     }
-    let head = &lower[..lower.len().min(140)];
+    let head = utf8_prefix(&lower, 140);
     let references_previous = [
         "still", "again", "instead", "that", "this", "it ", "you", "your", "why", "what", "how",
         "continue", "same", "revert", "wrong", "no,", "doesn't", "doesnt", "failed", "error",
@@ -1007,9 +1007,31 @@ fn new_objective_cue(text: &str, intent: &str, gap_secs: Option<i64>) -> bool {
     !references_previous
 }
 
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn utf8_suffix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 fn content_cues_completion(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let tail = &lower[lower.len().saturating_sub(500)..];
+    let tail = utf8_suffix(&lower, 500);
     [
         "done",
         "completed",
@@ -1029,7 +1051,7 @@ fn content_cues_completion(text: &str) -> bool {
 
 fn content_cues_failure(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let tail = &lower[lower.len().saturating_sub(500)..];
+    let tail = utf8_suffix(&lower, 500);
     [
         "failed",
         "cannot",

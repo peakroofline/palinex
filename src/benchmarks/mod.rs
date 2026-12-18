@@ -11,11 +11,17 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
+pub mod agent_loop;
 pub mod api;
+pub mod attribution;
 pub mod builder;
+pub mod grounded;
 pub mod leaderboard;
+pub mod model_advisor;
 pub mod runner;
 pub mod schema;
+pub mod suite_builder;
+pub mod templates;
 pub mod verifiers;
 
 pub const CONTEXT_AB_MIGRATION: &str = include_str!("../../migrations/009_context_ab.sql");

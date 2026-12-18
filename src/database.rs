@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,9 @@ const OPTIMIZER_MIGRATION: &str = include_str!("../migrations/006_optimizer_arti
 const BENCHMARKS_MIGRATION: &str = include_str!("../migrations/007_benchmarks_arena.sql");
 const ENVIRONMENTS_MIGRATION: &str = include_str!("../migrations/008_environments_lab.sql");
 const CONTEXT_AB_MIGRATION: &str = include_str!("../migrations/009_context_ab.sql");
+const EXECUTABLE_BENCHMARKS_MIGRATION: &str =
+    include_str!("../migrations/010_executable_benchmarks.sql");
+const PERF_INDEXES_MIGRATION: &str = include_str!("../migrations/011_perf_indexes.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -33,7 +36,7 @@ impl Database {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        apply_connection_pragmas(&conn, false)?;
         apply_migrations(&conn)?;
         ensure_column(&conn, "sessions", "project_provenance", "TEXT")?;
         ensure_column(
@@ -51,6 +54,7 @@ impl Database {
             "pricing_coverage",
             "REAL NOT NULL DEFAULT 1.0",
         )?;
+        ensure_environment_execution_columns(&conn)?;
         normalize_legacy_epoch_timestamps(&conn)?;
 
         Ok(Self {
@@ -58,6 +62,46 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
+
+    /// Open a concurrent read-only WAL connection for heavy analytics queries
+    /// so long reads never block writes or other UI endpoints.
+    pub fn read_conn(&self) -> Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags).with_context(|| {
+            format!("failed to open read-only sqlite db {}", self.path.display())
+        })?;
+        apply_connection_pragmas(&conn, true)?;
+        Ok(conn)
+    }
+
+    /// Open a dedicated read-write WAL connection for endpoints that run heavy
+    /// analytics queries and persist cache rows (e.g. insights and
+    /// opportunities). Falls back to the shared connection in callers for
+    /// non-file databases such as `:memory:` test databases.
+    pub fn concurrent_rw_conn(&self) -> Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags).with_context(|| {
+            format!(
+                "failed to open read-write sqlite db {}",
+                self.path.display()
+            )
+        })?;
+        apply_connection_pragmas(&conn, false)?;
+        Ok(conn)
+    }
+}
+
+fn apply_connection_pragmas(conn: &Connection, read_only: bool) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if !read_only {
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    }
+    let _ = conn.execute_batch(
+        "PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;",
+    );
+    Ok(())
 }
 
 fn apply_migrations(conn: &Connection) -> Result<()> {
@@ -69,7 +113,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to create schema_migrations table")?;
 
-    let migrations: [(&str, &str); 9] = [
+    let migrations: [(&str, &str); 11] = [
         ("001_initial", INITIAL_MIGRATION),
         ("002_analytics", ANALYTICS_MIGRATION),
         ("003_analytics_indexes", ANALYTICS_INDEX_MIGRATION),
@@ -79,6 +123,8 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         ("007_benchmarks_arena", BENCHMARKS_MIGRATION),
         ("008_environments_lab", ENVIRONMENTS_MIGRATION),
         ("009_context_ab", CONTEXT_AB_MIGRATION),
+        ("010_executable_benchmarks", EXECUTABLE_BENCHMARKS_MIGRATION),
+        ("011_perf_indexes", PERF_INDEXES_MIGRATION),
     ];
     for (version, sql) in migrations {
         let applied: Option<i64> = conn
@@ -98,6 +144,20 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
             rusqlite::params![version, chrono::Utc::now().to_rfc3339()],
         )?;
     }
+    Ok(())
+}
+
+pub(crate) fn ensure_environment_execution_columns(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "environments", "end_commit", "TEXT")?;
+    ensure_column(conn, "environments", "test_patch", "TEXT")?;
+    ensure_column(conn, "environments", "code_patch", "TEXT")?;
+    ensure_column(
+        conn,
+        "environments",
+        "fail_to_pass_verified",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "environments", "last_verified_at", "TEXT")?;
     Ok(())
 }
 
@@ -188,6 +248,21 @@ mod tests {
             let cols = crate::adapters::table_columns(&conn, "sessions").unwrap();
             assert!(cols.iter().any(|c| c == "project_provenance"));
             assert!(cols.iter().any(|c| c == "project_confidence"));
+            let env_cols = crate::adapters::table_columns(&conn, "environments").unwrap();
+            for col in [
+                "end_commit",
+                "test_patch",
+                "code_patch",
+                "fail_to_pass_verified",
+                "last_verified_at",
+            ] {
+                assert!(
+                    env_cols.iter().any(|c| c == col),
+                    "missing environments.{col}"
+                );
+            }
+            assert!(crate::adapters::table_exists(&conn, "environment_verifications").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "benchmark_task_audits").unwrap());
         }
         {
             let db = Database::open(&path).unwrap();
@@ -199,7 +274,41 @@ mod tests {
             let applied: i64 = conn
                 .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(applied, 9);
+            assert_eq!(applied, 11);
+            let plan: Vec<String> = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT session_id, SUM(CASE WHEN event_type = 'tool_use' THEN 1 ELSE 0 END), SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END) FROM events GROUP BY session_id",
+                )
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|p| p.contains("idx_events_session_type_error")),
+                "expected covering index idx_events_session_type_error, got {:?}",
+                plan
+            );
+            let ts_plan: Vec<String> = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT MIN(timestamp), MAX(timestamp) FROM events WHERE timestamp IS NOT NULL AND timestamp != ''",
+                )
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                ts_plan.iter().any(|p| p.contains("idx_events_timestamp")),
+                "expected index idx_events_timestamp, got {:?}",
+                ts_plan
+            );
+            let rconn = db.read_conn().unwrap();
+            let rcount: i64 = rconn
+                .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rcount, 1);
         }
         {
             let db = Database::open(&path).unwrap();

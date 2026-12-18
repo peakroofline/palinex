@@ -24,6 +24,14 @@ pub struct CategoryMetrics {
     pub tasks_evaluated: i64,
 }
 
+/// Leaderboard comparison modes.
+/// - `exploratory`: historical behavior; every recorded attempt counts.
+/// - `matched`: comparative recommendations are restricted to the shared task
+///   intersection across compared models so easy-vs-hard workload skews can
+///   never produce misleading recommendations.
+pub const LEADERBOARD_MODE_MATCHED: &str = "matched";
+pub const LEADERBOARD_MODE_EXPLORATORY: &str = "exploratory";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkloadWeight {
     pub category: String,
@@ -48,6 +56,10 @@ pub struct ModelLeaderboard {
     pub weighted_coverage: Option<f64>,
     pub missing_categories: Vec<String>,
     pub category_breakdown: BTreeMap<String, CategoryMetrics>,
+    /// Provider errors divided by all recorded attempts. Reported separately
+    /// so provider failures are never conflated with test failures.
+    #[serde(default)]
+    pub provider_error_rate: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +79,35 @@ pub struct Recommendations {
     pub best_value: Option<ModelRecommendation>,
     pub lowest_latency: Option<ModelRecommendation>,
     pub open_weight_best: Option<ModelRecommendation>,
+    /// Cheapest model suited to run every matched task first (escalation policy).
+    #[serde(default)]
+    pub daily_driver: Option<ModelRecommendation>,
+    /// Strongest model used for escalating tasks the daily driver failed.
+    #[serde(default)]
+    pub escalation_model: Option<ModelRecommendation>,
+}
+
+/// Escalation policy simulator computed strictly from matched per-task
+/// pass/fail outcomes: "use the cheaper daily driver first; escalate only the
+/// tasks it failed to the strongest model".
+pub const ESCALATION_SIMULATION_NOTE: &str =
+    "Retrospective hypothetical simulation on matched tasks; not live routed inference.";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscalationSimulation {
+    pub always_frontier_model: String,
+    pub always_frontier_pass_rate: f64,
+    pub always_frontier_cost_usd: f64,
+    pub daily_driver_model: String,
+    pub escalation_model: String,
+    pub simulated_pass_rate: f64,
+    pub simulated_cost_usd: f64,
+    pub estimated_cost_reduction_pct: f64,
+    /// Task ids in the matched intersection the simulation was computed over.
+    pub matched_tasks: Vec<i64>,
+    /// Explicit caveat describing the simulation as retrospective and hypothetical.
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +120,19 @@ pub struct LeaderboardResponse {
     pub objective: Option<String>,
     pub selected_recommendation: Option<ModelRecommendation>,
     pub notes: Vec<String>,
+    /// `"exploratory"` or `"matched"`.
+    #[serde(default)]
+    pub mode: String,
+    /// Set when matched-mode recommendations are withheld (for example, fewer
+    /// than 2 models share at least one matched task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_caveat: Option<String>,
+    /// Task ids in the shared matched intersection (matched mode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_tasks: Option<Vec<i64>>,
+    /// Escalation policy simulation (matched mode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_simulation: Option<EscalationSimulation>,
 }
 
 fn normalize_category(raw: Option<&str>) -> String {
@@ -368,11 +422,50 @@ fn choose_open_weight_best(models: &[ModelLeaderboard]) -> Option<ModelRecommend
     ))
 }
 
-pub fn get_leaderboard(
+/// Matched-key for a per-task outcome: identical `benchmark_id` + `task_id`.
+/// Current `arena_runs` / `arena_results` schema does not persist
+/// `execution_mode` or `context_condition`, so benchmark + task is the
+/// strictest equivalent-condition key available. Matched mode additionally
+/// restricts rows to completed runs on validated tasks.
+type MatchedKey = (i64, i64);
+
+#[derive(Default, Clone)]
+struct MatchedCell {
+    passed: i64,
+    failed: i64,
+    errors: i64,
+    latencies: Vec<f64>,
+    cost: f64,
+}
+
+impl MatchedCell {
+    fn has_test_outcome(&self) -> bool {
+        self.passed + self.failed > 0
+    }
+
+    fn task_passed(&self) -> bool {
+        let attempts = self.passed + self.failed;
+        attempts > 0 && self.passed == attempts
+    }
+}
+
+pub fn get_leaderboard_with_mode(
     conn: &Connection,
     benchmark_id: Option<i64>,
     objective: Option<&str>,
+    mode: &str,
 ) -> Result<LeaderboardResponse> {
+    let mode_norm = mode.trim().to_ascii_lowercase();
+    if !matches!(
+        mode_norm.as_str(),
+        LEADERBOARD_MODE_MATCHED | LEADERBOARD_MODE_EXPLORATORY
+    ) {
+        return Err(anyhow!(
+            "mode '{}' must be 'matched' or 'exploratory'",
+            mode_norm
+        ));
+    }
+    let matched_mode = mode_norm == LEADERBOARD_MODE_MATCHED;
     let objective_norm = objective
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -387,9 +480,14 @@ pub fn get_leaderboard(
     }
     let (weights, workload_total) = load_workload_weights(conn)?;
     let mut accs: BTreeMap<String, ModelAcc> = BTreeMap::new();
+    // Per (model -> matched task key) aggregates for matched-mode analysis.
+    // Provider `error` rows are tracked separately and never counted as test
+    // failures in matched mode.
+    let mut matched_cells: BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>> = BTreeMap::new();
     if table_exists(conn, "arena_results") && table_exists(conn, "benchmark_tasks") {
         let mut stmt = conn.prepare(
-            "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd
+            "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd, ar.benchmark_id,
+                    ar.status, t.validation_status
              FROM arena_results r
              JOIN benchmark_tasks t ON t.id = r.task_id
              LEFT JOIN arena_runs ar ON ar.id = r.run_id
@@ -404,11 +502,24 @@ pub fn get_leaderboard(
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, f64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         for row in rows {
-            let (model, status, task_id, category, latency_ms, cost_usd) = row?;
-            let acc = accs.entry(model).or_default();
+            let (
+                model,
+                status,
+                task_id,
+                category,
+                latency_ms,
+                cost_usd,
+                row_benchmark_id,
+                run_status,
+                task_validation_status,
+            ) = row?;
+            let acc = accs.entry(model.clone()).or_default();
             let cat_key = normalize_category(category.as_deref());
             let cat = acc.categories.entry(cat_key).or_default();
             acc.attempts += 1;
@@ -434,94 +545,152 @@ pub fn get_leaderboard(
                 }
                 _ => {}
             }
+            let matched_eligible = matched_mode
+                && row_benchmark_id.is_some()
+                && run_status
+                    .as_deref()
+                    .map(|s| s.trim().eq_ignore_ascii_case("completed"))
+                    .unwrap_or(false)
+                && task_validation_status
+                    .as_deref()
+                    .map(|s| s.trim().eq_ignore_ascii_case("validated"))
+                    .unwrap_or(false);
+            if let (true, Some(bid)) = (matched_eligible, row_benchmark_id) {
+                let cell = matched_cells
+                    .entry(model.clone())
+                    .or_default()
+                    .entry((bid, task_id))
+                    .or_default();
+                cell.cost += cost_usd;
+                if latency_ms > 0 {
+                    cell.latencies.push(latency_ms as f64);
+                }
+                match status.as_str() {
+                    "passed" => cell.passed += 1,
+                    "failed" => cell.failed += 1,
+                    "error" => cell.errors += 1,
+                    _ => {}
+                }
+            }
         }
     }
 
     let total_weight: f64 = weights.iter().map(|w| w.weight).sum();
     let mut models: Vec<ModelLeaderboard> = Vec::new();
-    for (model, acc) in accs {
-        let category_breakdown: BTreeMap<String, CategoryMetrics> = acc
-            .categories
-            .iter()
-            .map(|(k, v)| (k.clone(), v.finish()))
-            .collect();
-        let mut weighted_sum = 0.0f64;
-        let mut covered_weight = 0.0f64;
-        let mut missing = Vec::new();
-        if !weights.is_empty() {
-            for w in &weights {
-                if let Some(cat) = category_breakdown.get(&w.category) {
-                    if cat.attempts > 0 {
-                        weighted_sum += w.weight * cat.pass_rate;
-                        covered_weight += w.weight;
-                        continue;
+    if !matched_mode {
+        for (model, acc) in accs {
+            let category_breakdown: BTreeMap<String, CategoryMetrics> = acc
+                .categories
+                .iter()
+                .map(|(k, v)| (k.clone(), v.finish()))
+                .collect();
+            let mut weighted_sum = 0.0f64;
+            let mut covered_weight = 0.0f64;
+            let mut missing = Vec::new();
+            if !weights.is_empty() {
+                for w in &weights {
+                    if let Some(cat) = category_breakdown.get(&w.category) {
+                        if cat.attempts > 0 {
+                            weighted_sum += w.weight * cat.pass_rate;
+                            covered_weight += w.weight;
+                            continue;
+                        }
                     }
+                    missing.push(w.category.clone());
                 }
-                missing.push(w.category.clone());
             }
+            let weighted_pass_rate = if weights.is_empty() {
+                None
+            } else {
+                Some(weighted_sum)
+            };
+            let weighted_coverage = if weights.is_empty() || total_weight <= 0.0 {
+                None
+            } else {
+                Some(covered_weight / total_weight)
+            };
+            let pass_rate = if acc.attempts > 0 {
+                acc.passed as f64 / acc.attempts as f64
+            } else {
+                0.0
+            };
+            let cost_per_pass = if acc.passed > 0 {
+                Some(acc.cost / acc.passed as f64)
+            } else {
+                None
+            };
+            let median_latency_ms = if acc.attempts > 0 {
+                median(&acc.latencies)
+            } else {
+                None
+            };
+            let provider_error_rate = if acc.attempts > 0 {
+                acc.errors as f64 / acc.attempts as f64
+            } else {
+                0.0
+            };
+            models.push(ModelLeaderboard {
+                open_weight: is_open_weight_model(&model),
+                model,
+                attempts: acc.attempts,
+                passed: acc.passed,
+                failed: acc.failed,
+                errors: acc.errors,
+                tasks_evaluated: acc.tasks.len() as i64,
+                pass_rate,
+                median_latency_ms,
+                total_cost_usd: acc.cost,
+                cost_per_pass,
+                weighted_pass_rate,
+                weighted_coverage,
+                missing_categories: missing,
+                category_breakdown,
+                provider_error_rate,
+            });
         }
-        let weighted_pass_rate = if weights.is_empty() {
-            None
-        } else {
-            Some(weighted_sum)
-        };
-        let weighted_coverage = if weights.is_empty() || total_weight <= 0.0 {
-            None
-        } else {
-            Some(covered_weight / total_weight)
-        };
-        let pass_rate = if acc.attempts > 0 {
-            acc.passed as f64 / acc.attempts as f64
-        } else {
-            0.0
-        };
-        let cost_per_pass = if acc.passed > 0 {
-            Some(acc.cost / acc.passed as f64)
-        } else {
-            None
-        };
-        let median_latency_ms = if acc.attempts > 0 {
-            median(&acc.latencies)
-        } else {
-            None
-        };
-        models.push(ModelLeaderboard {
-            open_weight: is_open_weight_model(&model),
-            model,
-            attempts: acc.attempts,
-            passed: acc.passed,
-            failed: acc.failed,
-            errors: acc.errors,
-            tasks_evaluated: acc.tasks.len() as i64,
-            pass_rate,
-            median_latency_ms,
-            total_cost_usd: acc.cost,
-            cost_per_pass,
-            weighted_pass_rate,
-            weighted_coverage,
-            missing_categories: missing,
-            category_breakdown,
+        models.sort_by(|a, b| {
+            b.pass_rate
+                .partial_cmp(&a.pass_rate)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.weighted_pass_rate
+                        .unwrap_or(-1.0)
+                        .partial_cmp(&a.weighted_pass_rate.unwrap_or(-1.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.model.cmp(&b.model))
         });
     }
-    models.sort_by(|a, b| {
-        b.pass_rate
-            .partial_cmp(&a.pass_rate)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.weighted_pass_rate
-                    .unwrap_or(-1.0)
-                    .partial_cmp(&a.weighted_pass_rate.unwrap_or(-1.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| a.model.cmp(&b.model))
-    });
 
-    let recommendations = Recommendations {
-        best_quality: choose_best_quality(&models),
-        best_value: choose_best_value(&models),
-        lowest_latency: choose_lowest_latency(&models),
-        open_weight_best: choose_open_weight_best(&models),
+    let (
+        matched_models,
+        recommendations,
+        matched_caveat,
+        matched_tasks,
+        escalation_simulation,
+        matched_notes,
+    ) = if matched_mode {
+        matched_analysis(matched_cells)
+    } else {
+        (
+            Vec::new(),
+            Recommendations {
+                best_quality: choose_best_quality(&models),
+                best_value: choose_best_value(&models),
+                lowest_latency: choose_lowest_latency(&models),
+                open_weight_best: choose_open_weight_best(&models),
+                daily_driver: None,
+                escalation_model: None,
+            },
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
     };
+    if matched_mode {
+        models = matched_models;
+    }
     let selected_recommendation = objective_norm.as_deref().and_then(|obj| match obj {
         "best_quality" => recommendations.best_quality.clone(),
         "best_value" => recommendations.best_value.clone(),
@@ -534,6 +703,19 @@ pub fn get_leaderboard(
         "Workload-weighted pass rate is sum(w_c * pass_rate(m,c)) over observed task categories. Missing categories are reported in missing_categories and are not silently renormalized.".to_string(),
         "Recommendations are emitted only when evidence exists; open_weight detection uses model-label heuristics.".to_string(),
     ];
+    if matched_mode {
+        notes.push(
+            "Matched mode: displayed model rows, comparative recommendations, and the escalation \
+             simulation all use only the shared task intersection (identical benchmark_id + \
+             task_id) across completed runs on validated tasks; incomplete, cancelled, \
+             provider-failure, and draft-task runs are excluded. Provider errors are excluded \
+             from test-failure counts and reported separately as provider_error_rate."
+                .to_string(),
+        );
+    }
+    for note in matched_notes {
+        notes.push(note);
+    }
     if weights.is_empty() {
         notes.push("No observed task categories in tasks table; workload-weighted pass rate is unavailable.".to_string());
     }
@@ -560,6 +742,331 @@ pub fn get_leaderboard(
         objective: objective_norm,
         selected_recommendation,
         notes,
+        mode: mode_norm,
+        matched_caveat,
+        matched_tasks,
+        escalation_simulation,
+    })
+}
+
+/// Output of matched-mode analysis: recommendations restricted to the shared
+/// task intersection, an optional caveat, the matched task ids, the escalation
+/// policy simulation, and analysis notes.
+type MatchedAnalysisOutput = (
+    Vec<ModelLeaderboard>,
+    Recommendations,
+    Option<String>,
+    Option<Vec<i64>>,
+    Option<EscalationSimulation>,
+    Vec<String>,
+);
+
+/// Build matched-mode recommendations restricted to the shared task
+/// intersection across all compared models, plus the escalation policy
+/// simulation. Returns an all-`None` recommendation set with an explicit
+/// `matched_caveat` when fewer than 2 models share at least one matched task.
+fn matched_analysis(
+    matched_cells: BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>>,
+) -> MatchedAnalysisOutput {
+    let compared_models: Vec<String> = matched_cells.keys().cloned().collect();
+    let mut notes: Vec<String> = Vec::new();
+    // Shared task intersection: task keys where EVERY compared model has at
+    // least one pass/fail test outcome (provider errors are not outcomes).
+    let matched_keys: BTreeSet<MatchedKey> = if compared_models.len() >= 2 {
+        let mut keys: BTreeSet<MatchedKey> = matched_cells[&compared_models[0]]
+            .iter()
+            .filter(|(_, cell)| cell.has_test_outcome())
+            .map(|(key, _)| *key)
+            .collect();
+        for model in &compared_models[1..] {
+            let model_keys: BTreeSet<MatchedKey> = matched_cells[model]
+                .iter()
+                .filter(|(_, cell)| cell.has_test_outcome())
+                .map(|(key, _)| *key)
+                .collect();
+            keys.retain(|key| model_keys.contains(key));
+        }
+        keys
+    } else {
+        BTreeSet::new()
+    };
+    let mut matched_task_ids: Vec<i64> = matched_keys.iter().map(|(_, task_id)| *task_id).collect();
+    matched_task_ids.sort_unstable();
+    matched_task_ids.dedup();
+
+    if compared_models.len() < 2 || matched_keys.is_empty() {
+        let caveat = if compared_models.len() < 2 {
+            format!(
+                "Matched mode requires at least 2 compared models with recorded results \
+                 (found {}); comparative recommendations are withheld.",
+                compared_models.len()
+            )
+        } else {
+            format!(
+                "Compared models ({}) share no matched tasks (identical benchmark_id + task_id \
+                 with pass/fail outcomes); comparative recommendations are withheld to avoid \
+                 misleading easy-vs-hard workload comparisons.",
+                compared_models.join(", ")
+            )
+        };
+        notes.push(caveat.clone());
+        return (
+            Vec::new(),
+            Recommendations::default(),
+            Some(caveat),
+            Some(matched_task_ids),
+            None,
+            notes,
+        );
+    }
+
+    // Per-model rows restricted to matched tasks. Errors are reported via
+    // provider_error_rate and never counted as test failures.
+    let mut matched_rows: Vec<ModelLeaderboard> = Vec::new();
+    for model in &compared_models {
+        let mut passed = 0i64;
+        let mut failed = 0i64;
+        let mut errors = 0i64;
+        let mut latencies: Vec<f64> = Vec::new();
+        let mut cost = 0.0f64;
+        let mut tasks = 0i64;
+        for (key, cell) in matched_cells[model].iter() {
+            if !matched_keys.contains(key) {
+                continue;
+            }
+            tasks += 1;
+            passed += cell.passed;
+            failed += cell.failed;
+            errors += cell.errors;
+            latencies.extend(cell.latencies.iter().copied());
+            cost += cell.cost;
+        }
+        if tasks == 0 {
+            continue;
+        }
+        let attempts = passed + failed;
+        let total_attempts = attempts + errors;
+        matched_rows.push(ModelLeaderboard {
+            open_weight: is_open_weight_model(model),
+            model: model.clone(),
+            attempts,
+            passed,
+            failed,
+            errors,
+            tasks_evaluated: tasks,
+            pass_rate: if attempts > 0 {
+                passed as f64 / attempts as f64
+            } else {
+                0.0
+            },
+            median_latency_ms: if attempts > 0 {
+                median(&latencies)
+            } else {
+                None
+            },
+            total_cost_usd: cost,
+            cost_per_pass: if passed > 0 {
+                Some(cost / passed as f64)
+            } else {
+                None
+            },
+            weighted_pass_rate: None,
+            weighted_coverage: None,
+            missing_categories: Vec::new(),
+            category_breakdown: BTreeMap::new(),
+            provider_error_rate: if total_attempts > 0 {
+                errors as f64 / total_attempts as f64
+            } else {
+                0.0
+            },
+        });
+    }
+    matched_rows.sort_by(|a, b| {
+        b.pass_rate
+            .partial_cmp(&a.pass_rate)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.weighted_pass_rate
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&a.weighted_pass_rate.unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let simulation = build_escalation_simulation(&matched_cells, &compared_models, &matched_keys);
+    let mut daily_driver = None;
+    let mut escalation_model_rec = None;
+    if let Some(ref sim) = simulation {
+        if let Some(driver) = matched_rows
+            .iter()
+            .find(|m| m.model == sim.daily_driver_model)
+        {
+            daily_driver = Some(recommendation(
+                driver,
+                "daily_driver",
+                format!(
+                    "Cheapest daily driver on {} matched task(s); escalate only the task(s) it failed.",
+                    matched_rows
+                        .iter()
+                        .find(|m| m.model == sim.daily_driver_model)
+                        .map(|m| m.tasks_evaluated)
+                        .unwrap_or(0)
+                ),
+            ));
+        }
+        if let Some(frontier) = matched_rows
+            .iter()
+            .find(|m| m.model == sim.escalation_model)
+        {
+            escalation_model_rec = Some(recommendation(
+                frontier,
+                "escalation_model",
+                format!(
+                    "Strongest model on the matched intersection ({:.1}% pass rate); used only for escalated task(s).",
+                    frontier.pass_rate * 100.0
+                ),
+            ));
+        }
+        notes.push(format!(
+            "Escalation simulation on {} matched task(s): always-frontier cost ${:.6} vs simulated ${:.6} ({:.1}% cost reduction at {:.1}% simulated pass rate). {}",
+            matched_task_ids.len(),
+            sim.always_frontier_cost_usd,
+            sim.simulated_cost_usd,
+            sim.estimated_cost_reduction_pct,
+            sim.simulated_pass_rate * 100.0,
+            ESCALATION_SIMULATION_NOTE
+        ));
+    }
+
+    let recommendations = Recommendations {
+        best_quality: choose_best_quality(&matched_rows),
+        best_value: choose_best_value(&matched_rows),
+        lowest_latency: choose_lowest_latency(&matched_rows),
+        open_weight_best: choose_open_weight_best(&matched_rows),
+        daily_driver,
+        escalation_model: escalation_model_rec,
+    };
+    notes.push(format!(
+        "Matched task intersection across compared models: {} task(s).",
+        matched_keys.len()
+    ));
+    (
+        matched_rows,
+        recommendations,
+        None,
+        Some(matched_task_ids),
+        simulation,
+        notes,
+    )
+}
+
+/// Escalation policy simulation: run the cheaper daily driver first on every
+/// matched task and escalate only the tasks it failed to the strongest
+/// (frontier) model. Computed strictly from matched per-task pass/fail
+/// outcomes; provider errors never count as task failures.
+fn build_escalation_simulation(
+    matched_cells: &BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>>,
+    compared_models: &[String],
+    matched_keys: &BTreeSet<MatchedKey>,
+) -> Option<EscalationSimulation> {
+    if compared_models.len() < 2 || matched_keys.is_empty() {
+        return None;
+    }
+    let task_count = matched_keys.len() as f64;
+    // Per-model per-task outcomes.
+    let outcome = |model: &str| -> (usize, f64) {
+        let mut passed_tasks = 0usize;
+        let mut cost = 0.0;
+        if let Some(cells) = matched_cells.get(model) {
+            for key in matched_keys {
+                if let Some(cell) = cells.get(key) {
+                    if cell.task_passed() {
+                        passed_tasks += 1;
+                    }
+                    cost += cell.cost;
+                }
+            }
+        }
+        (passed_tasks, cost)
+    };
+    let stats: Vec<(String, usize, f64)> = compared_models
+        .iter()
+        .map(|model| {
+            let (passed_tasks, cost) = outcome(model);
+            (model.clone(), passed_tasks, cost)
+        })
+        .collect();
+    // Frontier: highest matched-task pass rate; ties -> lower cost -> name.
+    let frontier: (String, usize, f64) = (*stats.iter().min_by(|a, b| {
+        let a_rate = a.1 as f64 / task_count;
+        let b_rate = b.1 as f64 / task_count;
+        b_rate
+            .partial_cmp(&a_rate)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.0.cmp(&b.0))
+    })?)
+    .clone();
+    let frontier_model = frontier.0.clone();
+    let frontier_passed_tasks = frontier.1;
+    let frontier_total_cost = frontier.2;
+    // Daily driver: cheapest average cost per matched task among the other
+    // compared models; ties -> higher pass rate -> name.
+    let driver: (String, usize, f64) = (*stats
+        .iter()
+        .filter(|(model, _, _)| *model != frontier_model)
+        .min_by(|a, b| {
+            let a_avg = a.2 / task_count;
+            let b_avg = b.2 / task_count;
+            a_avg
+                .partial_cmp(&b_avg)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        })?)
+    .clone();
+    let driver_model = driver.0;
+
+    let mut simulated_cost = 0.0f64;
+    let mut simulated_passed = 0usize;
+    for key in matched_keys {
+        let driver_cell = matched_cells
+            .get(&driver_model)
+            .and_then(|cells| cells.get(key));
+        let frontier_cell = matched_cells
+            .get(&frontier_model)
+            .and_then(|cells| cells.get(key));
+        simulated_cost += driver_cell.map(|c| c.cost).unwrap_or(0.0);
+        let driver_passed = driver_cell.map(|c| c.task_passed()).unwrap_or(false);
+        if driver_passed {
+            simulated_passed += 1;
+        } else {
+            // Escalate only the failed task to the frontier model.
+            simulated_cost += frontier_cell.map(|c| c.cost).unwrap_or(0.0);
+            if frontier_cell.map(|c| c.task_passed()).unwrap_or(false) {
+                simulated_passed += 1;
+            }
+        }
+    }
+    let always_frontier_cost_usd = frontier_total_cost;
+    let simulated_cost_usd = simulated_cost;
+    let estimated_cost_reduction_pct = if always_frontier_cost_usd > 0.0 {
+        ((always_frontier_cost_usd - simulated_cost_usd) / always_frontier_cost_usd) * 100.0
+    } else {
+        0.0
+    };
+    Some(EscalationSimulation {
+        always_frontier_model: frontier_model.clone(),
+        always_frontier_pass_rate: frontier_passed_tasks as f64 / task_count,
+        always_frontier_cost_usd,
+        daily_driver_model: driver_model,
+        escalation_model: frontier_model,
+        simulated_pass_rate: simulated_passed as f64 / task_count,
+        simulated_cost_usd,
+        estimated_cost_reduction_pct,
+        matched_tasks: matched_keys.iter().map(|(_, id)| *id).collect(),
+        note: ESCALATION_SIMULATION_NOTE.to_string(),
     })
 }
 
@@ -586,8 +1093,8 @@ mod tests {
         .unwrap();
         for (id, category) in [(1, "feature_dev"), (2, "feature_dev"), (3, "bug_fix_debug")] {
             conn.execute(
-                "INSERT INTO benchmark_tasks (id,benchmark_id,title,category,difficulty,origin,prompt,verification_type,verification_spec_json,reference_solution,created_at)
-                 VALUES (?1,1,?2,?3,'easy','synthetic','p','exact_match','{}','x',?4)",
+                "INSERT INTO benchmark_tasks (id,benchmark_id,title,category,difficulty,origin,prompt,verification_type,verification_spec_json,reference_solution,validation_status,created_at)
+                 VALUES (?1,1,?2,?3,'easy','synthetic','p','exact_match','{}','x','validated',?4)",
                 params![id, format!("task{id}"), category, now],
             )
             .unwrap();
@@ -633,7 +1140,13 @@ mod tests {
     fn workload_weighted_pass_rate_reports_missing_categories_without_renormalizing() {
         let conn = test_db();
         seed(&conn);
-        let lb = get_leaderboard(&conn, Some(1), Some("best_quality")).unwrap();
+        let lb = get_leaderboard_with_mode(
+            &conn,
+            Some(1),
+            Some("best_quality"),
+            LEADERBOARD_MODE_EXPLORATORY,
+        )
+        .unwrap();
         assert_eq!(lb.workload_total_tasks, 4);
         let feature = lb
             .workload_weights
@@ -673,14 +1186,26 @@ mod tests {
     #[test]
     fn recommendations_are_none_without_evidence() {
         let conn = test_db();
-        let lb = get_leaderboard(&conn, None, Some("best_value")).unwrap();
+        let lb = get_leaderboard_with_mode(
+            &conn,
+            None,
+            Some("best_value"),
+            LEADERBOARD_MODE_EXPLORATORY,
+        )
+        .unwrap();
         assert!(lb.models.is_empty());
         assert!(lb.recommendations.best_quality.is_none());
         assert!(lb.recommendations.best_value.is_none());
         assert!(lb.recommendations.lowest_latency.is_none());
         assert!(lb.recommendations.open_weight_best.is_none());
         assert!(lb.selected_recommendation.is_none());
-        assert!(get_leaderboard(&conn, None, Some("bad-objective")).is_err());
+        assert!(get_leaderboard_with_mode(
+            &conn,
+            None,
+            Some("bad-objective"),
+            LEADERBOARD_MODE_EXPLORATORY
+        )
+        .is_err());
     }
 
     #[test]
@@ -709,12 +1234,370 @@ mod tests {
             params![now],
         )
         .unwrap();
-        let lb = get_leaderboard(&conn, Some(1), None).unwrap();
+        let lb =
+            get_leaderboard_with_mode(&conn, Some(1), None, LEADERBOARD_MODE_EXPLORATORY).unwrap();
         let m = &lb.models[0];
         assert_eq!(m.attempts, 1);
         assert_eq!(m.errors, 1);
         assert_eq!(m.pass_rate, 0.0);
         assert!(m.cost_per_pass.is_none());
+        assert!((m.provider_error_rate - 1.0).abs() < 1e-9);
         assert!(lb.recommendations.best_value.is_none());
+        // Default mode is exploratory for backward compatibility.
+        assert_eq!(lb.mode, "exploratory");
+        assert!(get_leaderboard_with_mode(&conn, Some(1), None, "bad-mode").is_err());
+    }
+
+    fn seed_benchmark(
+        conn: &Connection,
+        benchmark_id: i64,
+        task_ids: &[i64],
+        run_id: i64,
+        models_json: &str,
+        results: &[(i64, &str, &str, i64, f64)],
+    ) {
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO benchmarks (id,name,version,origin,created_at,updated_at)
+             VALUES (?1,?2,'1','synthetic',?3,?3)",
+            params![benchmark_id, format!("bench{benchmark_id}"), now],
+        )
+        .unwrap();
+        for task_id in task_ids {
+            conn.execute(
+                "INSERT INTO benchmark_tasks (id,benchmark_id,title,category,origin,prompt,verification_type,verification_spec_json,validation_status,created_at)
+                 VALUES (?1,?2,?3,'feature_dev','synthetic','p','exact_match','{}','validated',?4)",
+                params![task_id, benchmark_id, format!("task{task_id}"), now],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO arena_runs (id,benchmark_id,status,models_json,created_at)
+             VALUES (?1,?2,'completed',?3,?4)",
+            params![run_id, benchmark_id, models_json, now],
+        )
+        .unwrap();
+        for (idx, (task_id, model, status, latency, cost)) in results.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+                 VALUES (?1,?2,?3,?4,?5,'{}',?6,?7,?8)",
+                params![
+                    run_id,
+                    task_id,
+                    model,
+                    (idx as i64) + 1,
+                    status,
+                    latency,
+                    cost,
+                    format!("{now}-{idx}")
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn matched_mode_withholds_recommendations_for_unmatched_easy_vs_hard_models() {
+        let conn = test_db();
+        // easy-model passes only easy tasks; hard-model fails only hard tasks.
+        // The two models share no task, so any comparison is misleading.
+        seed_benchmark(
+            &conn,
+            2,
+            &[21, 22, 31, 32],
+            2,
+            r#"["easy-model","hard-model"]"#,
+            &[
+                (21, "easy-model", "passed", 100, 0.01),
+                (22, "easy-model", "passed", 100, 0.01),
+                (31, "hard-model", "failed", 900, 0.50),
+                (32, "hard-model", "failed", 900, 0.50),
+            ],
+        );
+        // Exploratory mode (historical behavior) would crown easy-model.
+        let exploratory = get_leaderboard_with_mode(&conn, Some(2), None, "exploratory").unwrap();
+        assert_eq!(exploratory.mode, "exploratory");
+        assert_eq!(
+            exploratory
+                .recommendations
+                .best_quality
+                .as_ref()
+                .unwrap()
+                .model,
+            "easy-model"
+        );
+        assert!(exploratory.matched_caveat.is_none());
+
+        // Matched mode withholds all recommendations with an explicit caveat.
+        let matched = get_leaderboard_with_mode(&conn, Some(2), None, "matched").unwrap();
+        assert_eq!(matched.mode, "matched");
+        assert!(matched.recommendations.best_quality.is_none());
+        assert!(matched.recommendations.best_value.is_none());
+        assert!(matched.recommendations.lowest_latency.is_none());
+        assert!(matched.recommendations.open_weight_best.is_none());
+        assert!(matched.recommendations.daily_driver.is_none());
+        assert!(matched.recommendations.escalation_model.is_none());
+        assert!(matched.selected_recommendation.is_none());
+        assert!(matched.escalation_simulation.is_none());
+        assert_eq!(matched.matched_tasks.as_deref().map(|v| v.len()), Some(0));
+        let caveat = matched.matched_caveat.as_deref().unwrap();
+        assert!(caveat.contains("share no matched tasks"), "{caveat}");
+        assert!(caveat.contains("easy-model"), "{caveat}");
+    }
+
+    #[test]
+    fn matched_mode_withholds_recommendations_when_only_one_model_has_results() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            4,
+            &[41, 42],
+            4,
+            r#"["solo-model"]"#,
+            &[
+                (41, "solo-model", "passed", 100, 0.01),
+                (42, "solo-model", "passed", 100, 0.01),
+            ],
+        );
+        let matched = get_leaderboard_with_mode(&conn, Some(4), None, "matched").unwrap();
+        assert!(matched.recommendations.best_quality.is_none());
+        let caveat = matched.matched_caveat.as_deref().unwrap();
+        assert!(caveat.contains("at least 2 compared models"), "{caveat}");
+    }
+
+    #[test]
+    fn matched_mode_escalation_simulation_computes_exact_cost_savings() {
+        let conn = test_db();
+        // Two shared matched tasks. cheap-model passes one, frontier-model
+        // passes both (plus one provider error that must not count as a test
+        // failure).
+        seed_benchmark(
+            &conn,
+            3,
+            &[41, 42],
+            3,
+            r#"["cheap-model","frontier-model"]"#,
+            &[
+                (41, "cheap-model", "passed", 100, 1.0),
+                (42, "cheap-model", "failed", 100, 1.0),
+                (41, "frontier-model", "error", 0, 0.0),
+                (41, "frontier-model", "passed", 500, 4.0),
+                (42, "frontier-model", "passed", 500, 4.0),
+            ],
+        );
+        let lb = get_leaderboard_with_mode(&conn, Some(3), None, "matched").unwrap();
+        assert_eq!(lb.mode, "matched");
+        assert!(lb.matched_caveat.is_none());
+        assert_eq!(lb.matched_tasks.as_deref(), Some([41i64, 42i64].as_slice()));
+
+        let sim = lb.escalation_simulation.as_ref().unwrap();
+        assert_eq!(sim.always_frontier_model, "frontier-model");
+        assert!((sim.always_frontier_pass_rate - 1.0).abs() < 1e-9);
+        assert!((sim.always_frontier_cost_usd - 8.0).abs() < 1e-9);
+        assert_eq!(sim.daily_driver_model, "cheap-model");
+        assert_eq!(sim.escalation_model, "frontier-model");
+        // Driver runs both tasks ($2.00), escalates only the task it failed
+        // ($4.00) -> $6.00 total and a 25% cost reduction at 100% pass rate.
+        assert!((sim.simulated_pass_rate - 1.0).abs() < 1e-9);
+        assert!((sim.simulated_cost_usd - 6.0).abs() < 1e-9);
+        assert!((sim.estimated_cost_reduction_pct - 25.0).abs() < 1e-9);
+        assert_eq!(sim.matched_tasks, vec![41, 42]);
+
+        // Matched recommendations come from the intersection only; the
+        // frontier provider error is excluded from its test-failure count.
+        assert_eq!(
+            lb.recommendations.best_quality.as_ref().unwrap().model,
+            "frontier-model"
+        );
+        assert!(lb
+            .recommendations
+            .best_quality
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("100.0%"));
+        assert_eq!(
+            lb.recommendations.daily_driver.as_ref().unwrap().model,
+            "cheap-model"
+        );
+        assert_eq!(
+            lb.recommendations.escalation_model.as_ref().unwrap().model,
+            "frontier-model"
+        );
+        // Provider error rate is reported separately (1 error of 3 attempts).
+        let frontier = lb
+            .models
+            .iter()
+            .find(|m| m.model == "frontier-model")
+            .unwrap();
+        assert!((frontier.provider_error_rate - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(frontier.tasks_evaluated, 2);
+        assert_eq!(frontier.attempts, 2);
+        assert!(sim.note.contains("not live routed inference"));
+        assert!(lb.notes.iter().any(|n| n.contains(
+            "Retrospective hypothetical simulation on matched tasks; not live routed inference."
+        )));
+    }
+
+    #[test]
+    fn matched_mode_excludes_incomplete_and_draft_task_runs() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            5,
+            &[51, 52],
+            5,
+            r#"["model-a","model-b"]"#,
+            &[
+                (51, "model-a", "passed", 100, 0.1),
+                (52, "model-a", "passed", 100, 0.1),
+                (51, "model-b", "failed", 200, 0.2),
+                (52, "model-b", "passed", 200, 0.2),
+            ],
+        );
+        let now = now_rfc3339();
+        // Incomplete/cancelled run with skewed results must not enter matched mode.
+        conn.execute(
+            "INSERT INTO arena_runs (id,benchmark_id,status,models_json,created_at)
+             VALUES (6,5,'running','[\"model-a\",\"model-b\"]',?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+             VALUES (6,51,'model-a',2,'failed','{}',9999,99.0,?1)",
+            params![now],
+        )
+        .unwrap();
+        // Completed run over a draft task must also be excluded from matched mode.
+        conn.execute(
+            "INSERT INTO benchmark_tasks (id,benchmark_id,title,category,origin,prompt,verification_type,verification_spec_json,validation_status,created_at)
+             VALUES (53,5,'draft-task','feature_dev','synthetic','p','exact_match','{}','draft',?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_runs (id,benchmark_id,status,models_json,created_at)
+             VALUES (7,5,'completed','[\"model-a\",\"model-b\"]',?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+             VALUES (7,53,'model-a',1,'passed','{}',100,99.0,?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+             VALUES (7,53,'model-b',1,'failed','{}',100,99.0,?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let matched = get_leaderboard_with_mode(&conn, Some(5), None, "matched").unwrap();
+        assert_eq!(
+            matched.matched_tasks.as_deref(),
+            Some([51i64, 52i64].as_slice())
+        );
+        let model_a = matched
+            .models
+            .iter()
+            .find(|m| m.model == "model-a")
+            .unwrap();
+        assert_eq!(model_a.attempts, 2);
+        assert_eq!(model_a.passed, 2);
+        assert_eq!(model_a.tasks_evaluated, 2);
+        assert!((model_a.total_cost_usd - 0.2).abs() < 1e-9);
+        let model_b = matched
+            .models
+            .iter()
+            .find(|m| m.model == "model-b")
+            .unwrap();
+        assert_eq!(model_b.attempts, 2);
+        assert_eq!(model_b.passed, 1);
+        assert_eq!(model_b.tasks_evaluated, 2);
+        assert!((model_b.total_cost_usd - 0.4).abs() < 1e-9);
+
+        // Exploratory mode keeps unrestricted historical results.
+        let exploratory = get_leaderboard_with_mode(&conn, Some(5), None, "exploratory").unwrap();
+        let exploratory_a = exploratory
+            .models
+            .iter()
+            .find(|m| m.model == "model-a")
+            .unwrap();
+        assert_eq!(exploratory_a.attempts, 4);
+        assert!(exploratory_a.total_cost_usd > model_a.total_cost_usd);
+    }
+
+    #[test]
+    fn matched_mode_displayed_models_match_exact_intersection_rows() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            6,
+            &[61, 62, 63],
+            8,
+            r#"["model-a","model-b"]"#,
+            &[
+                (61, "model-a", "passed", 100, 0.1),
+                (62, "model-a", "passed", 100, 0.1),
+                (61, "model-b", "passed", 200, 0.2),
+                (62, "model-b", "failed", 200, 0.2),
+                (63, "model-b", "passed", 200, 0.2),
+            ],
+        );
+        let lb = get_leaderboard_with_mode(&conn, Some(6), None, "matched").unwrap();
+        assert_eq!(lb.matched_tasks.as_deref(), Some([61i64, 62i64].as_slice()));
+        let model_a = lb.models.iter().find(|m| m.model == "model-a").unwrap();
+        assert_eq!(model_a.attempts, 2);
+        assert_eq!(model_a.passed, 2);
+        assert_eq!(model_a.tasks_evaluated, 2);
+        assert!((model_a.pass_rate - 1.0).abs() < 1e-9);
+        assert!((model_a.total_cost_usd - 0.2).abs() < 1e-9);
+        let model_b = lb.models.iter().find(|m| m.model == "model-b").unwrap();
+        assert_eq!(model_b.attempts, 2);
+        assert_eq!(model_b.passed, 1);
+        assert_eq!(model_b.failed, 1);
+        assert_eq!(model_b.tasks_evaluated, 2);
+        assert!((model_b.pass_rate - 0.5).abs() < 1e-9);
+        assert!((model_b.total_cost_usd - 0.4).abs() < 1e-9);
+        assert_eq!(
+            lb.recommendations.best_quality.as_ref().unwrap().model,
+            "model-a"
+        );
+        assert_eq!(
+            lb.recommendations.best_quality.as_ref().unwrap().pass_rate,
+            model_a.pass_rate
+        );
+    }
+
+    #[test]
+    fn matched_mode_escalation_requires_strict_task_pass_not_any_pass() {
+        let conn = test_db();
+        let mut results: Vec<(i64, &str, &str, i64, f64)> = Vec::new();
+        results.push((71, "cheap-model", "passed", 100, 0.1));
+        for _ in 0..9 {
+            results.push((71, "cheap-model", "failed", 100, 0.1));
+        }
+        results.push((71, "frontier-model", "failed", 500, 1.0));
+        seed_benchmark(
+            &conn,
+            7,
+            &[71],
+            9,
+            r#"["cheap-model","frontier-model"]"#,
+            &results,
+        );
+        let lb = get_leaderboard_with_mode(&conn, Some(7), None, "matched").unwrap();
+        let cheap = lb.models.iter().find(|m| m.model == "cheap-model").unwrap();
+        assert_eq!(cheap.attempts, 10);
+        assert_eq!(cheap.passed, 1);
+        assert!((cheap.pass_rate - 0.1).abs() < 1e-9);
+        let sim = lb.escalation_simulation.as_ref().unwrap();
+        // 1 pass in 10 attempts is not a reliable task pass; the simulation must
+        // not treat cheap-model as having passed the task.
+        assert!((sim.always_frontier_pass_rate - 0.0).abs() < 1e-9);
+        assert!((sim.simulated_pass_rate - 0.0).abs() < 1e-9);
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,6 +44,7 @@ pub struct ChecklistSubject {
     pub fail_to_pass: i64,
     pub project_manifests: Vec<String>,
     pub verifier_path: Option<String>,
+    pub fail_to_pass_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,38 @@ pub fn probe_starting_commit(repo: &Path, started_at: Option<&str>) -> Option<St
     } else {
         None
     }
+}
+
+/// Cache for `git log --before` starting-commit probes, keyed by
+/// `(repo_path, started_at_day)` so multiple sessions in the same repository
+/// on the same UTC day share one subprocess spawn.
+pub type StartingCommitCache = HashMap<(String, String), Option<String>>;
+
+fn started_at_day(started_at: &str) -> String {
+    let trimmed = started_at.trim();
+    if trimmed.chars().count() > 10 {
+        trimmed.chars().take(10).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Deduplicating wrapper around [`probe_starting_commit`]. Probes are keyed by
+/// `(repo_path, started_at_day)`; a cached `None` is also reused so missing
+/// commits do not trigger repeated `git log` spawns.
+pub fn probe_starting_commit_cached(
+    repo: &Path,
+    started_at: Option<&str>,
+    cache: &mut StartingCommitCache,
+) -> Option<String> {
+    let started = started_at.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = (repo.display().to_string(), started_at_day(started));
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let probe = probe_starting_commit(repo, Some(started));
+    cache.insert(key, probe.clone());
+    probe
 }
 
 /// Read-only probe: verify that a commit object exists in the repository.
@@ -271,6 +305,40 @@ pub fn detect_language(
         .map(|(lang, _)| lang.to_string())
 }
 
+/// Evaluate a readiness checklist, reusing cached `git log --before` probes
+/// across subjects. The cache key is `(repo_path, started_at_day)`, so N
+/// sessions in one repository on one day trigger at most one git probe.
+pub fn evaluate_with_probe_cache(
+    subject: &ChecklistSubject,
+    probe_cache: &mut StartingCommitCache,
+) -> ChecklistEvaluation {
+    let repo_path: Option<PathBuf> = subject
+        .repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let repo_ref = repo_path.as_deref();
+    let repo_exists = repo_ref.map(|p| p.exists()).unwrap_or(false);
+    let git_repo = repo_ref.map(is_git_repo).unwrap_or(false);
+    let suggested_base_commit = if git_repo {
+        probe_starting_commit_cached(
+            repo_ref.unwrap_or_else(|| Path::new("")),
+            subject.started_at.as_deref(),
+            probe_cache,
+        )
+    } else {
+        None
+    };
+    evaluate_checklist(
+        subject,
+        repo_ref,
+        repo_exists,
+        git_repo,
+        suggested_base_commit,
+    )
+}
+
 pub fn evaluate(subject: &ChecklistSubject) -> ChecklistEvaluation {
     let repo_path: Option<PathBuf> = subject
         .repo_path
@@ -289,7 +357,22 @@ pub fn evaluate(subject: &ChecklistSubject) -> ChecklistEvaluation {
     } else {
         None
     };
+    evaluate_checklist(
+        subject,
+        repo_ref,
+        repo_exists,
+        git_repo,
+        suggested_base_commit,
+    )
+}
 
+fn evaluate_checklist(
+    subject: &ChecklistSubject,
+    repo_ref: Option<&Path>,
+    repo_exists: bool,
+    git_repo: bool,
+    suggested_base_commit: Option<String>,
+) -> ChecklistEvaluation {
     let mut items = Vec::with_capacity(7);
 
     // 1. developer_objective
@@ -560,13 +643,23 @@ pub fn evaluate(subject: &ChecklistSubject) -> ChecklistEvaluation {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let verifier_item = if status == "verified" {
+    let verifier_item = if status == "verified" || subject.fail_to_pass_verified {
         ChecklistItem::new(
             "independent_verifier",
             "Independent verifier",
             ChecklistStatus::Available,
-            "Environment is marked verified.",
-            subject.verifier_path.clone().into_iter().collect(),
+            if subject.fail_to_pass_verified {
+                "Fail-before / pass-after execution proof verified in an isolated worktree."
+                    .to_string()
+            } else {
+                "Environment is marked verified.".to_string()
+            },
+            subject
+                .verifier_path
+                .clone()
+                .into_iter()
+                .chain(verifier_cmd.map(|s| s.to_string()))
+                .collect(),
         )
     } else if let Some(cmd) = verifier_cmd {
         ChecklistItem::new(
@@ -720,6 +813,7 @@ mod tests {
             fail_to_pass: 1,
             project_manifests: vec!["Cargo.toml".to_string()],
             verifier_path: None,
+            fail_to_pass_verified: false,
         };
         let eval = evaluate(&subject);
         let get = |key: &str| eval.items.iter().find(|i| i.key == key).unwrap();
@@ -751,6 +845,36 @@ mod tests {
             eval.summary.suggested_base_commit.as_deref(),
             Some(first.as_str())
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_commit_probe_cache_dedupes_by_repo_and_day() {
+        let dir = temp_dir("probe_cache");
+        run_git(&dir, &["init", "-q"]);
+        run_git(&dir, &["config", "user.email", "fixture@example.test"]);
+        run_git(&dir, &["config", "user.name", "Fixture"]);
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "Cargo.toml"]);
+        let first = commit_with_date(&dir, "before session", "2026-01-01T10:00:00Z");
+        let _second = commit_with_date(&dir, "after session", "2026-01-05T10:00:00Z");
+
+        let mut cache = StartingCommitCache::new();
+        let morning = probe_starting_commit_cached(&dir, Some("2026-01-03T08:00:00Z"), &mut cache);
+        assert_eq!(morning.as_deref(), Some(first.as_str()));
+        assert_eq!(cache.len(), 1);
+        // Same repo and same day: served from cache, no new entry.
+        let evening = probe_starting_commit_cached(&dir, Some("2026-01-03T23:59:59Z"), &mut cache);
+        assert_eq!(evening, morning);
+        assert_eq!(cache.len(), 1);
+        // Different day: one new probe.
+        let next_day = probe_starting_commit_cached(&dir, Some("2026-01-04T00:00:00Z"), &mut cache);
+        assert_eq!(next_day.as_deref(), Some(first.as_str()));
+        assert_eq!(cache.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

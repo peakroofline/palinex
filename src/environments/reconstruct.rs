@@ -110,6 +110,7 @@ fn subject_from_record(record: &EnvironmentRecord) -> ChecklistSubject {
         fail_to_pass: spec_i64(&spec, "fail_to_pass"),
         project_manifests,
         verifier_path: record.verifier_path.clone(),
+        fail_to_pass_verified: record.fail_to_pass_verified,
     }
 }
 
@@ -163,6 +164,11 @@ pub fn update_environment(
     let status = match &request.status {
         Some(raw) => {
             let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("verified") {
+                return Err(anyhow!(
+                    "verified status can only be granted by fail-to-pass execution verification"
+                ));
+            }
             if !valid_status(trimmed) {
                 return Err(anyhow!(
                     "invalid status '{}'; expected candidate, draft, ready, verified or failed",
@@ -173,6 +179,32 @@ pub fn update_environment(
         }
         None => existing.status.clone(),
     };
+    let base_commit_changed = base_commit != existing.base_commit;
+    let verify_cmd_changed = verify_cmd != existing.verify_cmd;
+    let verification_invalidated = base_commit_changed || verify_cmd_changed;
+    // Stale verification must never survive an edit to base_commit or verify_cmd.
+    let (status, fail_to_pass_verified, last_verified_at) = if verification_invalidated {
+        let downgraded_status = if status.eq_ignore_ascii_case("verified") {
+            if base_commit.is_some() && verify_cmd.is_some() {
+                "ready".to_string()
+            } else {
+                "candidate".to_string()
+            }
+        } else {
+            status
+        };
+        (downgraded_status, 0i64, None::<String>)
+    } else {
+        (
+            status,
+            if existing.fail_to_pass_verified {
+                1i64
+            } else {
+                0i64
+            },
+            existing.last_verified_at.clone(),
+        )
+    };
     let spec_json = match &request.spec_json {
         Some(serde_json::Value::String(raw)) => Some(raw.clone()),
         Some(value) => Some(serde_json::to_string(value)?),
@@ -180,13 +212,16 @@ pub fn update_environment(
     };
     conn.execute(
         "UPDATE environments
-         SET base_commit = ?1, verify_cmd = ?2, status = ?3, spec_json = ?4, updated_at = ?5
-         WHERE id = ?6",
+         SET base_commit = ?1, verify_cmd = ?2, status = ?3, spec_json = ?4,
+             fail_to_pass_verified = ?5, last_verified_at = ?6, updated_at = ?7
+         WHERE id = ?8",
         params![
             base_commit,
             verify_cmd,
             status,
             spec_json,
+            fail_to_pass_verified,
+            last_verified_at,
             now_rfc3339(),
             id
         ],
@@ -303,16 +338,29 @@ pub fn run_preflight(
     };
     let verify_cmd_configured = verify_cmd.is_some();
     let ready = repo_available && commit_valid && verify_cmd_configured;
+    // Pre-flight edits to base_commit or verify_cmd invalidate any prior
+    // fail-to-pass verification so stale verification can never survive edits.
+    let base_commit_changed = base_commit != existing.base_commit;
+    let verify_cmd_changed = verify_cmd != existing.verify_cmd;
+    let verification_invalidated = base_commit_changed || verify_cmd_changed;
     conn.execute(
         "UPDATE environments
-         SET base_commit = ?1, verify_cmd = ?2, docker_available = ?3, updated_at = ?4
+         SET base_commit = ?1, verify_cmd = ?2, docker_available = ?3,
+             fail_to_pass_verified = CASE WHEN ?6 THEN 0 ELSE fail_to_pass_verified END,
+             last_verified_at = CASE WHEN ?6 THEN NULL ELSE last_verified_at END,
+             status = CASE
+                 WHEN ?6 AND status = 'verified' AND ?1 IS NOT NULL AND ?2 IS NOT NULL THEN 'ready'
+                 WHEN ?6 AND status = 'verified' THEN 'candidate'
+                 ELSE status END,
+             updated_at = ?4
          WHERE id = ?5",
         params![
             base_commit,
             verify_cmd,
             if docker_available { 1 } else { 0 },
             now_rfc3339(),
-            id
+            id,
+            if verification_invalidated { 1 } else { 0 }
         ],
     )?;
     let _ = refresh_checklist(conn, id)?;
@@ -508,6 +556,7 @@ mod tests {
             .unwrap();
         conn.execute_batch(include_str!("../../migrations/008_environments_lab.sql"))
             .unwrap();
+        crate::database::ensure_environment_execution_columns(&conn).unwrap();
         conn
     }
 
@@ -728,6 +777,219 @@ mod tests {
                 .unwrap_or(0)
                 > 0
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_verified_status_is_rejected() {
+        let dir = temp_dir("verified_reject");
+        run_git(&dir, &["init", "-q"]);
+        run_git(&dir, &["config", "user.email", "fixture@example.test"]);
+        run_git(&dir, &["config", "user.name", "Fixture"]);
+        let _before = commit_with_date(
+            &dir,
+            "Cargo.toml",
+            "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n",
+            "before",
+            "2026-01-01T10:00:00Z",
+        );
+        let _after = commit_with_date(
+            &dir,
+            "src/lib.rs",
+            "pub fn x() {}\n",
+            "after",
+            "2026-01-05T10:00:00Z",
+        );
+        let conn = test_db();
+        let (id, _base) =
+            seed_environment(&conn, &dir, "Add parser test and fix failing cargo test.");
+
+        // Manual PATCH with status=verified must be rejected outright.
+        for raw in ["verified", "Verified", " VERIFIED "] {
+            let err = update_environment(
+                &conn,
+                id,
+                &UpdateEnvironmentRequest {
+                    base_commit: None,
+                    verify_cmd: None,
+                    status: Some(raw.to_string()),
+                    spec_json: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "verified status can only be granted by fail-to-pass execution verification"
+                ),
+                "unexpected error: {err}"
+            );
+        }
+
+        // No change may be applied when the request is rejected.
+        let record = get_environment(&conn, id).unwrap().unwrap();
+        assert_ne!(record.status, "verified");
+        assert!(!record.fail_to_pass_verified);
+        assert!(record.last_verified_at.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_base_commit_or_verify_cmd_invalidates_prior_verification() {
+        let dir = temp_dir("verified_invalidate");
+        run_git(&dir, &["init", "-q"]);
+        run_git(&dir, &["config", "user.email", "fixture@example.test"]);
+        run_git(&dir, &["config", "user.name", "Fixture"]);
+        let before = commit_with_date(
+            &dir,
+            "Cargo.toml",
+            "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n",
+            "before",
+            "2026-01-01T10:00:00Z",
+        );
+        let after = commit_with_date(
+            &dir,
+            "src/lib.rs",
+            "pub fn x() {}\n",
+            "after",
+            "2026-01-05T10:00:00Z",
+        );
+        let conn = test_db();
+        let (id, base) =
+            seed_environment(&conn, &dir, "Add parser test and fix failing cargo test.");
+        assert_eq!(base, before);
+
+        // Configure verify_cmd first (this changes verify_cmd, but nothing is
+        // verified yet, so nothing needs downgrading).
+        update_environment(
+            &conn,
+            id,
+            &UpdateEnvironmentRequest {
+                base_commit: Some(before.clone()),
+                verify_cmd: Some("cargo test".to_string()),
+                status: None,
+                spec_json: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Simulate a successful fail-to-pass verification (as verify gate does).
+        conn.execute(
+            "UPDATE environments
+             SET status = 'verified', fail_to_pass_verified = 1, last_verified_at = '2026-01-06T00:00:00Z'
+             WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+
+        // A no-op PATCH must keep the verification intact.
+        let untouched = update_environment(
+            &conn,
+            id,
+            &UpdateEnvironmentRequest {
+                base_commit: Some(before.clone()),
+                verify_cmd: Some("cargo test".to_string()),
+                status: None,
+                spec_json: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(untouched.status, "verified");
+        assert!(untouched.fail_to_pass_verified);
+        assert_eq!(
+            untouched.last_verified_at.as_deref(),
+            Some("2026-01-06T00:00:00Z")
+        );
+
+        // Changing base_commit invalidates the verification and downgrades status.
+        let base_changed = update_environment(
+            &conn,
+            id,
+            &UpdateEnvironmentRequest {
+                base_commit: Some(after.clone()),
+                verify_cmd: None,
+                status: None,
+                spec_json: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(base_changed.base_commit.as_deref(), Some(after.as_str()));
+        assert!(
+            !base_changed.fail_to_pass_verified,
+            "base_commit edit must reset fail_to_pass_verified"
+        );
+        assert!(
+            base_changed.last_verified_at.is_none(),
+            "base_commit edit must clear last_verified_at"
+        );
+        assert_ne!(base_changed.status, "verified");
+        assert_eq!(
+            base_changed.status, "ready",
+            "both base_commit and verify_cmd are set, so downgrade to ready"
+        );
+
+        // Re-verify, then change verify_cmd: verification must be invalidated again.
+        conn.execute(
+            "UPDATE environments
+             SET status = 'verified', fail_to_pass_verified = 1, last_verified_at = '2026-01-07T00:00:00Z'
+             WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let verify_changed = update_environment(
+            &conn,
+            id,
+            &UpdateEnvironmentRequest {
+                base_commit: None,
+                verify_cmd: Some("cargo test --all".to_string()),
+                status: None,
+                spec_json: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !verify_changed.fail_to_pass_verified,
+            "verify_cmd edit must reset fail_to_pass_verified"
+        );
+        assert!(
+            verify_changed.last_verified_at.is_none(),
+            "verify_cmd edit must clear last_verified_at"
+        );
+        assert_eq!(verify_changed.status, "ready");
+        assert_eq!(
+            verify_changed.verify_cmd.as_deref(),
+            Some("cargo test --all")
+        );
+
+        // Pre-flight edits invalidate too: change base_commit back via preflight.
+        conn.execute(
+            "UPDATE environments
+             SET status = 'verified', fail_to_pass_verified = 1, last_verified_at = '2026-01-08T00:00:00Z'
+             WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let preflight = run_preflight(
+            &conn,
+            id,
+            &PreflightRequest {
+                base_commit: Some(before.clone()),
+                verify_cmd: Some("cargo test".to_string()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(preflight.commit_valid);
+        let invalidated = get_environment(&conn, id).unwrap().unwrap();
+        assert!(
+            !invalidated.fail_to_pass_verified,
+            "preflight base_commit edit must reset fail_to_pass_verified"
+        );
+        assert!(invalidated.last_verified_at.is_none());
+        assert_ne!(invalidated.status, "verified");
         let _ = fs::remove_dir_all(&dir);
     }
 }

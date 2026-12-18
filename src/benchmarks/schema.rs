@@ -18,6 +18,7 @@ pub const VALID_VERIFICATION_TYPES: &[&str] = &[
     "numeric_tolerance",
     "text_transform",
     "regex_match",
+    "git_patch_test",
 ];
 
 pub fn now_rfc3339() -> String {
@@ -66,6 +67,8 @@ pub struct Benchmark {
     pub created_at: String,
     pub updated_at: String,
     pub task_count: i64,
+    #[serde(default)]
+    pub has_executable_tasks: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +284,14 @@ pub struct StartContextAbRequest {
     pub max_output_tokens: Option<i64>,
     #[serde(default)]
     pub spend_limit_usd: Option<f64>,
+    #[serde(default)]
+    pub allow_local_exec: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ValidateBenchmarkRequest {
+    pub run_execution_check: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

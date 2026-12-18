@@ -1,4 +1,5 @@
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
@@ -8,6 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::activity;
 use crate::adapters::{recompute_project_attributions, run_full_scan};
 use crate::analytics;
 use crate::assets::serve_static;
@@ -18,7 +20,7 @@ use crate::date_range::DateRange;
 use crate::discovery;
 use crate::environments;
 use crate::evolution;
-use crate::inference::FireworksClient;
+use crate::inference::{CancellationToken, FireworksClient};
 use crate::insights;
 use crate::opportunities;
 use crate::optimizer;
@@ -27,12 +29,62 @@ use crate::provenance;
 use crate::quality;
 use crate::semantic;
 use crate::semantic_dev;
+use crate::workload;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub fireworks: FireworksClient,
     pub config: AppConfig,
+}
+
+/// Run a heavy read-only analytics query on a dedicated read-only WAL
+/// connection inside a blocking thread. This keeps slow analytics scans from
+/// holding `state.db.conn` and blocking `/api/status`, `/api/overview` or
+/// `/api/sessions`. Falls back to the shared connection for non-file databases
+/// such as `:memory:` test databases.
+pub(crate) async fn run_read_only<T, F>(db: Database, query: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
+{
+    let joined = tokio::task::spawn_blocking(move || {
+        // A read-only WAL connection requires a real database file. Opening
+        // `:memory:` read-only would create a second, empty in-memory
+        // database, so non-file databases (tests) use the shared connection.
+        if db.path.as_os_str() != ":memory:" && db.path.is_file() {
+            if let Ok(conn) = db.read_conn() {
+                return query(&conn);
+            }
+        }
+        let conn = db.conn.lock().unwrap();
+        query(&conn)
+    })
+    .await
+    .map_err(|e| format!("read task failed: {e}"))?;
+    joined.map_err(|e| e.to_string())
+}
+
+/// Run a query that may persist cache rows on a dedicated read-write WAL
+/// connection inside a blocking thread. Falls back to the shared connection
+/// for non-file databases such as `:memory:` test databases.
+pub(crate) async fn run_concurrent_rw<T, F>(db: Database, query: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
+{
+    let joined = tokio::task::spawn_blocking(move || {
+        if db.path.as_os_str() != ":memory:" && db.path.is_file() {
+            if let Ok(conn) = db.concurrent_rw_conn() {
+                return query(&conn);
+            }
+        }
+        let conn = db.conn.lock().unwrap();
+        query(&conn)
+    })
+    .await
+    .map_err(|e| format!("rw task failed: {e}"))?;
+    joined.map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +167,28 @@ pub struct SearchQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WorkloadQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RefineWorkloadRequest {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActivityQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub project_id: Option<i64>,
+    pub cap_secs: Option<i64>,
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/status", get(api_status))
@@ -142,6 +216,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/telemetry/integrity", get(api_telemetry_integrity))
         .route("/api/telemetry/recompute", post(api_telemetry_recompute))
         .route("/api/scan", post(api_scan))
+        .route("/api/workload/fingerprint", get(api_workload_fingerprint))
+        .route("/api/workload/refine", post(api_workload_refine))
+        .route("/api/analytics/activity", get(api_analytics_activity))
         .merge(optimizer::api::routes())
         .merge(benchmarks::api::routes())
         .merge(environments::api::routes())
@@ -248,17 +325,20 @@ async fn api_evolution(
     State(state): State<Arc<AppState>>,
     Query(q): Query<EvolutionQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
-    match evolution::get_evolution(
-        &conn,
-        &range,
-        q.metric.as_deref(),
-        q.breakdown.as_deref(),
-        q.granularity.as_deref(),
-    ) {
+    match run_read_only(state.db.clone(), move |conn| {
+        evolution::get_evolution(
+            conn,
+            &range,
+            q.metric.as_deref(),
+            q.breakdown.as_deref(),
+            q.granularity.as_deref(),
+        )
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -266,16 +346,19 @@ async fn api_insights(
     State(state): State<Arc<AppState>>,
     Query(q): Query<InsightsQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
     let filter = insights::InsightFilter {
         category: q.category.clone(),
         project_id: q.project_id,
         source: q.source.clone(),
     };
-    match insights::get_insights(&conn, &range, &filter) {
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        insights::get_insights(conn, &range, &filter)
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -319,15 +402,18 @@ async fn api_opportunities(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OpportunitiesQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
     let filter = opportunities::OpportunityFilter {
         project_id: q.project_id,
         source: q.source.clone(),
     };
-    match opportunities::get_opportunities(&conn, &range, &filter) {
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        opportunities::get_opportunities(conn, &range, &filter)
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -468,6 +554,104 @@ async fn api_telemetry_recompute(State(state): State<Arc<AppState>>) -> impl Int
     }
 }
 
+async fn api_workload_fingerprint(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WorkloadQuery>,
+) -> impl IntoResponse {
+    match run_read_only(state.db.clone(), move |conn| {
+        workload::compute_workload_fingerprint(conn, q.from.as_deref(), q.to.as_deref())
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_workload_refine(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
+    let req: RefineWorkloadRequest = if body.is_empty() {
+        RefineWorkloadRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("invalid refine request JSON: {err}")
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    if !state.fireworks.semantic_ready() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required)"
+            })),
+        )
+            .into_response();
+    }
+    let model = match state.fireworks.config.model_or_err() {
+        Ok(model) => model.to_string(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let cancel = CancellationToken::new();
+    match workload::refine_workload_fingerprint(
+        state.db.conn.clone(),
+        &state.fireworks,
+        &model,
+        req.from.as_deref(),
+        req.to.as_deref(),
+        &cancel,
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_analytics_activity(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ActivityQuery>,
+) -> impl IntoResponse {
+    match run_read_only(state.db.clone(), move |conn| {
+        activity::compute_activity_metrics(
+            conn,
+            q.from.as_deref(),
+            q.to.as_deref(),
+            q.project_id,
+            q.cap_secs,
+        )
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut conn = state.db.conn.lock().unwrap();
     match run_full_scan(&mut conn, &state.config) {
@@ -476,5 +660,139 @@ async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             (StatusCode::OK, Json(summary)).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_read_only_uses_read_only_wal_connection_for_file_dbs() {
+        let path =
+            std::env::temp_dir().join(format!("palinex_readonly_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+        let db = Database::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects (name, root_path, created_at, updated_at)
+                 VALUES ('readonly-probe','/tmp/ro','2026-01-01','2026-01-01')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Reads see committed data through the dedicated read-only connection.
+        let count: i64 = run_read_only(db.clone(), |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM projects WHERE name = 'readonly-probe'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+
+        // Writes must be rejected: the connection is genuinely read-only.
+        let write_result: Result<(), String> = run_read_only(db, |conn| {
+            conn.execute(
+                "INSERT INTO projects (name, root_path, created_at, updated_at)
+                 VALUES ('must-fail','/tmp/bad','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await;
+        assert!(
+            write_result.is_err(),
+            "write on read-only connection must fail"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn run_concurrent_rw_persists_insight_and_opportunity_caches_for_file_dbs() {
+        let path =
+            std::env::temp_dir().join(format!("palinex_rw_cache_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+        let db = Database::open(&path).unwrap();
+        let range = DateRange::resolve(None, None, None);
+
+        // `/api/insights` runs on a dedicated read-write WAL connection and
+        // must persist its cache rows instead of failing with
+        // "attempt to write a readonly database".
+        let findings: Vec<_> = run_concurrent_rw(db.clone(), {
+            let range = range.clone();
+            move |conn| insights::get_insights(conn, &range, &insights::InsightFilter::default())
+        })
+        .await
+        .unwrap();
+        assert!(findings.is_empty(), "empty db must yield zero findings");
+
+        // `/api/opportunities` must succeed the same way.
+        let opportunities = run_concurrent_rw(db.clone(), {
+            let range = range.clone();
+            move |conn| {
+                opportunities::get_opportunities(
+                    conn,
+                    &range,
+                    &opportunities::OpportunityFilter {
+                        project_id: None,
+                        source: None,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            opportunities.opportunities.is_empty(),
+            "empty db must yield zero opportunities"
+        );
+
+        // The cache rows were written through the dedicated connection and
+        // must be visible to a fresh read-only connection.
+        let check = db.read_conn().unwrap();
+        let insight_cache: i64 = check
+            .query_row("SELECT COUNT(*) FROM insight_cache_entries", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            insight_cache >= 1,
+            "expected persisted insight cache rows, got {insight_cache}"
+        );
+        let opportunity_cache: i64 = check
+            .query_row("SELECT COUNT(*) FROM opportunity_cache_entries", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            opportunity_cache >= 1,
+            "expected persisted opportunity cache rows, got {opportunity_cache}"
+        );
+
+        // A second pass must hit the persisted caches and still succeed.
+        let _again: Vec<_> = run_concurrent_rw(db.clone(), {
+            let range = range.clone();
+            move |conn| insights::get_insights(conn, &range, &insights::InsightFilter::default())
+        })
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

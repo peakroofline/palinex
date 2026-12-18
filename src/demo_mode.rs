@@ -11,7 +11,11 @@
 //! - 1 pre-generated `generated_artifacts` draft (`AGENTS.md` for `acme-api`)
 //! - 2 validated benchmarks (3 NL-synthetic Python/JSON tasks + 2 session-derived
 //!   Rust tasks)
-//! - 1 completed 3-model `arena_runs` + 9 `arena_results` rows
+//! - 1 personalized parametric benchmark (6 validated tasks generated from the
+//!   deterministic template catalog, each with oracle + mutant checks)
+//! - 2 completed 3-model `arena_runs` + 27 `arena_results` rows; the
+//!   personalized run uses complementary pass/fail patterns so the Matched
+//!   Leaderboard and Escalation Policy Simulator show real positive savings
 //! - 2 `environments` rows (`ready` and `candidate`)
 //!
 //! Integration note: add `mod demo_mode;` in `src/main.rs` and call
@@ -23,6 +27,9 @@ use rusqlite::{params, Connection, Transaction};
 use serde_json::json;
 
 use crate::adapters::ParsedEvent;
+use crate::benchmarks::templates::{
+    instantiate_template, template_ids, template_spec, verify_template_instance, SeededRng,
+};
 use crate::benchmarks::verifiers::{validate_task_parts, verify};
 use crate::environments::discovery::CandidateSpec;
 use crate::environments::{
@@ -1096,7 +1103,7 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
          VALUES (?1, ?2, '1', 'synthetic', 'Python', ?3, ?3)",
         params![
             "Python & JSON Core Evaluation",
-            "Synthetic deterministic benchmark covering backoff math, billing JSON normalization, and cache-ratio calculation.",
+            "Synthetic deterministic benchmark covering backoff math, billing JSON normalization, and cache-ratio calculation. Seeded demo simulation data — not live inference.",
             now
         ],
     )?;
@@ -1336,6 +1343,272 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
     tx.execute(
         "UPDATE arena_runs SET estimated_cost_usd = ?1 WHERE id = ?2",
         params![total_arena_cost, run_id],
+    )?;
+
+    Ok(())
+}
+
+/// Seed a personalized parametric benchmark with 6 validated tasks generated
+/// from the deterministic template catalog (`templates.rs`), then a completed
+/// 3-model matched Arena run with complementary pass/fail patterns so the
+/// Matched Leaderboard and the Escalation Policy Simulator show real positive
+/// savings immediately in `--demo`.
+fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
+    const DEMO_SUITE_SEED: u64 = 42;
+    const DEMO_TASK_COUNT: usize = 6;
+    const DEMO_DIFFICULTIES: [&str; DEMO_TASK_COUNT] =
+        ["easy", "easy", "medium", "medium", "hard", "hard"];
+
+    // Deterministic suite selection: seeded shuffle over the 8-template catalog.
+    let mut template_ids = template_ids();
+    let mut rng = SeededRng::new(DEMO_SUITE_SEED);
+    rng.shuffle(&mut template_ids);
+    template_ids.truncate(DEMO_TASK_COUNT);
+    let summaries: Vec<String> = template_ids
+        .iter()
+        .map(|id| {
+            template_spec(id)
+                .map(|spec| spec.summary.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut realized_capability_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for id in &template_ids {
+        if let Some(spec) = template_spec(id) {
+            *realized_capability_counts
+                .entry(spec.capability.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+    let demo_manifest = json!({
+        "fingerprint_method": "deterministic",
+        "fingerprint_hash": crate::tasks::sha256_hex(&format!(
+            "demo_seeded|daily_driver|{}",
+            template_ids.join(",")
+        )),
+        "period": { "from": null, "to": null },
+        "suite_type": "daily_driver",
+        "requested_capability_weights": {},
+        "realized_capability_counts": realized_capability_counts,
+        "stress_params": {
+            "duplicate_boost": false,
+            "missing_field_boost": false,
+            "boundary_boost": false,
+            "falsy_boost": false
+        },
+        "evidence_summary": [
+            "Seeded demo simulation data — not live inference."
+        ],
+        "template_version": "1",
+        "seed": DEMO_SUITE_SEED,
+        "demo_seeded": true
+    });
+
+    tx.execute(
+        "INSERT INTO benchmarks (name, description, version, origin, language, created_at, updated_at)
+         VALUES (?1, ?2, '1', 'derived', 'JSON', ?3, ?3)",
+        params![
+            "Personalized daily driver suite",
+            format!(
+                "Deterministic personalized 'daily_driver' suite with {} validated parameterized tasks (seed {}). Covers: {}. Seeded demo simulation data — not live inference.\n\nGENERATION_MANIFEST_JSON:{}",
+                DEMO_TASK_COUNT,
+                DEMO_SUITE_SEED,
+                summaries.join("; "),
+                serde_json::to_string(&demo_manifest)?
+            ),
+            now
+        ],
+    )?;
+    let benchmark_id = tx.last_insert_rowid();
+
+    struct PersonalizedTaskRow {
+        task_id: i64,
+        verification_type: String,
+        verification_spec_json: String,
+        reference_solution: Option<String>,
+        mutant_output: String,
+    }
+
+    let mut task_rows: Vec<PersonalizedTaskRow> = Vec::with_capacity(DEMO_TASK_COUNT);
+    for (idx, template_id) in template_ids.iter().enumerate() {
+        let difficulty = DEMO_DIFFICULTIES[idx];
+        let seed = DEMO_SUITE_SEED
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(idx as u64);
+        let instance = instantiate_template(template_id, seed, difficulty)?;
+        let report = verify_template_instance(&instance)?;
+        if !report.reference_passed
+            || report.mutants_rejected != report.mutants_checked
+            || !report.task_validation_passed
+        {
+            return Err(anyhow!(
+                "demo personalized task '{}' failed the template verification gate",
+                instance.task.title
+            ));
+        }
+        let mut report_json = serde_json::to_value(&report)?;
+        if let Some(obj) = report_json.as_object_mut() {
+            obj.insert("passed".to_string(), json!(true));
+            obj.insert("validation_status".to_string(), json!("validated"));
+            obj.insert("distinct_templates".to_string(), json!(DEMO_TASK_COUNT));
+            obj.insert("suite_type".to_string(), json!("daily_driver"));
+            obj.insert("slot".to_string(), json!(idx));
+            obj.insert("family".to_string(), json!(instance.family));
+            obj.insert("capability".to_string(), json!(instance.capability));
+        }
+        let task = &instance.task;
+        let category = task
+            .category
+            .clone()
+            .unwrap_or_else(|| instance.capability.clone());
+        tx.execute(
+            "INSERT INTO benchmark_tasks (
+                benchmark_id, title, category, difficulty, origin, source_session_id,
+                prompt, starter_code, constraints_json, verification_type,
+                verification_spec_json, reference_solution, validation_status,
+                validation_report_json, created_at
+             ) VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8,?9,?10,?11,'validated',?12,?13)",
+            params![
+                benchmark_id,
+                task.title,
+                category,
+                difficulty,
+                task.origin.clone().unwrap_or_else(|| "derived".to_string()),
+                task.prompt,
+                task.starter_code,
+                task.constraints_json,
+                task.verification_type,
+                task.verification_spec_json,
+                task.reference_solution,
+                report_json.to_string(),
+                now
+            ],
+        )?;
+        let mutant_output = instance
+            .mutants
+            .first()
+            .map(|mutant| mutant.bad_output.clone())
+            .unwrap_or_default();
+        task_rows.push(PersonalizedTaskRow {
+            task_id: tx.last_insert_rowid(),
+            verification_type: task.verification_type.clone(),
+            verification_spec_json: task.verification_spec_json.clone(),
+            reference_solution: task.reference_solution.clone(),
+            mutant_output,
+        });
+    }
+
+    // Completed 3-model matched Arena run over the personalized suite:
+    // - deepseek-v3p1 (frontier): 6/6 passed, most expensive.
+    // - qwen3-coder (daily driver): 4/6 passed, cheapest.
+    // - llama-v3p3-70b: 2/6 passed, mid cost.
+    // The daily driver fails only tasks the frontier passes, so escalating the
+    // 2 failed tasks recovers a 6/6 simulated pass rate at a real cost saving.
+    let models_json = serde_json::to_string(&MODELS_ARENA)?;
+    tx.execute(
+        "INSERT INTO arena_runs (
+            benchmark_id, status, models_json, attempts_per_task, concurrency,
+            max_output_tokens, spend_limit_usd, total_requests, completed_requests,
+            estimated_cost_usd, started_at, finished_at, created_at
+         ) VALUES (?1, 'completed', ?2, 1, 3, 512, 1.0, 18, 18, 0.0, ?3, ?3, ?3)",
+        params![benchmark_id, models_json, now],
+    )?;
+    let run_id = tx.last_insert_rowid();
+
+    struct PersonalFixture {
+        task_idx: usize,
+        model: &'static str,
+        passed: bool,
+        input_tokens: i64,
+        output_tokens: i64,
+        latency_ms: i64,
+    }
+
+    let mut fixtures: Vec<PersonalFixture> =
+        Vec::with_capacity(DEMO_TASK_COUNT * MODELS_ARENA.len());
+    for task_idx in 0..DEMO_TASK_COUNT {
+        // Frontier passes everything.
+        fixtures.push(PersonalFixture {
+            task_idx,
+            model: MODELS_ARENA[0],
+            passed: true,
+            input_tokens: 3200,
+            output_tokens: 380,
+            latency_ms: 1420,
+        });
+        // Daily driver passes the first 4 tasks and fails the rest.
+        fixtures.push(PersonalFixture {
+            task_idx,
+            model: MODELS_ARENA[1],
+            passed: task_idx < 4,
+            input_tokens: 300,
+            output_tokens: 36,
+            latency_ms: 520,
+        });
+        // Third model passes only the first 2 tasks.
+        fixtures.push(PersonalFixture {
+            task_idx,
+            model: MODELS_ARENA[2],
+            passed: task_idx < 2,
+            input_tokens: 2000,
+            output_tokens: 190,
+            latency_ms: 380,
+        });
+    }
+
+    let mut total_cost = 0.0f64;
+    for fixture in fixtures {
+        let row = &task_rows[fixture.task_idx];
+        let response_text = if fixture.passed {
+            row.reference_solution.clone().unwrap_or_default()
+        } else {
+            row.mutant_output.clone()
+        };
+        let vspec: serde_json::Value = serde_json::from_str(&row.verification_spec_json)?;
+        let outcome = verify(
+            &row.verification_type,
+            &vspec,
+            row.reference_solution.as_deref(),
+            &response_text,
+        );
+        let status = if outcome.passed { "passed" } else { "failed" };
+        let verifier_output_json = serde_json::to_string(&outcome)?;
+        let cost = pricing::estimate_cost_usd(
+            fixture.model,
+            fixture.input_tokens,
+            fixture.output_tokens,
+            0,
+            0,
+        )
+        .cost_usd
+        .unwrap_or(0.0);
+        total_cost += cost;
+        tx.execute(
+            "INSERT INTO arena_results (
+                run_id, task_id, model, attempt, status, response_text,
+                verifier_output_json, input_tokens, output_tokens, latency_ms,
+                cost_usd, error_message, created_at
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
+            params![
+                run_id,
+                row.task_id,
+                fixture.model,
+                status,
+                response_text,
+                verifier_output_json,
+                fixture.input_tokens,
+                fixture.output_tokens,
+                fixture.latency_ms,
+                cost,
+                now
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE arena_runs SET estimated_cost_usd = ?1 WHERE id = ?2",
+        params![total_cost, run_id],
     )?;
 
     Ok(())
@@ -1878,7 +2151,10 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
     // 6. 2 validated benchmarks + 1 completed 3-model Arena run
     seed_benchmarks_and_arena(&tx, &now)?;
 
-    // 7. 2 environments (`ready` and `candidate`)
+    // 7. Personalized parametric benchmark + matched 3-model Arena run
+    seed_personalized_benchmark(&tx, &now)?;
+
+    // 8. 2 environments (`ready` and `candidate`)
     seed_environments(&tx, acme_id, py_id, acme_task_id, py_task_id, today, &now)?;
 
     tx.commit()?;
@@ -1888,7 +2164,9 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::benchmarks::leaderboard::get_leaderboard;
+    use crate::benchmarks::leaderboard::{
+        get_leaderboard_with_mode, LEADERBOARD_MODE_EXPLORATORY, LEADERBOARD_MODE_MATCHED,
+    };
     use crate::date_range::DateRange;
     use crate::environments::discovery::{list_environments, summarize_inventory};
     use crate::insights::{get_insights, InsightFilter};
@@ -1910,6 +2188,7 @@ mod tests {
         for sql in MIGRATIONS {
             conn.execute_batch(sql).expect("apply migration");
         }
+        crate::database::ensure_environment_execution_columns(&conn).expect("env columns");
         conn
     }
 
@@ -1930,10 +2209,10 @@ mod tests {
         assert!(count_rows(&conn, "events") > 500);
         assert_eq!(count_rows(&conn, "model_usage"), 42);
         assert_eq!(count_rows(&conn, "generated_artifacts"), 1);
-        assert_eq!(count_rows(&conn, "benchmarks"), 2);
-        assert_eq!(count_rows(&conn, "benchmark_tasks"), 5);
-        assert_eq!(count_rows(&conn, "arena_runs"), 1);
-        assert_eq!(count_rows(&conn, "arena_results"), 9);
+        assert_eq!(count_rows(&conn, "benchmarks"), 3);
+        assert_eq!(count_rows(&conn, "benchmark_tasks"), 11);
+        assert_eq!(count_rows(&conn, "arena_runs"), 2);
+        assert_eq!(count_rows(&conn, "arena_results"), 27);
         assert_eq!(count_rows(&conn, "environments"), 2);
 
         // Verify idempotency on second call.
@@ -1944,10 +2223,10 @@ mod tests {
         assert_eq!(count_rows(&conn, "events"), events_before);
         assert_eq!(count_rows(&conn, "model_usage"), 42);
         assert_eq!(count_rows(&conn, "generated_artifacts"), 1);
-        assert_eq!(count_rows(&conn, "benchmarks"), 2);
-        assert_eq!(count_rows(&conn, "benchmark_tasks"), 5);
-        assert_eq!(count_rows(&conn, "arena_runs"), 1);
-        assert_eq!(count_rows(&conn, "arena_results"), 9);
+        assert_eq!(count_rows(&conn, "benchmarks"), 3);
+        assert_eq!(count_rows(&conn, "benchmark_tasks"), 11);
+        assert_eq!(count_rows(&conn, "arena_runs"), 2);
+        assert_eq!(count_rows(&conn, "arena_results"), 27);
         assert_eq!(count_rows(&conn, "environments"), 2);
 
         // Verify Simpson's paradox is surfaced in insights.
@@ -1971,11 +2250,46 @@ mod tests {
         assert_eq!(analysis.existing_artifacts, 1);
 
         // Verify Personal Leaderboard renders recommendations across the 3 Fireworks models.
-        let lb = get_leaderboard(&conn, None, None).expect("compute leaderboard");
+        let lb = get_leaderboard_with_mode(&conn, None, None, LEADERBOARD_MODE_EXPLORATORY)
+            .expect("compute exploratory leaderboard");
         assert_eq!(lb.models.len(), 3);
         assert!(lb.recommendations.best_quality.is_some());
         assert!(lb.recommendations.lowest_latency.is_some());
         assert!(lb.recommendations.open_weight_best.is_some());
+
+        // Verify the Matched Leaderboard and Escalation Policy Simulator show
+        // real positive savings immediately in --demo.
+        let matched = get_leaderboard_with_mode(&conn, None, None, LEADERBOARD_MODE_MATCHED)
+            .expect("compute matched leaderboard");
+        assert_eq!(matched.mode, "matched");
+        assert!(matched.matched_caveat.is_none());
+        assert_eq!(matched.matched_tasks.as_ref().map(|t| t.len()), Some(9));
+        let sim = matched
+            .escalation_simulation
+            .as_ref()
+            .expect("escalation simulation must be present in matched mode");
+        assert_eq!(sim.always_frontier_model, MODELS_ARENA[0]);
+        assert_eq!(sim.daily_driver_model, MODELS_ARENA[1]);
+        assert_eq!(sim.escalation_model, MODELS_ARENA[0]);
+        assert_eq!(sim.matched_tasks.len(), 9);
+        assert!(sim.always_frontier_pass_rate > 0.99);
+        assert!(sim.simulated_pass_rate > 0.99);
+        assert!(sim.always_frontier_cost_usd > 0.0);
+        assert!(sim.simulated_cost_usd > 0.0);
+        assert!(
+            sim.simulated_cost_usd < sim.always_frontier_cost_usd,
+            "escalation policy must cost less than always-frontier"
+        );
+        assert!(sim.estimated_cost_reduction_pct > 0.0);
+        // Personalized benchmark itself: 6 validated parametric tasks.
+        let personalized_tasks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM benchmark_tasks WHERE benchmark_id = (SELECT id FROM benchmarks WHERE name = 'Personalized daily driver suite') AND validation_status = 'validated'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count personalized tasks");
+        assert_eq!(personalized_tasks, 6);
 
         // Verify Environments Lab lists both ready and candidate environments cleanly.
         let envs = list_environments(&conn, None).expect("list environments");

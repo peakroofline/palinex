@@ -5,6 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
+
+use crate::environments::executor::{execute_patch_in_worktree, validate_patch_safety};
 
 use super::schema::{validate_verification_type, BenchmarkTaskFull};
 
@@ -600,14 +603,233 @@ fn verify_regex_match(
 }
 
 /// Verify a candidate answer against a task's hidden verifier.
+#[allow(dead_code)]
 pub fn verify_task(task: &BenchmarkTaskFull, candidate: &str) -> VerificationOutcome {
+    verify_task_with_options(task, candidate, false)
+}
+
+pub fn verify_task_with_options(
+    task: &BenchmarkTaskFull,
+    candidate: &str,
+    allow_local_exec: bool,
+) -> VerificationOutcome {
     let spec = serde_json::from_str::<Value>(&task.verification_spec_json).unwrap_or(Value::Null);
+    if task.verification_type == "git_patch_test" {
+        return verify_git_patch_test(&spec, candidate, allow_local_exec);
+    }
     verify(
         &task.verification_type,
         &spec,
         task.reference_solution.as_deref(),
         candidate,
     )
+}
+
+/// Extract a unified diff from raw text, a fenced diff/patch block, or a JSON
+/// object containing a string `response` field.
+pub fn extract_unified_diff(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(response) = value.get("response").and_then(|v| v.as_str()) {
+                return extract_unified_diff(response);
+            }
+            if let Some(diff) = value.get("diff").and_then(|v| v.as_str()) {
+                return extract_unified_diff(diff);
+            }
+        }
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    // Fenced blocks.
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx].trim_start();
+        if line.starts_with("```") {
+            let info = line.trim_start_matches('`').trim().to_ascii_lowercase();
+            let mut end = idx + 1;
+            while end < lines.len() && !lines[end].trim_start().starts_with("```") {
+                end += 1;
+            }
+            if end > idx + 1 {
+                let block = lines[idx + 1..end].join("\n");
+                let lower_block = block.to_ascii_lowercase();
+                let looks_like_diff = info.contains("diff")
+                    || info.contains("patch")
+                    || lower_block.contains("diff --git ")
+                    || (lower_block.contains("--- ") && lower_block.contains("+++ "));
+                if looks_like_diff {
+                    if let Some(found) = extract_unified_diff(&block) {
+                        return Some(found);
+                    }
+                }
+            }
+            idx = end.saturating_add(1);
+        } else {
+            idx += 1;
+        }
+    }
+    // Raw diff: find first `diff --git` line or `--- ...` + `+++ ...` pair.
+    let mut start: Option<usize> = None;
+    for i in 0..lines.len() {
+        if lines[i].starts_with("diff --git ") {
+            start = Some(i);
+            break;
+        }
+        if lines[i].starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ") {
+            start = Some(i);
+            break;
+        }
+    }
+    let start = start?;
+    let mut out = lines[start..].join("\n");
+    if let Some(fence) = out.find("\n```") {
+        out.truncate(fence);
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        None
+    } else if out.ends_with('\n') {
+        Some(out)
+    } else {
+        Some(format!("{out}\n"))
+    }
+}
+
+fn patch_details_disabled() -> Value {
+    serde_json::json!({
+        "patch_applied": false,
+        "apply_error": "execution disabled",
+        "exit_code": null,
+        "timed_out": false,
+        "duration_ms": 0,
+        "execution_mode": "disabled",
+        "stdout_tail": "",
+        "stderr_tail": ""
+    })
+}
+
+/// Execute a candidate unified diff against the task's repository in an
+/// isolated temporary worktree. Requires explicit `allow_local_exec`.
+pub fn verify_git_patch_test(
+    spec: &Value,
+    candidate: &str,
+    allow_local_exec: bool,
+) -> VerificationOutcome {
+    let repo_path = spec
+        .get("repo_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_commit = spec
+        .get("base_commit")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let verify_cmd = spec
+        .get("verify_cmd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (Some(repo_path), Some(base_commit), Some(verify_cmd)) =
+        (repo_path, base_commit, verify_cmd)
+    else {
+        return VerificationOutcome::fail(
+            "git_patch_test spec requires non-empty repo_path, base_commit, and verify_cmd",
+            serde_json::json!({"patch_applied": false, "apply_error": "invalid spec"}),
+        );
+    };
+    let test_patch = spec
+        .get("test_patch")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let timeout_secs = spec.get("timeout_secs").and_then(|v| v.as_u64());
+    let Some(diff) = extract_unified_diff(candidate) else {
+        return VerificationOutcome::fail(
+            "no valid unified diff found in candidate",
+            serde_json::json!({
+                "patch_applied": false,
+                "apply_error": "no valid unified diff found in candidate",
+                "exit_code": null,
+                "timed_out": false,
+                "duration_ms": 0,
+                "execution_mode": if allow_local_exec { "local_worktree_isolated" } else { "disabled" },
+                "stdout_tail": "",
+                "stderr_tail": ""
+            }),
+        );
+    };
+    if let Err(err) = validate_patch_safety(&diff) {
+        return VerificationOutcome::fail(
+            format!("candidate diff failed safety checks: {err}"),
+            serde_json::json!({
+                "patch_applied": false,
+                "apply_error": err.to_string(),
+                "exit_code": null,
+                "timed_out": false,
+                "duration_ms": 0,
+                "execution_mode": if allow_local_exec { "local_worktree_isolated" } else { "disabled" },
+                "stdout_tail": "",
+                "stderr_tail": ""
+            }),
+        );
+    }
+    if !allow_local_exec {
+        let mut details = patch_details_disabled();
+        details["apply_error"] = Value::String(
+            "git_patch_test requires allow_local_exec=true to run tests in an isolated worktree"
+                .to_string(),
+        );
+        return VerificationOutcome::fail(
+            "git_patch_test requires allow_local_exec=true to run tests in an isolated worktree",
+            details,
+        );
+    }
+    match execute_patch_in_worktree(
+        Path::new(repo_path),
+        base_commit,
+        test_patch,
+        &diff,
+        verify_cmd,
+        timeout_secs,
+    ) {
+        Ok(result) => {
+            let passed = result.patch_applied && !result.timed_out && result.exit_code == Some(0);
+            let reason = if passed {
+                "patch applied and verify command exited 0".to_string()
+            } else if !result.patch_applied {
+                format!(
+                    "patch apply failed: {}",
+                    result.apply_error.clone().unwrap_or_default()
+                )
+            } else if result.timed_out {
+                "verify command timed out".to_string()
+            } else {
+                format!("verify command exited with code {:?}", result.exit_code)
+            };
+            let details = serde_json::to_value(&result).unwrap_or(Value::Null);
+            if passed {
+                VerificationOutcome::pass(reason, details)
+            } else {
+                VerificationOutcome::fail(reason, details)
+            }
+        }
+        Err(err) => VerificationOutcome::fail(
+            format!("worktree execution failed: {err}"),
+            serde_json::json!({
+                "patch_applied": false,
+                "apply_error": err.to_string(),
+                "exit_code": null,
+                "timed_out": false,
+                "duration_ms": 0,
+                "execution_mode": "local_worktree_isolated",
+                "stdout_tail": "",
+                "stderr_tail": ""
+            }),
+        ),
+    }
 }
 
 pub fn verify(
@@ -666,12 +888,305 @@ pub struct ValidationReport {
     pub errors: Vec<String>,
 }
 
+fn reference_added_hunks(reference: &str) -> Vec<String> {
+    let mut hunks = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let flush = |current: &mut Vec<String>, hunks: &mut Vec<String>| {
+        if current.len() >= 2 {
+            hunks.push(current.join("\n"));
+        }
+        current.clear();
+    };
+    for line in reference.lines() {
+        if let Some(rest) = line.strip_prefix('+') {
+            if !line.starts_with("+++") {
+                current.push(rest.trim_end_matches('\r').to_string());
+                continue;
+            }
+        }
+        flush(&mut current, &mut hunks);
+    }
+    flush(&mut current, &mut hunks);
+    hunks
+}
+
+fn validate_git_patch_task(
+    prompt: &str,
+    starter_code: Option<&str>,
+    spec: &Value,
+    reference_solution: Option<&str>,
+    run_execution_check: bool,
+) -> ValidationReport {
+    let mut checks = Vec::new();
+    let mut errors = Vec::new();
+    let mut leakage = Vec::new();
+
+    let repo_path = spec
+        .get("repo_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_commit = spec
+        .get("base_commit")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let verify_cmd = spec
+        .get("verify_cmd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec_valid =
+        spec.is_object() && repo_path.is_some() && base_commit.is_some() && verify_cmd.is_some();
+    if !spec_valid {
+        errors.push(
+            "git_patch_test spec requires repo_path, base_commit, and verify_cmd".to_string(),
+        );
+    }
+    checks.push(ValidationCheck {
+        name: "verification_spec_valid".to_string(),
+        passed: spec_valid,
+        details: if spec_valid {
+            "valid".to_string()
+        } else {
+            "invalid".to_string()
+        },
+    });
+
+    let reference_text = reference_solution.unwrap_or("").trim();
+    let extracted_reference = if reference_text.is_empty() {
+        None
+    } else {
+        extract_unified_diff(reference_text)
+    };
+    let reference_outcome = if reference_text.is_empty() {
+        errors.push("reference_solution is required for validation".to_string());
+        VerificationOutcome::fail("reference_solution is empty", serde_json::json!({}))
+    } else if let Some(diff) = extracted_reference.as_deref() {
+        match validate_patch_safety(diff) {
+            Ok(()) => VerificationOutcome::pass(
+                "reference unified diff is structurally valid and safe",
+                serde_json::json!({"diff_bytes": diff.len()}),
+            ),
+            Err(err) => {
+                errors.push(format!("reference_solution failed patch safety: {err}"));
+                VerificationOutcome::fail(
+                    format!("reference_solution failed patch safety: {err}"),
+                    serde_json::json!({"error": err.to_string()}),
+                )
+            }
+        }
+    } else {
+        errors.push("reference_solution does not contain a valid unified diff".to_string());
+        VerificationOutcome::fail(
+            "reference_solution does not contain a valid unified diff",
+            serde_json::json!({}),
+        )
+    };
+    let reference_passed = reference_outcome.passed;
+    checks.push(ValidationCheck {
+        name: "reference_passes".to_string(),
+        passed: reference_passed,
+        details: reference_outcome.reason.clone(),
+    });
+
+    let starter_outcome = VerificationOutcome::fail(
+        "starter_code is repository context, not an answer",
+        serde_json::json!({}),
+    );
+    let empty_outcome = VerificationOutcome::fail(
+        "empty patch is rejected",
+        serde_json::json!({"patch_applied": false}),
+    );
+    let wrong_outcome = VerificationOutcome::fail("wrong input is rejected", serde_json::json!({}));
+
+    let prompt_lower = prompt.to_lowercase();
+    if reference_text.chars().count() >= 8 && prompt_lower.contains(&reference_text.to_lowercase())
+    {
+        leakage.push("prompt contains the reference solution".to_string());
+    }
+    if let Some(starter) = starter_code {
+        if !reference_text.is_empty() && starter.trim() == reference_text {
+            leakage.push("starter_code equals reference_solution".to_string());
+        }
+    }
+    for hunk in reference_added_hunks(reference_text) {
+        if hunk.chars().count() >= 12 && prompt.contains(&hunk) {
+            leakage.push(
+                "prompt contains a verbatim multi-line hunk from reference_solution".to_string(),
+            );
+            break;
+        }
+    }
+    for marker in [
+        "reference_solution",
+        "verification_spec_json",
+        "hidden_test",
+        "must_not_match",
+    ] {
+        if prompt_lower.contains(marker) {
+            leakage.push(format!(
+                "prompt contains hidden verification marker '{marker}'"
+            ));
+        }
+    }
+    let no_leakage = leakage.is_empty();
+    checks.push(ValidationCheck {
+        name: "no_obvious_prompt_leakage".to_string(),
+        passed: no_leakage,
+        details: if no_leakage {
+            "no obvious leakage".to_string()
+        } else {
+            leakage.join("; ")
+        },
+    });
+
+    let environment_proof = spec
+        .get("fail_to_pass_verified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut executed_reference_passed = false;
+    if run_execution_check {
+        if let (Some(repo), Some(base), Some(cmd), Some(diff)) = (
+            repo_path,
+            base_commit,
+            verify_cmd,
+            extracted_reference.as_deref(),
+        ) {
+            let test_patch = spec
+                .get("test_patch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let timeout_secs = spec.get("timeout_secs").and_then(|v| v.as_u64());
+            let empty_exec =
+                execute_patch_in_worktree(Path::new(repo), base, test_patch, "", cmd, timeout_secs);
+            let empty_failed = match &empty_exec {
+                Ok(r) => !(r.patch_applied && !r.timed_out && r.exit_code == Some(0)),
+                Err(_) => true,
+            };
+            checks.push(ValidationCheck {
+                name: "empty_patch_fails".to_string(),
+                passed: empty_failed,
+                details: match empty_exec {
+                    Ok(r) => format!("patch_applied={} exit={:?}", r.patch_applied, r.exit_code),
+                    Err(e) => format!("execution error: {e}"),
+                },
+            });
+            let ref_exec = execute_patch_in_worktree(
+                Path::new(repo),
+                base,
+                test_patch,
+                diff,
+                cmd,
+                timeout_secs,
+            );
+            let ref_passed = match &ref_exec {
+                Ok(r) => r.patch_applied && !r.timed_out && r.exit_code == Some(0),
+                Err(_) => false,
+            };
+            if !ref_passed {
+                errors.push("reference_solution failed execution check".to_string());
+            }
+            checks.push(ValidationCheck {
+                name: "reference_passes_execution".to_string(),
+                passed: ref_passed,
+                details: match ref_exec {
+                    Ok(r) => format!(
+                        "patch_applied={} exit={:?} timed_out={}",
+                        r.patch_applied, r.exit_code, r.timed_out
+                    ),
+                    Err(e) => format!("execution error: {e}"),
+                },
+            });
+            executed_reference_passed = empty_failed && ref_passed;
+        } else {
+            checks.push(ValidationCheck {
+                name: "execution_check_skipped".to_string(),
+                passed: false,
+                details: "missing execution fields or reference diff".to_string(),
+            });
+            errors.push("execution check requires valid repo_path/base_commit/verify_cmd and reference diff".to_string());
+        }
+    } else if environment_proof {
+        checks.push(ValidationCheck {
+            name: "environment_fail_to_pass_verified".to_string(),
+            passed: true,
+            details: "verified fail-to-pass environment proof present in verification spec"
+                .to_string(),
+        });
+    }
+    let execution_proof_passed = if run_execution_check {
+        executed_reference_passed
+    } else {
+        environment_proof
+    };
+    if !execution_proof_passed {
+        errors.push(
+            "git_patch_test validation requires a verified fail-to-pass environment proof or a \
+             passing executed reference check"
+                .to_string(),
+        );
+    }
+    checks.push(ValidationCheck {
+        name: "execution_proof".to_string(),
+        passed: execution_proof_passed,
+        details: if execution_proof_passed {
+            if run_execution_check {
+                "executed reference check proved fail-before/pass-after".to_string()
+            } else {
+                "verified fail-to-pass environment proof present".to_string()
+            }
+        } else if run_execution_check {
+            "executed reference check did not prove fail-before/pass-after".to_string()
+        } else {
+            "structural-only validation lacks verified fail-to-pass environment proof or \
+             executed reference check; git_patch_test cannot be promoted to validated"
+                .to_string()
+        },
+    });
+
+    let passed = checks.iter().all(|c| c.passed) && errors.is_empty();
+    ValidationReport {
+        passed,
+        validation_status: if passed {
+            "validated".to_string()
+        } else {
+            "failed_validation".to_string()
+        },
+        checks,
+        reference: reference_outcome,
+        starter: starter_outcome,
+        empty: empty_outcome,
+        wrong: wrong_outcome,
+        leakage_findings: leakage,
+        errors,
+    }
+}
+
 pub fn validate_task_parts(
     prompt: &str,
     starter_code: Option<&str>,
     verification_type: &str,
     verification_spec_json: &str,
     reference_solution: Option<&str>,
+) -> ValidationReport {
+    validate_task_parts_with_options(
+        prompt,
+        starter_code,
+        verification_type,
+        verification_spec_json,
+        reference_solution,
+        false,
+    )
+}
+
+pub fn validate_task_parts_with_options(
+    prompt: &str,
+    starter_code: Option<&str>,
+    verification_type: &str,
+    verification_spec_json: &str,
+    reference_solution: Option<&str>,
+    run_execution_check: bool,
 ) -> ValidationReport {
     let mut checks = Vec::new();
     let mut errors = Vec::new();
@@ -694,6 +1209,15 @@ pub fn validate_task_parts(
     if !spec.is_object() && verification_type != "json_schema" {
         spec_valid = false;
         errors.push("verification_spec_json must be a JSON object".to_string());
+    }
+    if verification_type == "git_patch_test" {
+        return validate_git_patch_task(
+            prompt,
+            starter_code,
+            &spec,
+            reference_solution,
+            run_execution_check,
+        );
     }
     checks.push(ValidationCheck {
         name: "verification_spec_valid".to_string(),
@@ -807,13 +1331,22 @@ pub fn validate_task_parts(
     }
 }
 
+#[allow(dead_code)]
 pub fn validate_task(task: &BenchmarkTaskFull) -> ValidationReport {
-    validate_task_parts(
+    validate_task_with_options(task, false)
+}
+
+pub fn validate_task_with_options(
+    task: &BenchmarkTaskFull,
+    run_execution_check: bool,
+) -> ValidationReport {
+    validate_task_parts_with_options(
         &task.prompt,
         task.starter_code.as_deref(),
         &task.verification_type,
         &task.verification_spec_json,
         task.reference_solution.as_deref(),
+        run_execution_check,
     )
 }
 
@@ -1490,5 +2023,32 @@ mod tests {
             Some("42"),
         );
         assert!(!starter_passes.passed);
+    }
+
+    #[test]
+    fn structural_only_git_patch_validation_cannot_become_validated() {
+        let spec = json!({
+            "repo_path": "/tmp/example-repo",
+            "base_commit": "0123456789abcdef0123456789abcdef01234567",
+            "verify_cmd": "python -m unittest"
+        });
+        let diff = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-return a - b\n+return a + b\n";
+        let report = validate_task_parts_with_options(
+            "Update calc.py so add(a, b) returns the sum of its arguments.",
+            Some("def add(a, b):\n    return a - b\n"),
+            "git_patch_test",
+            &spec.to_string(),
+            Some(diff),
+            false,
+        );
+        assert!(!report.passed);
+        assert_eq!(report.validation_status, "failed_validation");
+        let proof = report
+            .checks
+            .iter()
+            .find(|c| c.name == "execution_proof")
+            .expect("execution_proof check must be present");
+        assert!(!proof.passed);
+        assert!(proof.details.contains("structural-only"));
     }
 }

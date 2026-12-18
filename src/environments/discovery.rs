@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use super::readiness::{detect_language, evaluate, parse_project_manifests, ChecklistSubject};
+use super::readiness::{
+    detect_language, evaluate_with_probe_cache, parse_project_manifests, ChecklistSubject,
+    StartingCommitCache,
+};
 use super::{
     add_summary_counts, checklist_from_json, normalize_origin, now_rfc3339, origin_description,
     origin_label, readiness_from_json, summarize_checklist, CandidateCommit, ChecklistItem,
@@ -195,8 +198,29 @@ fn display_command(cmd: &str) -> String {
     }
 }
 
-pub fn is_test_command(cmd: &str) -> bool {
-    let c = cmd.to_lowercase();
+fn strip_shell_redirect_tail(segment: &str) -> &str {
+    let mut best = segment.trim();
+    for marker in [" 2>&1", " | ", " > ", " >> "] {
+        if let Some(idx) = best.find(marker) {
+            best = best[..idx].trim();
+        }
+    }
+    best
+}
+
+fn looks_like_test_invocation(seg: &str) -> bool {
+    let lower = seg.trim().to_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("cd ")
+        || lower.starts_with("find ")
+        || lower.starts_with("wc ")
+        || lower.starts_with("echo ")
+        || lower.starts_with("git ")
+        || lower.starts_with("ruff format")
+        || lower.contains(".pytest_cache")
+    {
+        return false;
+    }
     [
         "pytest",
         "py.test",
@@ -227,7 +251,44 @@ pub fn is_test_command(cmd: &str) -> bool {
         "nox",
     ]
     .iter()
-    .any(|needle| c.contains(needle))
+    .any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn extract_clean_test_command(cmd: &str) -> Option<String> {
+    let mut candidate: Option<String> = None;
+    for part in cmd
+        .split("&&")
+        .flat_map(|p| p.split(';'))
+        .flat_map(|p| p.lines())
+    {
+        let cleaned = strip_shell_redirect_tail(part);
+        if looks_like_test_invocation(cleaned) {
+            let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.chars().count() <= 180 {
+                candidate = Some(collapsed);
+                break;
+            }
+        }
+    }
+    candidate
+}
+
+/// A stored verify_cmd is reusable only when it is a clean test invocation
+/// that passes the same safety validation used at execution time. This keeps
+/// valid custom user edits while replacing polluted commands on re-discovery.
+pub(crate) fn is_clean_verify_command(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if crate::environments::executor::validate_verify_cmd(trimmed).is_err() {
+        return false;
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    match extract_clean_test_command(trimmed) {
+        Some(clean) => clean == collapsed,
+        None => false,
+    }
 }
 
 fn looks_like_human_objective(content: &str) -> bool {
@@ -438,13 +499,48 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-pub fn discover_candidates(conn: &Connection) -> Result<Vec<EnvironmentCandidate>> {
+/// Everything discovery needs from the database, read in a single lock
+/// window. Holding this struct requires no connection and no lock, so git
+/// probes and upserts can run in separate phases.
+pub struct DiscoverySnapshot {
+    projects: HashMap<i64, ProjectInfo>,
+    sessions: Vec<SessionMeta>,
+    tool_errors: HashMap<(String, i64), bool>,
+    provenance: HashMap<i64, (String, String)>,
+    events: Vec<EventRow>,
+}
+
+/// Phase 1 (DB read): load all discovery inputs while the caller holds the
+/// database connection.
+pub fn load_discovery_snapshot(conn: &Connection) -> Result<DiscoverySnapshot> {
     let identity = load_project_identity(conn)?;
     let projects = load_projects(conn)?;
     let sessions = load_sessions(conn, &identity)?;
     let tool_errors = load_tool_call_errors(conn)?;
     let provenance = load_provenance(conn)?;
     let events = load_events(conn)?;
+    Ok(DiscoverySnapshot {
+        projects,
+        sessions,
+        tool_errors,
+        provenance,
+        events,
+    })
+}
+
+/// Phase 2 (git probes + scoring): build candidates from a snapshot without a
+/// database connection or lock. `git log --before` probes are deduplicated by
+/// `(repo_path, started_at_day)`.
+pub fn discover_candidates_from_snapshot(
+    snapshot: DiscoverySnapshot,
+) -> Result<Vec<EnvironmentCandidate>> {
+    let DiscoverySnapshot {
+        projects,
+        sessions,
+        tool_errors,
+        provenance,
+        events,
+    } = snapshot;
 
     let mut activities: HashMap<String, SessionActivity> = HashMap::new();
     for ev in events {
@@ -463,9 +559,9 @@ pub fn discover_candidates(conn: &Connection) -> Result<Vec<EnvironmentCandidate
                 }
             } else if is_shell_tool(tool) {
                 if let Some(cmd) = args.as_ref().and_then(extract_command) {
-                    if is_test_command(&cmd) {
-                        let key = normalize_command(&cmd);
-                        let display = display_command(&cmd);
+                    if let Some(clean_cmd) = extract_clean_test_command(&cmd) {
+                        let key = normalize_command(&clean_cmd);
+                        let display = display_command(&clean_cmd);
                         let entry = activity
                             .test_command_counts
                             .entry(key.clone())
@@ -508,6 +604,9 @@ pub fn discover_candidates(conn: &Connection) -> Result<Vec<EnvironmentCandidate
         }
     }
 
+    // Dedupe `git log --before` subprocess probes across candidates by
+    // (repo_path, started_at_day).
+    let mut probe_cache = StartingCommitCache::new();
     let mut candidates: Vec<EnvironmentCandidate> = Vec::new();
     for session in sessions {
         let activity = activities.remove(&session.id).unwrap_or_default();
@@ -599,8 +698,9 @@ pub fn discover_candidates(conn: &Connection) -> Result<Vec<EnvironmentCandidate
             fail_to_pass: activity.fail_to_pass,
             project_manifests: project_manifests.clone(),
             verifier_path: None,
+            fail_to_pass_verified: false,
         };
-        let evaluation = evaluate(&subject);
+        let evaluation = evaluate_with_probe_cache(&subject, &mut probe_cache);
         let origin = if git_repo {
             ORIGIN_RECONSTRUCTED
         } else {
@@ -654,6 +754,13 @@ pub fn discover_candidates(conn: &Connection) -> Result<Vec<EnvironmentCandidate
     });
     candidates.truncate(50);
     Ok(candidates)
+}
+
+/// Convenience wrapper for tests and internal callers that already hold the
+/// connection: read a snapshot, then build candidates from it.
+#[cfg(test)]
+pub fn discover_candidates(conn: &Connection) -> Result<Vec<EnvironmentCandidate>> {
+    discover_candidates_from_snapshot(load_discovery_snapshot(conn)?)
 }
 
 pub fn summarize_candidates(candidates: &[EnvironmentCandidate]) -> EnvironmentSummary {
@@ -731,9 +838,10 @@ pub fn upsert_candidates(conn: &Connection, candidates: &[EnvironmentCandidate])
             let base = old_base
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| candidate.base_commit.clone());
-            let verify = old_verify
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| candidate.verify_cmd.clone());
+            let verify = match old_verify.filter(|s| !s.trim().is_empty()) {
+                Some(old) if is_clean_verify_command(&old) => Some(old),
+                _ => candidate.verify_cmd.clone(),
+            };
             let status = if old_status.trim().is_empty() || old_status == "candidate" {
                 "candidate".to_string()
             } else {
@@ -805,6 +913,7 @@ pub fn upsert_candidates(conn: &Connection, candidates: &[EnvironmentCandidate])
     Ok(upserted)
 }
 
+#[cfg(test)]
 pub fn discover_and_upsert(conn: &Connection) -> Result<DiscoveryResponse> {
     let candidates = discover_candidates(conn)?;
     let summary = summarize_candidates(&candidates);
@@ -832,14 +941,19 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvironmentRecord>
     let language: Option<String> = row.get(8)?;
     let verify_cmd: Option<String> = row.get(9)?;
     let base_commit: Option<String> = row.get(10)?;
-    let status: String = row.get(11)?;
-    let verifier_path: Option<String> = row.get(12)?;
-    let spec_json: Option<String> = row.get(13)?;
-    let readiness_json: Option<String> = row.get(14)?;
-    let checklist_json: Option<String> = row.get(15)?;
-    let docker_available: i64 = row.get(16)?;
-    let created_at: String = row.get(17)?;
-    let updated_at: Option<String> = row.get(18)?;
+    let end_commit: Option<String> = row.get(11)?;
+    let test_patch: Option<String> = row.get(12)?;
+    let code_patch: Option<String> = row.get(13)?;
+    let fail_to_pass_verified: i64 = row.get(14)?;
+    let last_verified_at: Option<String> = row.get(15)?;
+    let status: String = row.get(16)?;
+    let verifier_path: Option<String> = row.get(17)?;
+    let spec_json: Option<String> = row.get(18)?;
+    let readiness_json: Option<String> = row.get(19)?;
+    let checklist_json: Option<String> = row.get(20)?;
+    let docker_available: i64 = row.get(21)?;
+    let created_at: String = row.get(22)?;
+    let updated_at: Option<String> = row.get(23)?;
     let checklist = checklist_from_json(checklist_json.as_deref());
     let readiness = readiness_from_json(readiness_json.as_deref());
     let spec = spec_json
@@ -859,6 +973,11 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvironmentRecord>
         language,
         verify_cmd,
         base_commit,
+        end_commit,
+        test_patch,
+        code_patch,
+        fail_to_pass_verified: fail_to_pass_verified != 0,
+        last_verified_at,
         status,
         verifier_path,
         spec_json,
@@ -875,6 +994,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvironmentRecord>
 
 const ENV_SELECT: &str = "SELECT e.id, e.task_id, e.project_id, p.name, e.name, e.origin,
         e.source_session_id, e.repo_path, e.language, e.verify_cmd, e.base_commit,
+        e.end_commit, e.test_patch, e.code_patch, e.fail_to_pass_verified, e.last_verified_at,
         e.status, e.verifier_path, e.spec_json, e.readiness_json, e.checklist_json,
         e.docker_available, e.created_at, e.updated_at
  FROM environments e LEFT JOIN projects p ON p.id = e.project_id";
@@ -933,9 +1053,13 @@ pub fn get_environment_detail(conn: &Connection, id: i64) -> Result<Option<Envir
             super::readiness::probe_candidate_commits(repo, started_at, ended_at)
         })
         .unwrap_or_default();
+    let dependency_chips = super::backend::detect_dependency_chips(record.repo_path.as_deref());
+    let verify_cmd_warning = super::backend::verify_cmd_shell_warning(record.verify_cmd.as_deref());
     Ok(Some(EnvironmentDetail {
         environment: record,
         candidate_commits,
+        dependency_chips,
+        verify_cmd_warning,
     }))
 }
 
@@ -953,6 +1077,7 @@ mod tests {
             .unwrap();
         conn.execute_batch(include_str!("../../migrations/008_environments_lab.sql"))
             .unwrap();
+        crate::database::ensure_environment_execution_columns(&conn).unwrap();
         conn
     }
 
@@ -1171,5 +1296,62 @@ mod tests {
             .iter()
             .any(|c| c.sha == before && c.label == "before_session_start"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_resanitizes_polluted_verify_cmd_and_preserves_clean_custom_edit() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO environments (
+                name, origin, source_session_id, verify_cmd, readiness_json, spec_json,
+                checklist_json, status, docker_available, created_at, updated_at
+             ) VALUES ('polluted', 'reconstructed', 'sess-sanitize',
+                       'find . -name .pytest_cache && cd /abs && cargo test | tail -6',
+                       '{}', '{}', '[]', 'candidate', 0,
+                       '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let mut candidate = EnvironmentCandidate {
+            session_id: "sess-sanitize".to_string(),
+            project_id: None,
+            name: "polluted".to_string(),
+            origin: ORIGIN_RECONSTRUCTED.to_string(),
+            origin_label: "Reconstructed".to_string(),
+            origin_description: String::new(),
+            repo_path: None,
+            language: Some("Rust".to_string()),
+            verify_cmd: Some("cargo test".to_string()),
+            base_commit: None,
+            checklist: Vec::new(),
+            readiness: ReadinessSummary::default(),
+            spec: CandidateSpec::default(),
+        };
+        upsert_candidates(&conn, std::slice::from_ref(&candidate)).unwrap();
+        let verify: Option<String> = conn
+            .query_row(
+                "SELECT verify_cmd FROM environments WHERE source_session_id = 'sess-sanitize'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verify.as_deref(), Some("cargo test"));
+
+        // A clean custom user edit is preserved even when discovery suggests a different command.
+        conn.execute(
+            "UPDATE environments SET verify_cmd = 'cargo test --all-features' WHERE source_session_id = 'sess-sanitize'",
+            [],
+        )
+        .unwrap();
+        candidate.verify_cmd = Some("cargo test".to_string());
+        upsert_candidates(&conn, &[candidate]).unwrap();
+        let verify: Option<String> = conn
+            .query_row(
+                "SELECT verify_cmd FROM environments WHERE source_session_id = 'sess-sanitize'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verify.as_deref(), Some("cargo test --all-features"));
     }
 }

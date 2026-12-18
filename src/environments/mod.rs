@@ -10,7 +10,9 @@
 //!   `src/server.rs`.
 
 pub mod api;
+pub mod backend;
 pub mod discovery;
+pub mod executor;
 pub mod readiness;
 pub mod reconstruct;
 
@@ -161,6 +163,16 @@ pub struct EnvironmentRecord {
     pub verify_cmd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_patch: Option<String>,
+    #[serde(default)]
+    pub fail_to_pass_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier_path: Option<String>,
@@ -188,6 +200,10 @@ pub struct EnvironmentDetail {
     pub environment: EnvironmentRecord,
     #[serde(default)]
     pub candidate_commits: Vec<CandidateCommit>,
+    #[serde(default)]
+    pub dependency_chips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

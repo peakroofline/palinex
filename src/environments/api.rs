@@ -15,23 +15,41 @@ use axum::{
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::inference::{CancellationToken, SemanticBackend};
 use crate::server::AppState;
 
+use super::backend::backends_status;
 use super::discovery::{
-    discover_and_upsert, get_environment_detail, list_environments, summarize_inventory,
+    discover_candidates_from_snapshot, get_environment, get_environment_detail, list_environments,
+    load_discovery_snapshot, summarize_candidates, summarize_inventory, upsert_candidates,
+    DiscoveryResponse,
+};
+use super::executor::{
+    list_verifications, mine_git_episode, verify_fail_to_pass, MineGitRequest, VerifyGateRequest,
 };
 use super::reconstruct::{
     export_manifest, run_preflight, update_environment, PreflightRequest, UpdateEnvironmentRequest,
 };
-use super::{EnvironmentInventoryResponse, EnvironmentSummary};
+use super::{now_rfc3339, EnvironmentInventoryResponse, EnvironmentSummary};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/environments", get(api_list_environments))
         .route("/api/environments/discover", post(api_discover))
+        .route("/api/environments/backends", get(api_backends))
         .route("/api/environments/{id}", get(api_get_environment))
         .route("/api/environments/{id}", patch(api_patch_environment))
         .route("/api/environments/{id}/preflight", post(api_preflight))
+        .route("/api/environments/{id}/mine-git", post(api_mine_git))
+        .route("/api/environments/{id}/verify-gate", post(api_verify_gate))
+        .route(
+            "/api/environments/{id}/verifications",
+            get(api_verifications),
+        )
+        .route(
+            "/api/environments/{id}/compile-benchmark",
+            post(api_compile_benchmark),
+        )
         .route("/api/environments/{id}/export", get(api_export))
 }
 
@@ -84,12 +102,54 @@ async fn api_list_environments(
         .into_response()
 }
 
+async fn api_backends() -> impl IntoResponse {
+    (StatusCode::OK, Json(backends_status())).into_response()
+}
+
 async fn api_discover(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
-    match discover_and_upsert(&conn) {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
+    // Phase 1 (DB read): hold the lock only for the snapshot queries.
+    let snapshot = {
+        let conn = state.db.conn.lock().unwrap();
+        match load_discovery_snapshot(&conn) {
+            Ok(snapshot) => snapshot,
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    // Phase 2 (git probes): run read-only git discovery without the lock so
+    // `Command::new("git")` never blocks /api/status or /api/sessions.
+    let candidates = match tokio::task::spawn_blocking(move || {
+        discover_candidates_from_snapshot(snapshot)
+    })
+    .await
+    {
+        Ok(Ok(candidates)) => candidates,
+        Ok(Err(err)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("discovery task failed: {err}"),
+            )
+        }
+    };
+    let summary = summarize_candidates(&candidates);
+    // Phase 3 (DB upsert): re-acquire the lock only for writes.
+    let upserted = {
+        let conn = state.db.conn.lock().unwrap();
+        match upsert_candidates(&conn, &candidates) {
+            Ok(upserted) => upserted,
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(DiscoveryResponse {
+            summary,
+            candidates,
+            upserted,
+            generated_at: now_rfc3339(),
+        }),
+    )
+        .into_response()
 }
 
 async fn api_get_environment(
@@ -115,7 +175,9 @@ async fn api_patch_environment(
         Ok(None) => error_response(StatusCode::NOT_FOUND, "Environment not found"),
         Err(err) => {
             let message = err.to_string();
-            if message.contains("invalid status") {
+            if message.contains("invalid status")
+                || message.contains("verified status can only be granted")
+            {
                 error_response(StatusCode::BAD_REQUEST, message)
             } else {
                 error_response(StatusCode::INTERNAL_SERVER_ERROR, message)
@@ -147,6 +209,157 @@ async fn api_preflight(
         Ok(Some(result)) => (StatusCode::OK, Json(result)).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "Environment not found"),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn api_mine_git(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let request: MineGitRequest = if body.is_empty() {
+        MineGitRequest::default()
+    } else {
+        match serde_json::from_slice::<MineGitRequest>(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid mine-git request JSON: {err}"),
+                )
+            }
+        }
+    };
+    let conn = state.db.conn.lock().unwrap();
+    match mine_git_episode(&conn, id, &request) {
+        Ok(episode) => (StatusCode::OK, Json(episode)).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("no_end_commit_in_window") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": message,
+                        "code": "no_end_commit_in_window"
+                    })),
+                )
+                    .into_response();
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, message)
+        }
+    }
+}
+
+async fn api_verify_gate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let request: VerifyGateRequest = if body.is_empty() {
+        VerifyGateRequest::default()
+    } else {
+        match serde_json::from_slice::<VerifyGateRequest>(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid verify-gate request JSON: {err}"),
+                )
+            }
+        }
+    };
+    if !request.confirm_execution {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "confirm_execution must be true to run isolated worktree verification",
+        );
+    }
+    let conn = state.db.conn.lock().unwrap();
+    match verify_fail_to_pass(&conn, id, &request) {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, message)
+        }
+    }
+}
+
+async fn api_verifications(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let conn = state.db.conn.lock().unwrap();
+    match get_environment(&conn, id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "Environment not found"),
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+    match list_verifications(&conn, id) {
+        Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn api_compile_benchmark(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let request: crate::benchmarks::grounded::CompileBenchmarkRequest = if body.is_empty() {
+        Default::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid compile-benchmark request JSON: {err}"),
+                )
+            }
+        }
+    };
+    let model = state
+        .fireworks
+        .config
+        .model
+        .clone()
+        .unwrap_or_else(|| "unconfigured".to_string());
+    let backend: Option<&dyn SemanticBackend> =
+        if state.fireworks.semantic_ready() && !request.dry_run {
+            Some(&state.fireworks)
+        } else {
+            None
+        };
+    match crate::benchmarks::grounded::compile_benchmark_from_environment_with_context(
+        state.db.conn.clone(),
+        backend,
+        &model,
+        id,
+        request.dry_run,
+        request.context_mode.as_deref(),
+        &CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, message)
+        }
     }
 }
 

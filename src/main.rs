@@ -1,3 +1,4 @@
+mod activity;
 mod adapters;
 mod analytics;
 mod assets;
@@ -21,6 +22,7 @@ mod semantic;
 mod semantic_dev;
 mod server;
 mod tasks;
+mod workload;
 
 use anyhow::Result;
 use std::net::SocketAddr;

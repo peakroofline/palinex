@@ -12,7 +12,8 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::Semaphore;
@@ -30,11 +31,127 @@ use super::schema::{
     now_rfc3339, parse_constraints_json, BenchmarkTaskFull, StartContextAbRequest,
     StartContextAbResponse,
 };
-use super::verifiers::verify_task;
+use super::verifiers::verify_task_with_options;
 
 fn active_tokens() -> &'static Mutex<HashMap<i64, CancellationToken>> {
     static TOKENS: OnceLock<Mutex<HashMap<i64, CancellationToken>>> = OnceLock::new();
     TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn usd_to_micros(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    (usd * 1_000_000.0).round() as u64
+}
+
+pub(crate) fn micros_to_usd(micros: u64) -> f64 {
+    micros as f64 / 1_000_000.0
+}
+
+const UNKNOWN_PRICING_SPEND_GUARD: &str =
+    "unknown model pricing cannot be bounded by estimated spend limit";
+
+fn model_is_explicitly_free(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains(":free")
+        || m.ends_with("-free")
+        || m.ends_with("_free")
+        || m.starts_with("free-")
+        || m == "free"
+}
+
+/// Resolve a bounded cost estimate for spend-limit scheduling. Unknown or
+/// unpriced models must not silently become `$0`; only a positive estimate or
+/// an explicitly free / statically known model with a `$0` estimate is allowed.
+fn spend_limit_cost_estimate(
+    provider: &dyn ArenaProvider,
+    request: &ArenaRequest,
+) -> std::result::Result<f64, String> {
+    let estimate = provider.estimate_cost_usd(request);
+    let static_known = pricing::estimate_cost_usd(&request.model, 1, 1, 0, 0)
+        .cost_usd
+        .is_some();
+    match estimate {
+        Some(est) if est.is_finite() && est > 0.0 => Ok(est),
+        Some(est) if est == 0.0 && (static_known || model_is_explicitly_free(&request.model)) => {
+            Ok(0.0)
+        }
+        _ => Err(format!(
+            "{UNKNOWN_PRICING_SPEND_GUARD}: model '{}' has no known or explicitly free pricing",
+            request.model
+        )),
+    }
+}
+
+fn record_pricing_guard_block(
+    conn: &Connection,
+    run_id: i64,
+    job: &Job,
+    reason: &str,
+) -> Result<()> {
+    let now = now_rfc3339();
+    let verifier_json = json!({
+        "passed": false,
+        "reason": "spend limit pricing guard",
+        "error": reason,
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO arena_results (
+            run_id, task_id, model, attempt, status, response_text,
+            verifier_output_json, input_tokens, output_tokens, latency_ms,
+            cost_usd, error_message, created_at
+         ) VALUES (?1,?2,?3,?4,'error',NULL,?5,0,0,0,0.0,?6,?7)
+         ON CONFLICT(run_id, task_id, model, attempt) DO UPDATE SET
+            status='error', response_text=NULL,
+            verifier_output_json=excluded.verifier_output_json,
+            input_tokens=0, output_tokens=0, latency_ms=0, cost_usd=0.0,
+            error_message=excluded.error_message, created_at=excluded.created_at",
+        params![
+            run_id,
+            job.task.id,
+            job.model,
+            job.attempt,
+            verifier_json,
+            reason,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Atomically reserve `estimated` micro-USD against the shared spend ledger
+/// with a compare-and-swap loop. Returns false (and does not mutate the
+/// ledger) when `current + estimated > limit`, in which case the caller must
+/// refuse to fire the provider call.
+pub(crate) fn try_reserve_micros(shared: &AtomicU64, estimated: u64, limit: u64) -> bool {
+    let mut current = shared.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = current.checked_add(estimated) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match shared.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Adjust the shared spend ledger by `actual - reserved` after a provider call
+/// completes. Applied as a single net step so concurrent readers never see a
+/// transient inflated or deflated value.
+pub(crate) fn usd_adjust_micros(shared: &AtomicU64, actual: u64, reserved: u64) {
+    if actual >= reserved {
+        if actual > reserved {
+            shared.fetch_add(actual - reserved, Ordering::SeqCst);
+        }
+    } else {
+        shared.fetch_sub(reserved - actual, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +166,29 @@ pub struct StartArenaRequest {
     pub max_output_tokens: Option<i64>,
     #[serde(default)]
     pub spend_limit_usd: Option<f64>,
+    #[serde(default)]
+    pub allow_local_exec: bool,
+    #[serde(default)]
+    pub execution_mode: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    /// Opt-in to include `draft` / `failed_validation` tasks. By default only
+    /// `validated` tasks are scheduled (fail-to-pass-verified task gate).
+    #[serde(default)]
+    pub allow_draft_experimental: bool,
+}
+
+impl StartArenaRequest {
+    pub fn normalized_execution_mode(&self) -> &str {
+        match self.execution_mode.as_deref().map(str::trim) {
+            Some("agentic") => "agentic",
+            _ => "patch",
+        }
+    }
+
+    pub fn normalized_max_turns(&self) -> u32 {
+        self.max_turns.unwrap_or(8).clamp(1, 20)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,9 +297,18 @@ pub trait ArenaProvider: Send + Sync {
 
 pub fn compose_prompt(task: &BenchmarkTaskFull) -> String {
     let mut prompt = task.prompt.clone();
+    if task.verification_type == "git_patch_test" {
+        prompt.push_str(
+            "\n\nReturn ONLY a valid unified diff (git apply compatible) inside a ```diff block or JSON response field.",
+        );
+    }
     if let Some(starter) = &task.starter_code {
         if !starter.trim().is_empty() {
-            prompt.push_str("\n\nStarter code:\n```\n");
+            if task.verification_type == "git_patch_test" {
+                prompt.push_str("\n\nTarget file context at base commit:\n```\n");
+            } else {
+                prompt.push_str("\n\nStarter code:\n```\n");
+            }
             prompt.push_str(starter);
             prompt.push_str("\n```");
         }
@@ -204,6 +353,39 @@ fn arena_response_schema() -> serde_json::Value {
     })
 }
 
+fn is_agentic_tool_context(system_context: Option<&str>) -> bool {
+    system_context
+        .map(|ctx| ctx.contains("\"action\":\"list_files\""))
+        .unwrap_or(false)
+}
+
+fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    let unfenced = if trimmed.starts_with("```") {
+        let rest = trimmed
+            .trim_start_matches('`')
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start_matches(['\r', '\n']);
+        rest.rfind("```").map(|end| &rest[..end]).unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    let value: serde_json::Value = serde_json::from_str(unfenced.trim())
+        .map_err(|_| anyhow!("arena model response is not valid JSON"))?;
+    if let Some(text) = value.get("response").and_then(|v| v.as_str()) {
+        return Ok(text.to_string());
+    }
+    if let Some(obj) = value.get("response").filter(|v| v.is_object()) {
+        return Ok(obj.to_string());
+    }
+    if agentic && value.get("action").and_then(|v| v.as_str()).is_some() {
+        return Ok(unfenced.trim().to_string());
+    }
+    Err(anyhow!(
+        "arena model response missing string 'response' field"
+    ))
+}
+
 impl ArenaProvider for FireworksArenaProvider {
     fn name(&self) -> &'static str {
         "fireworks"
@@ -234,7 +416,12 @@ impl ArenaProvider for FireworksArenaProvider {
         Box::pin(async move {
             let started = Instant::now();
             let schema = arena_response_schema();
-            let base_instruction = "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences.";
+            let agentic = is_agentic_tool_context(request.system_context.as_deref());
+            let base_instruction = if agentic {
+                "Return only JSON matching the schema: {\"response\": \"<one JSON tool action object>\"}. Put exactly one tool action object as a string in the response field, for example {\"response\":\"{\\\"action\\\":\\\"list_files\\\",\\\"path\\\":\\\".\\\"}\"}. Do not wrap the JSON in markdown fences."
+            } else {
+                "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences."
+            };
             let system_content = match request
                 .system_context
                 .as_deref()
@@ -264,13 +451,7 @@ impl ArenaProvider for FireworksArenaProvider {
                 allowed_event_ids: Vec::new(),
             };
             let response: CompletionResponse = self.client.complete(completion, cancel).await?;
-            let value: serde_json::Value = serde_json::from_str(response.content.trim())
-                .map_err(|_| anyhow!("arena model response is not valid JSON"))?;
-            let text = value
-                .get("response")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("arena model response missing string 'response' field"))?
-                .to_string();
+            let text = extract_arena_response_text(&response.content, agentic)?;
             let input_tokens = response.usage.prompt_tokens as i64;
             let output_tokens = response.usage.completion_tokens as i64;
             let cost =
@@ -546,6 +727,17 @@ pub fn list_runs(conn: &Connection) -> Result<Vec<ArenaRun>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+fn count_non_validated_tasks(conn: &Connection, benchmark_id: i64) -> Result<i64> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM benchmark_tasks
+         WHERE benchmark_id = ?1
+           AND (validation_status IS NULL OR LOWER(TRIM(validation_status)) != 'validated')",
+        params![benchmark_id],
+        |r| r.get(0),
+    )?;
+    Ok(count)
+}
+
 pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
     let exists: Option<i64> = conn
         .query_row(
@@ -557,9 +749,28 @@ pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
     if exists.is_none() {
         return Err(anyhow!("benchmark not found: {}", req.benchmark_id));
     }
-    let tasks = get_full_tasks(conn, req.benchmark_id)?;
-    if tasks.is_empty() {
+    let all_tasks = get_full_tasks(conn, req.benchmark_id)?;
+    if all_tasks.is_empty() {
         return Err(anyhow!("benchmark has no tasks"));
+    }
+    // Validated-only task gate: schedule `validated` tasks by default so runs
+    // never measure unverified (draft / failed_validation) task definitions.
+    let tasks: Vec<BenchmarkTaskFull> = if req.allow_draft_experimental {
+        all_tasks
+    } else {
+        all_tasks
+            .into_iter()
+            .filter(|task| task.validation_status.eq_ignore_ascii_case("validated"))
+            .collect()
+    };
+    if tasks.is_empty() {
+        let draft_count = count_non_validated_tasks(conn, req.benchmark_id)?;
+        return Err(anyhow!(
+            "benchmark {} has no validated tasks: {} task(s) are draft or failed_validation; \
+             run task validation first or set allow_draft_experimental=true",
+            req.benchmark_id,
+            draft_count
+        ));
     }
     let mut models: Vec<String> = Vec::new();
     for m in &req.models {
@@ -703,7 +914,14 @@ struct Job {
     task: BenchmarkTaskFull,
     model: String,
     attempt: i64,
-    estimate_usd: f64,
+    /// Micro-USD reserved from the shared spend ledger before the provider
+    /// call (0 for agentic jobs, which reserve per turn inside agent_loop).
+    reserved_micros: u64,
+}
+
+enum JobExecutionResult {
+    Standard(Result<ArenaResponse>),
+    Agentic(Result<super::agent_loop::AgenticTaskResult>),
 }
 
 fn sanitize_error(msg: &str) -> String {
@@ -750,6 +968,32 @@ pub async fn execute_run_with_context(
     system_context: Option<String>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    execute_run_with_options(
+        db,
+        provider,
+        run_id,
+        system_context,
+        cancel,
+        false,
+        "patch",
+        8,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_run_with_options(
+    db: Arc<Mutex<Connection>>,
+    provider: Arc<dyn ArenaProvider>,
+    run_id: i64,
+    system_context: Option<String>,
+    cancel: CancellationToken,
+    allow_local_exec: bool,
+    execution_mode: &str,
+    max_turns: u32,
+    allow_draft_experimental: bool,
+) -> Result<()> {
     let system_context = system_context
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -787,6 +1031,36 @@ pub async fn execute_run_with_context(
     }
 
     let concurrency = run.concurrency.clamp(1, 32) as usize;
+    let execution_mode = if execution_mode == "agentic" {
+        "agentic"
+    } else {
+        "patch"
+    }
+    .to_string();
+    let max_turns = max_turns.clamp(1, 20);
+    let max_output_tokens_u32 = run.max_output_tokens as u32;
+    // Apply the same validated-only task gate used by create_run so the
+    // scheduled jobs always match the run's recorded request plan.
+    let tasks: Vec<BenchmarkTaskFull> = if allow_draft_experimental {
+        tasks
+    } else {
+        tasks
+            .into_iter()
+            .filter(|task| task.validation_status.eq_ignore_ascii_case("validated"))
+            .collect()
+    };
+    if tasks.is_empty() {
+        let conn = db.lock().unwrap();
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE arena_runs SET status='failed', finished_at=?1 WHERE id=?2",
+            params![now, run_id],
+        )?;
+        return Err(anyhow!(
+            "arena run {run_id} has no validated tasks to execute; run task validation first \
+             or set allow_draft_experimental=true"
+        ));
+    }
     let mut jobs = Vec::new();
     for task in &tasks {
         for model in &run.models {
@@ -795,7 +1069,7 @@ pub async fn execute_run_with_context(
                     task: task.clone(),
                     model: model.clone(),
                     attempt,
-                    estimate_usd: 0.0,
+                    reserved_micros: 0,
                 });
             }
         }
@@ -803,13 +1077,15 @@ pub async fn execute_run_with_context(
     let total_jobs = jobs.len();
     let mut next_idx = 0usize;
     let mut completed = 0i64;
+    let mut ok_rows = 0i64;
+    let mut error_rows = 0i64;
     let mut spent = 0.0f64;
-    let mut reserved = 0.0f64;
     let mut budget_stopped = false;
     let mut cancelled = false;
     let semaphore = Arc::new(Semaphore::new(concurrency));
-    let mut join_set: JoinSet<(Job, Result<ArenaResponse>)> = JoinSet::new();
+    let mut join_set: JoinSet<(Job, JobExecutionResult)> = JoinSet::new();
     let spend_limit = run.spend_limit_usd;
+    let shared_spend_micros = Arc::new(AtomicU64::new(0));
 
     while next_idx < total_jobs || !join_set.is_empty() {
         if cancel.is_cancelled() {
@@ -831,22 +1107,46 @@ pub async fn execute_run_with_context(
                     run_id, job.task.id, job.model, job.attempt
                 ),
             };
-            let estimate = provider.estimate_cost_usd(&arena_req);
+            let job_agentic = execution_mode == "agentic"
+                && job.task.verification_type == "git_patch_test"
+                && allow_local_exec;
             if let Some(limit) = spend_limit {
-                let Some(est) = estimate else {
-                    // Cannot estimate cost: stop scheduling new requests to enforce budget safely.
-                    budget_stopped = true;
-                    break;
-                };
-                if spent + reserved + est > limit + 1e-9 {
-                    budget_stopped = true;
-                    break;
+                let limit_micros = usd_to_micros(limit);
+                if job_agentic {
+                    // The agentic loop enforces the hard cap per turn with its
+                    // own atomic reservations; only avoid spawning hopeless
+                    // jobs when the cap is already exhausted.
+                    if shared_spend_micros.load(Ordering::SeqCst) >= limit_micros {
+                        budget_stopped = true;
+                        break;
+                    }
+                    if let Err(reason) = spend_limit_cost_estimate(provider.as_ref(), &arena_req) {
+                        let conn = db.lock().unwrap();
+                        record_pricing_guard_block(&conn, run_id, &job, &reason)?;
+                        drop(conn);
+                        budget_stopped = true;
+                        break;
+                    }
+                } else {
+                    // Hard pre-flight reservation: atomically reserve the
+                    // estimated request cost BEFORE firing the provider call.
+                    let est = match spend_limit_cost_estimate(provider.as_ref(), &arena_req) {
+                        Ok(est) => est,
+                        Err(reason) => {
+                            let conn = db.lock().unwrap();
+                            record_pricing_guard_block(&conn, run_id, &job, &reason)?;
+                            drop(conn);
+                            budget_stopped = true;
+                            break;
+                        }
+                    };
+                    let est_micros = usd_to_micros(est);
+                    if !try_reserve_micros(&shared_spend_micros, est_micros, limit_micros) {
+                        budget_stopped = true;
+                        break;
+                    }
+                    job.reserved_micros = est_micros;
                 }
-                job.estimate_usd = est;
-                reserved += est;
-            } else {
-                job.estimate_usd = estimate.unwrap_or(0.0);
-                reserved += job.estimate_usd;
             }
             let permit = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -865,8 +1165,35 @@ pub async fn execute_run_with_context(
             let provider_clone = provider.clone();
             let cancel_clone = cancel.clone();
             let job_for_spawn = job.clone();
+            let execution_mode_clone = execution_mode.clone();
+            let system_context_clone = system_context.clone();
+            let shared_spend_clone = shared_spend_micros.clone();
             join_set.spawn(async move {
-                let result = provider_clone.generate(arena_req, &cancel_clone).await;
+                let agentic_eligible = execution_mode_clone == "agentic"
+                    && job_for_spawn.task.verification_type == "git_patch_test"
+                    && allow_local_exec;
+                let result = if agentic_eligible {
+                    JobExecutionResult::Agentic(
+                        super::agent_loop::run_agentic_task(
+                            provider_clone,
+                            job_for_spawn.task.clone(),
+                            job_for_spawn.model.clone(),
+                            run_id,
+                            job_for_spawn.attempt,
+                            max_turns,
+                            max_output_tokens_u32,
+                            system_context_clone,
+                            &cancel_clone,
+                            spend_limit,
+                            &shared_spend_clone,
+                        )
+                        .await,
+                    )
+                } else {
+                    JobExecutionResult::Standard(
+                        provider_clone.generate(arena_req, &cancel_clone).await,
+                    )
+                };
                 drop(permit);
                 (job_for_spawn, result)
             });
@@ -890,7 +1217,6 @@ pub async fn execute_run_with_context(
             Ok(v) => v,
             Err(_) => continue,
         };
-        reserved = (reserved - job.estimate_usd).max(0.0);
         if cancel.is_cancelled() {
             cancelled = true;
             join_set.abort_all();
@@ -899,8 +1225,9 @@ pub async fn execute_run_with_context(
         let conn = db.lock().unwrap();
         let now = now_rfc3339();
         match result {
-            Ok(resp) => {
-                let outcome = verify_task(&job.task, &resp.response_text);
+            JobExecutionResult::Standard(Ok(resp)) => {
+                let outcome =
+                    verify_task_with_options(&job.task, &resp.response_text, allow_local_exec);
                 let status = if outcome.passed { "passed" } else { "failed" };
                 let verifier_json =
                     serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
@@ -944,14 +1271,21 @@ pub async fn execute_run_with_context(
                         now
                     ],
                 )?;
+                // Adjust the reservation by actual minus reserved (single net step).
+                usd_adjust_micros(
+                    &shared_spend_micros,
+                    usd_to_micros(cost),
+                    job.reserved_micros,
+                );
                 spent += cost;
                 completed += 1;
+                ok_rows += 1;
                 conn.execute(
                     "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
                     params![completed, spent, run_id],
                 )?;
             }
-            Err(e) => {
+            JobExecutionResult::Standard(Err(e)) => {
                 let msg = sanitize_error(&e.to_string());
                 if msg.contains("cancelled") && cancel.is_cancelled() {
                     cancelled = true;
@@ -961,6 +1295,91 @@ pub async fn execute_run_with_context(
                 let verifier_json = json!({
                     "passed": false,
                     "reason": "provider error",
+                    "error": msg,
+                })
+                .to_string();
+                // Provider error: release the unused reservation.
+                usd_adjust_micros(&shared_spend_micros, 0, job.reserved_micros);
+                conn.execute(
+                    "INSERT INTO arena_results (
+                        run_id, task_id, model, attempt, status, response_text,
+                        verifier_output_json, input_tokens, output_tokens, latency_ms,
+                        cost_usd, error_message, created_at
+                     ) VALUES (?1,?2,?3,?4,'error',NULL,?5,0,0,0,0.0,?6,?7)
+                     ON CONFLICT(run_id, task_id, model, attempt) DO UPDATE SET
+                        status='error', response_text=NULL,
+                        verifier_output_json=excluded.verifier_output_json,
+                        input_tokens=0, output_tokens=0, latency_ms=0, cost_usd=0.0,
+                        error_message=excluded.error_message, created_at=excluded.created_at",
+                    params![
+                        run_id,
+                        job.task.id,
+                        job.model,
+                        job.attempt,
+                        verifier_json,
+                        msg,
+                        now
+                    ],
+                )?;
+                completed += 1;
+                error_rows += 1;
+                conn.execute(
+                    "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                    params![completed, spent, run_id],
+                )?;
+            }
+            JobExecutionResult::Agentic(Ok(agentic)) => {
+                let status = if agentic.passed { "passed" } else { "failed" };
+                conn.execute(
+                    "INSERT INTO arena_results (
+                        run_id, task_id, model, attempt, status, response_text,
+                        verifier_output_json, input_tokens, output_tokens, latency_ms,
+                        cost_usd, error_message, created_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12)
+                     ON CONFLICT(run_id, task_id, model, attempt) DO UPDATE SET
+                        status=excluded.status, response_text=excluded.response_text,
+                        verifier_output_json=excluded.verifier_output_json,
+                        input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                        latency_ms=excluded.latency_ms, cost_usd=excluded.cost_usd,
+                        error_message=NULL, created_at=excluded.created_at",
+                    params![
+                        run_id,
+                        job.task.id,
+                        job.model,
+                        job.attempt,
+                        status,
+                        agentic.response_text,
+                        agentic.verifier_output_json,
+                        agentic.input_tokens,
+                        agentic.output_tokens,
+                        agentic.latency_ms,
+                        agentic.cost_usd,
+                        now
+                    ],
+                )?;
+                spent += agentic.cost_usd;
+                completed += 1;
+                ok_rows += 1;
+                if agentic.budget_exceeded {
+                    // Any job stopped by the spend cap makes the run
+                    // "budget_exhausted" (never "completed").
+                    budget_stopped = true;
+                }
+                conn.execute(
+                    "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                    params![completed, spent, run_id],
+                )?;
+            }
+            JobExecutionResult::Agentic(Err(e)) => {
+                let msg = sanitize_error(&e.to_string());
+                if msg.contains("cancelled") && cancel.is_cancelled() {
+                    cancelled = true;
+                    join_set.abort_all();
+                    break;
+                }
+                let verifier_json = json!({
+                    "passed": false,
+                    "reason": "agentic execution error",
                     "error": msg,
                 })
                 .to_string();
@@ -986,6 +1405,7 @@ pub async fn execute_run_with_context(
                     ],
                 )?;
                 completed += 1;
+                error_rows += 1;
                 conn.execute(
                     "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
                     params![completed, spent, run_id],
@@ -997,8 +1417,21 @@ pub async fn execute_run_with_context(
 
     let conn = db.lock().unwrap();
     let now = now_rfc3339();
+    // Explicit terminal run status:
+    // - "cancelled": the run was cancelled.
+    // - "budget_exhausted": any job was stopped by the spend cap.
+    // - "provider_failure": every attempted job errored due to provider errors.
+    // - "partially_completed": some jobs finished, others errored or were skipped.
+    // - "completed": only when all scheduled requests finished normally.
+    let skipped = total_jobs as i64 - completed;
     let status = if cancelled || cancel.is_cancelled() {
         "cancelled"
+    } else if budget_stopped {
+        "budget_exhausted"
+    } else if ok_rows == 0 && error_rows > 0 {
+        "provider_failure"
+    } else if error_rows > 0 || skipped > 0 {
+        "partially_completed"
     } else {
         "completed"
     };
@@ -1032,17 +1465,33 @@ pub async fn run_arena_with_context(
         let conn = db.lock().unwrap();
         create_run(&conn, &req)?
     };
-    execute_run_with_context(db.clone(), provider, run_id, system_context, cancel).await?;
+    execute_run_with_options(
+        db.clone(),
+        provider,
+        run_id,
+        system_context,
+        cancel,
+        req.allow_local_exec,
+        req.normalized_execution_mode(),
+        req.normalized_max_turns(),
+        req.allow_draft_experimental,
+    )
+    .await?;
     let conn = db.lock().unwrap();
     get_run_detail(&conn, run_id)?.ok_or_else(|| anyhow!("arena run not found after execution"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_created_run(
     db: Arc<Mutex<Connection>>,
     provider: Arc<dyn ArenaProvider>,
     run_id: i64,
     system_context: Option<String>,
     cancel: CancellationToken,
+    allow_local_exec: bool,
+    execution_mode: String,
+    max_turns: u32,
+    allow_draft_experimental: bool,
 ) {
     active_tokens()
         .lock()
@@ -1050,8 +1499,18 @@ fn spawn_created_run(
         .insert(run_id, cancel.clone());
     let db2 = db.clone();
     tokio::spawn(async move {
-        let result =
-            execute_run_with_context(db2.clone(), provider, run_id, system_context, cancel).await;
+        let result = execute_run_with_options(
+            db2.clone(),
+            provider,
+            run_id,
+            system_context,
+            cancel,
+            allow_local_exec,
+            &execution_mode,
+            max_turns,
+            allow_draft_experimental,
+        )
+        .await;
         if let Err(e) = result {
             let conn = db2.lock().unwrap();
             let now = now_rfc3339();
@@ -1081,11 +1540,25 @@ pub async fn start_arena_run_with_context(
     system_context: Option<String>,
     cancel: CancellationToken,
 ) -> Result<i64> {
+    let allow_local_exec = req.allow_local_exec;
+    let execution_mode = req.normalized_execution_mode().to_string();
+    let max_turns = req.normalized_max_turns();
+    let allow_draft_experimental = req.allow_draft_experimental;
     let run_id = {
         let conn = db.lock().unwrap();
         create_run(&conn, &req)?
     };
-    spawn_created_run(db, provider, run_id, system_context, cancel);
+    spawn_created_run(
+        db,
+        provider,
+        run_id,
+        system_context,
+        cancel,
+        allow_local_exec,
+        execution_mode,
+        max_turns,
+        allow_draft_experimental,
+    );
     Ok(run_id)
 }
 
@@ -1449,6 +1922,12 @@ pub fn create_ab_run(
         concurrency: req.concurrency,
         max_output_tokens: req.max_output_tokens,
         spend_limit_usd: per_run_spend,
+        allow_local_exec: req.allow_local_exec,
+        execution_mode: None,
+        max_turns: None,
+        // A/B context comparisons are an explicitly opt-in experimental flow
+        // and keep their historical behavior of scheduling non-validated tasks.
+        allow_draft_experimental: true,
     };
 
     let artifact_title = req
@@ -1517,6 +1996,10 @@ pub async fn start_ab_run(
         created.response.baseline_run_id,
         None,
         CancellationToken::new(),
+        req.allow_local_exec,
+        "patch".to_string(),
+        8,
+        true,
     );
     spawn_created_run(
         db,
@@ -1524,6 +2007,10 @@ pub async fn start_ab_run(
         created.response.optimized_run_id,
         Some(created.system_context),
         CancellationToken::new(),
+        req.allow_local_exec,
+        "patch".to_string(),
+        8,
+        true,
     );
     Ok(created.response)
 }
@@ -1538,21 +2025,29 @@ pub async fn run_ab_comparison(
         let conn = db.lock().unwrap();
         create_ab_run(&conn, req)?
     };
-    execute_run_with_context(
+    execute_run_with_options(
         db.clone(),
         provider.clone(),
         created.response.baseline_run_id,
         None,
         CancellationToken::new(),
+        req.allow_local_exec,
+        "patch",
+        8,
+        true,
     )
     .await
     .map_err(AbRunError::Internal)?;
-    execute_run_with_context(
+    execute_run_with_options(
         db.clone(),
         provider,
         created.response.optimized_run_id,
         Some(created.system_context),
         CancellationToken::new(),
+        req.allow_local_exec,
+        "patch",
+        8,
+        true,
     )
     .await
     .map_err(AbRunError::Internal)?;
@@ -1817,8 +2312,8 @@ mod tests {
                     verification_type: "exact_match".to_string(),
                     verification_spec_json: format!(r#"{{"expected":"{expected}"}}"#),
                     reference_solution: Some(expected.to_string()),
-                    validation_status: None,
-                    validation_report_json: None,
+                    validation_status: Some("validated".to_string()),
+                    validation_report_json: Some("{}".to_string()),
                 },
             )
             .unwrap();
@@ -1850,6 +2345,10 @@ mod tests {
                 concurrency: Some(2),
                 max_output_tokens: Some(128),
                 spend_limit_usd: None,
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
             },
             CancellationToken::new(),
         )
@@ -1877,6 +2376,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_model_pricing_is_blocked_under_spend_limit() {
+        let db = Arc::new(Mutex::new(test_db()));
+        let benchmark_id = {
+            let conn = db.lock().unwrap();
+            benchmark_with_tasks(&conn)
+        };
+        // Default mock cost is 0.0, which used to look like "free" even for an
+        // unpriced model name.
+        let provider =
+            Arc::new(MockArenaProvider::new().with_model_default("mystery-model-xyz", "1"));
+        let provider_trait: Arc<dyn ArenaProvider> = provider.clone();
+        let detail = run_arena(
+            db,
+            provider_trait,
+            StartArenaRequest {
+                benchmark_id,
+                models: vec!["mystery-model-xyz".to_string()],
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(64),
+                spend_limit_usd: Some(1.0),
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider.calls(), 0);
+        assert_eq!(detail.run.status, "budget_exhausted");
+        assert_eq!(detail.run.completed_requests, 0);
+        let blocked = detail
+            .results
+            .iter()
+            .find(|r| {
+                r.error_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("unknown model pricing cannot be bounded by estimated spend limit")
+            })
+            .expect("blocked job must record a clear pricing guard error");
+        assert_eq!(blocked.status, "error");
+    }
+
+    #[tokio::test]
     async fn spend_limit_stops_scheduling_new_requests() {
         let db = Arc::new(Mutex::new(test_db()));
         let benchmark_id = {
@@ -1899,12 +2445,16 @@ mod tests {
                 concurrency: Some(1),
                 max_output_tokens: Some(64),
                 spend_limit_usd: Some(0.15),
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
             },
             CancellationToken::new(),
         )
         .await
         .unwrap();
-        assert_eq!(detail.run.status, "completed");
+        assert_eq!(detail.run.status, "budget_exhausted");
         assert_eq!(detail.run.total_requests, 2);
         assert_eq!(detail.run.completed_requests, 1);
         assert_eq!(provider.calls(), 1);
@@ -1938,6 +2488,10 @@ mod tests {
                     concurrency: Some(1),
                     max_output_tokens: Some(64),
                     spend_limit_usd: None,
+                    allow_local_exec: false,
+                    execution_mode: None,
+                    max_turns: None,
+                    allow_draft_experimental: false,
                 },
                 token_clone,
             )
@@ -1974,6 +2528,10 @@ mod tests {
                 concurrency: Some(1),
                 max_output_tokens: Some(64),
                 spend_limit_usd: None,
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
             },
             CancellationToken::new(),
         )
@@ -1982,6 +2540,90 @@ mod tests {
         assert_eq!(detail.results.len(), 2);
         assert!(detail.results.iter().all(|r| r.status == "error"));
         assert!(detail.results.iter().all(|r| r.error_message.is_some()));
+        // All jobs errored due to provider errors: explicit terminal status.
+        assert_eq!(detail.run.status, "provider_failure");
+    }
+
+    #[test]
+    fn validated_only_gate_blocks_draft_tasks_unless_opted_in() {
+        let conn = test_db();
+        let benchmark_id = create_benchmark(
+            &conn,
+            &NewBenchmark {
+                name: "Validation gate".to_string(),
+                description: None,
+                version: Some("1".to_string()),
+                origin: Some("synthetic".to_string()),
+                language: Some("Python".to_string()),
+            },
+        )
+        .unwrap();
+        let insert = |title: &str, status: Option<&str>| {
+            insert_task(
+                &conn,
+                benchmark_id,
+                &NewBenchmarkTask {
+                    title: title.to_string(),
+                    category: Some("feature_dev".to_string()),
+                    difficulty: Some("easy".to_string()),
+                    origin: Some("synthetic".to_string()),
+                    source_session_id: None,
+                    prompt: "Return 1".to_string(),
+                    starter_code: Some("return 0".to_string()),
+                    constraints_json: Some("[]".to_string()),
+                    verification_type: "exact_match".to_string(),
+                    verification_spec_json: r#"{"expected":"1"}"#.to_string(),
+                    reference_solution: Some("1".to_string()),
+                    validation_status: status.map(str::to_string),
+                    validation_report_json: Some("{}".to_string()),
+                },
+            )
+            .unwrap()
+        };
+        insert("Draft task", Some("draft"));
+        insert("Failed task", Some("failed_validation"));
+
+        let base_req = |allow_draft: bool| StartArenaRequest {
+            benchmark_id,
+            models: vec!["model-a".to_string()],
+            attempts_per_task: Some(1),
+            concurrency: Some(1),
+            max_output_tokens: Some(64),
+            spend_limit_usd: None,
+            allow_local_exec: false,
+            execution_mode: None,
+            max_turns: None,
+            allow_draft_experimental: allow_draft,
+        };
+
+        // Default: no validated tasks -> clear 400 error from start_arena_run.
+        let err = create_run(&conn, &base_req(false)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no validated tasks"), "{msg}");
+        assert!(msg.contains("draft or failed_validation"), "{msg}");
+
+        // Explicit opt-in flag allows the experimental draft tasks.
+        let run_id = create_run(&conn, &base_req(true)).unwrap();
+        let total: i64 = conn
+            .query_row(
+                "SELECT total_requests FROM arena_runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 2);
+
+        // Mixed benchmark: only the validated task is scheduled by default.
+        insert("Validated task", Some("validated"));
+        let filtered_run = create_run(&conn, &base_req(false)).unwrap();
+        let filtered_total: i64 = conn
+            .query_row(
+                "SELECT total_requests FROM arena_runs WHERE id = ?1",
+                params![filtered_run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(filtered_total, 1);
     }
 
     fn test_db_with_ab() -> Connection {
@@ -1990,6 +2632,23 @@ mod tests {
             .unwrap();
         crate::benchmarks::apply_ab_migration(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn arena_response_extraction_handles_wrapped_and_direct_agentic_actions() {
+        let wrapped = r#"{"response":"{\"action\":\"list_files\",\"path\":\".\"}"}"#;
+        assert_eq!(
+            extract_arena_response_text(wrapped, true).unwrap(),
+            r#"{"action":"list_files","path":"."}"#
+        );
+        let direct = r#"{"action":"read_file","path":"calc.py"}"#;
+        assert_eq!(extract_arena_response_text(direct, true).unwrap(), direct);
+        assert!(extract_arena_response_text(direct, false).is_err());
+        let fenced = "```json\n{\"response\":\"{\\\"action\\\":\\\"finish\\\"}\"}\n```";
+        assert_eq!(
+            extract_arena_response_text(fenced, true).unwrap(),
+            r#"{"action":"finish"}"#
+        );
     }
 
     #[test]
@@ -2017,6 +2676,10 @@ mod tests {
                 concurrency: Some(1),
                 max_output_tokens: Some(64),
                 spend_limit_usd: None,
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
             },
         )
         .unwrap();
@@ -2091,6 +2754,7 @@ mod tests {
                 concurrency: Some(2),
                 max_output_tokens: Some(128),
                 spend_limit_usd: Some(2.0),
+                allow_local_exec: false,
             },
         )
         .await
@@ -2200,6 +2864,7 @@ mod tests {
                 concurrency: None,
                 max_output_tokens: None,
                 spend_limit_usd: None,
+                allow_local_exec: false,
             },
         )
         .unwrap_err();
@@ -2218,6 +2883,7 @@ mod tests {
                 concurrency: None,
                 max_output_tokens: None,
                 spend_limit_usd: None,
+                allow_local_exec: false,
             },
         )
         .unwrap_err();
@@ -2236,6 +2902,7 @@ mod tests {
                 concurrency: None,
                 max_output_tokens: None,
                 spend_limit_usd: None,
+                allow_local_exec: false,
             },
         )
         .unwrap_err();
@@ -2254,6 +2921,7 @@ mod tests {
                 concurrency: Some(1),
                 max_output_tokens: Some(64),
                 spend_limit_usd: Some(0.5),
+                allow_local_exec: false,
             },
         )
         .unwrap();
@@ -2263,5 +2931,280 @@ mod tests {
             Some("Custom hint")
         );
         assert_eq!(created.response.artifact_id, None);
+    }
+}
+
+#[cfg(test)]
+mod executable_arena_tests {
+    use super::*;
+    use crate::benchmarks::grounded::compile_benchmark_from_environment;
+    use crate::benchmarks::leaderboard::{get_leaderboard_with_mode, LEADERBOARD_MODE_EXPLORATORY};
+    use crate::environments::executor::{
+        mine_git_episode, verify_fail_to_pass, MineGitRequest, VerifyGateRequest,
+    };
+    use rusqlite::Connection;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CODE_PATCH: &str = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n";
+    const WRONG_PATCH: &str = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a * b\n";
+    const BAD_PATCH: &str = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def missing(a, b):\n-    return a - b\n+    return a + b\n";
+    const VERIFY_CMD: &str = "python -m unittest test_calc";
+
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in [
+            include_str!("../../migrations/001_initial.sql"),
+            include_str!("../../migrations/007_benchmarks_arena.sql"),
+            include_str!("../../migrations/008_environments_lab.sql"),
+            include_str!("../../migrations/010_executable_benchmarks.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        crate::database::ensure_environment_execution_columns(&conn).unwrap();
+        conn
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn make_repo() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_arena_patch_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.email", "fixture@example.test"]);
+        git(&dir, &["config", "user.name", "Fixture"]);
+        fs::write(dir.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["commit", "-q", "-m", "base"])
+            .env("GIT_AUTHOR_DATE", "2026-01-01T10:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T10:00:00Z")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(dir.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(
+            dir.join("test_calc.py"),
+            "import unittest\nfrom calc import add\n\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\nif __name__ == '__main__':\n    unittest.main()\n",
+        )
+        .unwrap();
+        git(&dir, &["add", "-A"]);
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["commit", "-q", "-m", "fix and test"])
+            .env("GIT_AUTHOR_DATE", "2026-01-02T10:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-02T10:00:00Z")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        dir
+    }
+
+    #[tokio::test]
+    async fn git_patch_arena_grades_good_wrong_and_bad_diffs() {
+        let db = Arc::new(Mutex::new(test_db()));
+        let (env_id, repo) = {
+            let conn = db.lock().unwrap();
+            let repo = make_repo();
+            conn.execute(
+                "INSERT INTO environments (
+                    name, origin, repo_path, language, verify_cmd, readiness_json, spec_json,
+                    checklist_json, status, docker_available, created_at, updated_at
+                 ) VALUES ('calc-fix', 'reconstructed', ?1, 'Python', ?2, '{}', ?3, '[]', 'candidate', 0,
+                           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![
+                    repo.to_string_lossy().to_string(),
+                    VERIFY_CMD,
+                    serde_json::json!({
+                        "started_at": "2026-01-01T12:00:00Z",
+                        "ended_at": "2026-01-02T11:00:00Z",
+                        "objective": "Fix add() so the added unit test passes"
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            let env_id = conn.last_insert_rowid();
+            mine_git_episode(&conn, env_id, &MineGitRequest::default()).unwrap();
+            let verified = verify_fail_to_pass(
+                &conn,
+                env_id,
+                &VerifyGateRequest {
+                    confirm_execution: true,
+                    timeout_secs: Some(30),
+                    prefer_docker: Some(false),
+                },
+            )
+            .unwrap();
+            assert!(verified.verification.verified_fail_to_pass);
+            (env_id, repo)
+        };
+        let detail = compile_benchmark_from_environment(
+            db.clone(),
+            None,
+            "unconfigured",
+            env_id,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let benchmark_id = detail.benchmark.id;
+        let provider = Arc::new(
+            MockArenaProvider::new()
+                .with_model_default(
+                    "model-good",
+                    &format!("```diff\n{}\n```", CODE_PATCH.trim()),
+                )
+                .with_model_default("model-wrong", WRONG_PATCH)
+                .with_model_default("model-bad-diff", BAD_PATCH),
+        );
+        let provider_trait: Arc<dyn ArenaProvider> = provider.clone();
+        let run_detail = run_arena(
+            db.clone(),
+            provider_trait,
+            StartArenaRequest {
+                benchmark_id,
+                models: vec![
+                    "model-good".to_string(),
+                    "model-wrong".to_string(),
+                    "model-bad-diff".to_string(),
+                ],
+                attempts_per_task: Some(1),
+                concurrency: Some(3),
+                max_output_tokens: Some(2048),
+                spend_limit_usd: None,
+                allow_local_exec: true,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_detail.results.len(), 3);
+        let good = run_detail
+            .results
+            .iter()
+            .find(|r| r.model == "model-good")
+            .unwrap();
+        assert_eq!(
+            good.status, "passed",
+            "good verifier output: {}",
+            good.verifier_output_json
+        );
+        let good_out =
+            serde_json::from_str::<serde_json::Value>(&good.verifier_output_json).unwrap();
+        assert_eq!(good_out["details"]["patch_applied"], true);
+        assert_eq!(good_out["details"]["exit_code"], 0);
+        let wrong = run_detail
+            .results
+            .iter()
+            .find(|r| r.model == "model-wrong")
+            .unwrap();
+        assert_eq!(wrong.status, "failed");
+        let wrong_out =
+            serde_json::from_str::<serde_json::Value>(&wrong.verifier_output_json).unwrap();
+        assert_eq!(wrong_out["details"]["patch_applied"], true);
+        assert_ne!(wrong_out["details"]["exit_code"], 0);
+        let bad = run_detail
+            .results
+            .iter()
+            .find(|r| r.model == "model-bad-diff")
+            .unwrap();
+        assert_eq!(bad.status, "failed");
+        let bad_out = serde_json::from_str::<serde_json::Value>(&bad.verifier_output_json).unwrap();
+        assert_eq!(bad_out["details"]["patch_applied"], false);
+
+        let leaderboard = {
+            let conn = db.lock().unwrap();
+            get_leaderboard_with_mode(
+                &conn,
+                Some(benchmark_id),
+                Some("best_quality"),
+                LEADERBOARD_MODE_EXPLORATORY,
+            )
+            .unwrap()
+        };
+        let pass_rate = |model: &str| {
+            leaderboard
+                .models
+                .iter()
+                .find(|m| m.model == model)
+                .map(|m| m.pass_rate)
+                .unwrap_or(-1.0)
+        };
+        assert!((pass_rate("model-good") - 1.0).abs() < 1e-9);
+        assert!((pass_rate("model-wrong") - 0.0).abs() < 1e-9);
+        assert!((pass_rate("model-bad-diff") - 0.0).abs() < 1e-9);
+
+        // Explicit opt-out refuses local execution safely.
+        let provider2 = Arc::new(MockArenaProvider::new().with_model_default(
+            "model-good",
+            &format!("```diff\n{}\n```", CODE_PATCH.trim()),
+        ));
+        let provider2_trait: Arc<dyn ArenaProvider> = provider2.clone();
+        let refused = run_arena(
+            db,
+            provider2_trait,
+            StartArenaRequest {
+                benchmark_id,
+                models: vec!["model-good".to_string()],
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(1024),
+                spend_limit_usd: None,
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused.results.len(), 1);
+        assert_eq!(refused.results[0].status, "failed");
+        let refused_out =
+            serde_json::from_str::<serde_json::Value>(&refused.results[0].verifier_output_json)
+                .unwrap();
+        assert!(refused_out["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("allow_local_exec=true"));
+        assert_eq!(refused_out["details"]["execution_mode"], "disabled");
+        assert_eq!(provider2.calls(), 1);
+        let worktrees = git(&repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(worktrees.matches("worktree ").count(), 1);
+        assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
+        let _ = fs::remove_dir_all(&repo);
     }
 }
