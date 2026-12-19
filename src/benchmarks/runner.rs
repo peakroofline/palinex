@@ -8,9 +8,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +50,8 @@ pub(crate) fn micros_to_usd(micros: u64) -> f64 {
 const UNKNOWN_PRICING_SPEND_GUARD: &str =
     "unknown model pricing cannot be bounded by estimated spend limit";
 
+const SKIPPED_UNPRICED_MODEL_ERROR: &str = "skipped: model pricing unknown under spend limit";
+
 fn model_is_explicitly_free(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.contains(":free")
@@ -84,7 +84,7 @@ fn spend_limit_cost_estimate(
     }
 }
 
-fn record_pricing_guard_block(
+fn record_skipped_model_error(
     conn: &Connection,
     run_id: i64,
     job: &Job,
@@ -93,7 +93,7 @@ fn record_pricing_guard_block(
     let now = now_rfc3339();
     let verifier_json = json!({
         "passed": false,
-        "reason": "spend limit pricing guard",
+        "reason": "provider error",
         "error": reason,
     })
     .to_string();
@@ -428,29 +428,17 @@ fn is_agentic_tool_context(system_context: Option<&str>) -> bool {
 }
 
 fn prompt_requests_python_code(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    lower.contains("python")
-        && (lower.contains("```python")
-            || lower.contains("solution.py")
-            || lower.contains("test_solution.py")
-            || lower.contains("python source code")
-            || lower.contains("python standard library")
-            || lower.contains("unittest"))
+    // `compose_prompt` only appends this instruction for `python_exec` tasks.
+    // Checking it avoids misclassifying JSON tasks that merely include a
+    // Python starter snippet or code fence.
+    prompt.contains("Return ONLY the complete Python source code")
 }
 
-fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
-    let trimmed = raw.trim();
-    let unfenced = if trimmed.starts_with("```") {
-        let rest = trimmed
-            .trim_start_matches('`')
-            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-            .trim_start_matches(['\r', '\n']);
-        rest.rfind("```").map(|end| &rest[..end]).unwrap_or(rest)
-    } else {
-        trimmed
-    };
-    let value: serde_json::Value = serde_json::from_str(unfenced.trim())
-        .map_err(|_| anyhow!("arena model response is not valid JSON"))?;
+fn extract_json_arena_response(
+    value: serde_json::Value,
+    raw_json: &str,
+    agentic: bool,
+) -> Result<String> {
     if let Some(text) = value.get("response").and_then(|v| v.as_str()) {
         return Ok(text.to_string());
     }
@@ -458,11 +446,54 @@ fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
         return Ok(obj.to_string());
     }
     if agentic && value.get("action").and_then(|v| v.as_str()).is_some() {
-        return Ok(unfenced.trim().to_string());
+        return Ok(raw_json.trim().to_string());
     }
     Err(anyhow!(
         "arena model response missing string 'response' field"
     ))
+}
+
+fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("arena model response is empty"));
+    }
+    if trimmed.starts_with("```") {
+        let rest = trimmed
+            .trim_start_matches('`')
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .trim_start_matches(['\r', '\n']);
+        let inner = rest.rfind("```").map(|end| &rest[..end]).unwrap_or(rest);
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Err(anyhow!("arena model response fence is empty"));
+        }
+        if inner.starts_with('{') || inner.starts_with('[') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(inner) {
+                return extract_json_arena_response(value, inner, agentic);
+            }
+        }
+        return Ok(inner.to_string());
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(value) => extract_json_arena_response(value, trimmed, agentic),
+        Err(_) => {
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return Err(anyhow!("arena model response is not valid JSON"));
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
+fn arena_base_instruction(agentic: bool, python_code_requested: bool) -> &'static str {
+    if agentic {
+        "Return only JSON matching the schema: {\"response\": \"<one JSON tool action object>\"}. Put exactly one tool action object as a string in the response field, for example {\"response\":\"{\\\"action\\\":\\\"list_files\\\",\\\"path\\\":\\\".\\\"}\"}. Do not wrap the JSON in markdown fences."
+    } else if python_code_requested {
+        "Answer the benchmark task. The prompt asks for Python code: return only JSON matching the schema: {\"response\": \"<complete Python source code only>\"}. Put the full Python source code in the response string, using only the Python standard library, with no markdown fences and no extra prose."
+    } else {
+        "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences."
+    }
 }
 
 impl ArenaProvider for FireworksArenaProvider {
@@ -497,13 +528,7 @@ impl ArenaProvider for FireworksArenaProvider {
             let schema = arena_response_schema();
             let agentic = is_agentic_tool_context(request.system_context.as_deref());
             let python_code_requested = prompt_requests_python_code(&request.prompt);
-            let base_instruction = if agentic {
-                "Return only JSON matching the schema: {\"response\": \"<one JSON tool action object>\"}. Put exactly one tool action object as a string in the response field, for example {\"response\":\"{\\\"action\\\":\\\"list_files\\\",\\\"path\\\":\\\".\\\"}\"}. Do not wrap the JSON in markdown fences."
-            } else if python_code_requested {
-                "Answer the benchmark task. The prompt asks for Python code: return only JSON matching the schema: {\"response\": \"<complete Python source code only>\"}. Put the full Python source code in the response string, using only the Python standard library, with no markdown fences and no extra prose."
-            } else {
-                "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences."
-            };
+            let base_instruction = arena_base_instruction(agentic, python_code_requested);
             let system_content = match request
                 .system_context
                 .as_deref()
@@ -561,6 +586,323 @@ impl ArenaProvider for FireworksArenaProvider {
                     response.model
                 },
             })
+        })
+    }
+}
+
+/// OpenRouter chat-completions provider supporting provider-prefixed model
+/// slugs (for example `anthropic/claude-sonnet-5.5`, `openai/gpt-5.6-luna`).
+pub struct OpenRouterArenaProvider {
+    pub api_key: String,
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl OpenRouterArenaProvider {
+    pub fn new(api_key: String, base_url: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            api_key,
+            base_url,
+            http,
+        }
+    }
+}
+
+impl ArenaProvider for OpenRouterArenaProvider {
+    fn name(&self) -> &'static str {
+        "openrouter"
+    }
+
+    fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+        let context_chars = request
+            .system_context
+            .as_deref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let prompt_tokens = estimate_tokens(request.prompt.chars().count() + context_chars + 300);
+        let output_tokens = request.max_output_tokens as i64;
+        pricing::estimate_cost_usd(&request.model, prompt_tokens, output_tokens, 0, 0).cost_usd
+    }
+
+    fn generate<'a>(
+        &'a self,
+        request: ArenaRequest,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ArenaResponse>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let agentic = is_agentic_tool_context(request.system_context.as_deref());
+            let python_code_requested = prompt_requests_python_code(&request.prompt);
+            let base_instruction = arena_base_instruction(agentic, python_code_requested);
+            let system_content = match request
+                .system_context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ctx) => format!("{ctx}\n\n{base_instruction}"),
+                None => base_instruction.to_string(),
+            };
+            let messages = vec![
+                ChatMessage {
+                    role: "system".to_string(),
+                    content: system_content,
+                },
+                ChatMessage {
+                    role: "user".to_string(),
+                    content: request.prompt.clone(),
+                },
+            ];
+            let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+            let body = json!({
+                "model": request.model.clone(),
+                "messages": messages,
+                "max_tokens": request.max_output_tokens,
+                "temperature": 0.0,
+            });
+            let max_retries = 2usize;
+            let mut attempt = 0usize;
+            let payload = loop {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("inference cancelled"));
+                }
+                let send = self
+                    .http
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("HTTP-Referer", "http://127.0.0.1:8472")
+                    .header("X-Title", "Palinex")
+                    .json(&body)
+                    .send();
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                    r = send => r,
+                };
+                match outcome {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            let parsed = tokio::select! {
+                                _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                                r = resp.json::<serde_json::Value>() => r,
+                            };
+                            match parsed {
+                                Ok(value) => break value,
+                                Err(_) => {
+                                    return Err(anyhow!(
+                                        "OpenRouter returned invalid JSON envelope"
+                                    ))
+                                }
+                            }
+                        }
+                        let retryable = status.as_u16() == 429 || status.is_server_error();
+                        let text = resp.text().await.unwrap_or_default();
+                        let snippet: String = text.chars().take(300).collect();
+                        let msg = format!(
+                            "OpenRouter returned HTTP {}: {}",
+                            status.as_u16(),
+                            snippet.trim()
+                        );
+                        if !retryable || attempt >= max_retries {
+                            return Err(anyhow!(msg));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("OpenRouter request failed: {e}");
+                        if attempt >= max_retries {
+                            return Err(anyhow!(msg));
+                        }
+                    }
+                }
+                attempt += 1;
+                let delay_ms = 500u64.saturating_mul(1u64 << attempt.min(4));
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(10_000))) => {}
+                }
+            };
+            let finish_reason = payload
+                .pointer("/choices/0/finish_reason")
+                .and_then(|v| v.as_str());
+            if finish_reason == Some("length") {
+                return Err(anyhow!(
+                    "provider response truncated (finish_reason=length)"
+                ));
+            }
+            let content = payload
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text = extract_arena_response_text(&content, agentic)?;
+            let usage = payload.get("usage");
+            let mut prompt_tokens = usage
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let mut completion_tokens = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if prompt_tokens == 0 && completion_tokens == 0 {
+                let prompt_chars = request.prompt.chars().count()
+                    + request
+                        .system_context
+                        .as_deref()
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                prompt_tokens = estimate_tokens(prompt_chars);
+                completion_tokens = estimate_tokens(content.chars().count());
+            }
+            let returned_model = payload
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| request.model.clone());
+            let usage_cost = usage
+                .and_then(|u| u.get("cost"))
+                .and_then(|v| v.as_f64())
+                .filter(|c| c.is_finite() && *c >= 0.0);
+            let cost = usage_cost.or_else(|| {
+                pricing::estimate_cost_usd(&returned_model, prompt_tokens, completion_tokens, 0, 0)
+                    .cost_usd
+            });
+            Ok(ArenaResponse {
+                response_text: text,
+                input_tokens: prompt_tokens,
+                output_tokens: completion_tokens,
+                latency_ms: started.elapsed().as_millis() as i64,
+                cost_usd: cost,
+                model: returned_model,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArenaProviderRoute {
+    Fireworks,
+    OpenRouter,
+}
+
+/// Routes Fireworks model IDs to Fireworks and provider-prefixed model slugs
+/// (for example `anthropic/...`, `openai/...`, `google/...`) to OpenRouter.
+pub struct HybridArenaProvider {
+    pub fireworks: Option<FireworksArenaProvider>,
+    pub openrouter: Option<OpenRouterArenaProvider>,
+}
+
+impl HybridArenaProvider {
+    pub fn new(
+        fireworks: Option<FireworksArenaProvider>,
+        openrouter: Option<OpenRouterArenaProvider>,
+    ) -> Self {
+        Self {
+            fireworks,
+            openrouter,
+        }
+    }
+
+    pub fn route_model(&self, model: &str) -> std::result::Result<ArenaProviderRoute, String> {
+        let trimmed = model.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("accounts/fireworks/") {
+            return if self.fireworks.is_some() {
+                Ok(ArenaProviderRoute::Fireworks)
+            } else {
+                Err(format!(
+                    "model '{trimmed}' requires Fireworks (set FIREWORKS_API_KEY and FIREWORKS_MODEL)"
+                ))
+            };
+        }
+        const OPENROUTER_PREFIXES: &[&str] = &[
+            "anthropic/",
+            "openai/",
+            "google/",
+            "deepseek/",
+            "qwen/",
+            "moonshotai/",
+            "z-ai/",
+            "meta-llama/",
+            "mistralai/",
+            "x-ai/",
+        ];
+        let provider_prefixed = OPENROUTER_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+        if provider_prefixed || lower.contains('/') {
+            return if self.openrouter.is_some() {
+                Ok(ArenaProviderRoute::OpenRouter)
+            } else {
+                Err(format!(
+                    "model '{trimmed}' requires OpenRouter (set OPENROUTER_API_KEY)"
+                ))
+            };
+        }
+        if self.fireworks.is_some() {
+            Ok(ArenaProviderRoute::Fireworks)
+        } else {
+            Err(format!(
+                "model '{trimmed}' requires Fireworks (set FIREWORKS_API_KEY and FIREWORKS_MODEL); \
+                 alternatively use a provider-prefixed OpenRouter slug such as \
+                 'anthropic/claude-sonnet-5.5' with OPENROUTER_API_KEY configured"
+            ))
+        }
+    }
+
+    pub fn ensure_routable(&self, model: &str) -> std::result::Result<(), String> {
+        self.route_model(model).map(|_| ())
+    }
+}
+
+impl ArenaProvider for HybridArenaProvider {
+    fn name(&self) -> &'static str {
+        "hybrid"
+    }
+
+    fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+        match self.route_model(&request.model) {
+            Ok(ArenaProviderRoute::Fireworks) => self
+                .fireworks
+                .as_ref()
+                .and_then(|provider| provider.estimate_cost_usd(request)),
+            Ok(ArenaProviderRoute::OpenRouter) => self
+                .openrouter
+                .as_ref()
+                .and_then(|provider| provider.estimate_cost_usd(request)),
+            Err(_) => None,
+        }
+    }
+
+    fn generate<'a>(
+        &'a self,
+        request: ArenaRequest,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ArenaResponse>> {
+        Box::pin(async move {
+            match self.route_model(&request.model) {
+                Ok(ArenaProviderRoute::Fireworks) => {
+                    let provider = self
+                        .fireworks
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Fireworks is not configured"))?;
+                    provider.generate(request, cancel).await
+                }
+                Ok(ArenaProviderRoute::OpenRouter) => {
+                    let provider = self
+                        .openrouter
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("OpenRouter is not configured"))?;
+                    provider.generate(request, cancel).await
+                }
+                Err(message) => Err(anyhow!(message)),
+            }
         })
     }
 }
@@ -1212,6 +1554,7 @@ pub async fn execute_run_with_options(
     let mut spent = 0.0f64;
     let mut budget_stopped = false;
     let mut cancelled = false;
+    let mut skipped_models: HashSet<String> = HashSet::new();
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut join_set: JoinSet<(Job, JobExecutionResult)> = JoinSet::new();
     let spend_limit = run.spend_limit_usd;
@@ -1225,6 +1568,19 @@ pub async fn execute_run_with_options(
         }
         while next_idx < total_jobs && join_set.len() < concurrency && !budget_stopped {
             let mut job = jobs[next_idx].clone();
+            if skipped_models.contains(&job.model) {
+                let conn = db.lock().unwrap();
+                record_skipped_model_error(&conn, run_id, &job, SKIPPED_UNPRICED_MODEL_ERROR)?;
+                conn.execute(
+                    "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                    params![completed + 1, spent, run_id],
+                )?;
+                drop(conn);
+                completed += 1;
+                error_rows += 1;
+                next_idx += 1;
+                continue;
+            }
             let prompt = compose_prompt(&job.task);
             let arena_req = ArenaRequest {
                 task_id: job.task.id,
@@ -1250,24 +1606,50 @@ pub async fn execute_run_with_options(
                         budget_stopped = true;
                         break;
                     }
-                    if let Err(reason) = spend_limit_cost_estimate(provider.as_ref(), &arena_req) {
+                    if spend_limit_cost_estimate(provider.as_ref(), &arena_req).is_err() {
                         let conn = db.lock().unwrap();
-                        record_pricing_guard_block(&conn, run_id, &job, &reason)?;
+                        record_skipped_model_error(
+                            &conn,
+                            run_id,
+                            &job,
+                            SKIPPED_UNPRICED_MODEL_ERROR,
+                        )?;
+                        conn.execute(
+                            "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                            params![completed + 1, spent, run_id],
+                        )?;
                         drop(conn);
-                        budget_stopped = true;
-                        break;
+                        skipped_models.insert(job.model.clone());
+                        completed += 1;
+                        error_rows += 1;
+                        next_idx += 1;
+                        continue;
                     }
                 } else {
                     // Hard pre-flight reservation: atomically reserve the
                     // estimated request cost BEFORE firing the provider call.
                     let est = match spend_limit_cost_estimate(provider.as_ref(), &arena_req) {
                         Ok(est) => est,
-                        Err(reason) => {
+                        Err(_reason) => {
+                            // Unknown pricing only skips this model; priced
+                            // models in the same run continue normally.
                             let conn = db.lock().unwrap();
-                            record_pricing_guard_block(&conn, run_id, &job, &reason)?;
+                            record_skipped_model_error(
+                                &conn,
+                                run_id,
+                                &job,
+                                SKIPPED_UNPRICED_MODEL_ERROR,
+                            )?;
+                            conn.execute(
+                                "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                                params![completed + 1, spent, run_id],
+                            )?;
                             drop(conn);
-                            budget_stopped = true;
-                            break;
+                            skipped_models.insert(job.model.clone());
+                            completed += 1;
+                            error_rows += 1;
+                            next_idx += 1;
+                            continue;
                         }
                     };
                     let est_micros = usd_to_micros(est);
@@ -3057,7 +3439,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_model_pricing_is_blocked_under_spend_limit() {
+    async fn unknown_model_pricing_skips_only_that_model_under_spend_limit() {
         let db = Arc::new(Mutex::new(test_db()));
         let benchmark_id = {
             let conn = db.lock().unwrap();
@@ -3065,8 +3447,12 @@ mod tests {
         };
         // Default mock cost is 0.0, which used to look like "free" even for an
         // unpriced model name.
-        let provider =
-            Arc::new(MockArenaProvider::new().with_model_default("mystery-model-xyz", "1"));
+        let provider = Arc::new(
+            MockArenaProvider::new()
+                .with_model_default("mystery-model-xyz", "1")
+                .with_model_default("model-a", "1")
+                .with_cost_per_request(0.0),
+        );
         let provider_trait: Arc<dyn ArenaProvider> = provider.clone();
         let detail = run_arena(
             db,
@@ -3088,19 +3474,128 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(provider.calls(), 0);
-        assert_eq!(detail.run.status, "budget_exhausted");
-        assert_eq!(detail.run.completed_requests, 0);
+        assert_eq!(detail.run.status, "provider_failure");
+        assert_eq!(detail.run.completed_requests, 2);
+        assert!(detail.results.iter().all(|r| r.status == "error"));
         let blocked = detail
             .results
             .iter()
             .find(|r| {
-                r.error_message
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("unknown model pricing cannot be bounded by estimated spend limit")
+                r.error_message.as_deref()
+                    == Some("skipped: model pricing unknown under spend limit")
             })
-            .expect("blocked job must record a clear pricing guard error");
+            .expect("unpriced model job must record a clear skip error");
         assert_eq!(blocked.status, "error");
+    }
+
+    #[tokio::test]
+    async fn unpriced_model_does_not_abort_priced_models_in_same_run() {
+        struct MixedCostProvider;
+        impl ArenaProvider for MixedCostProvider {
+            fn name(&self) -> &'static str {
+                "mixed"
+            }
+            fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+                if request.model == "model-a" {
+                    Some(0.01)
+                } else {
+                    Some(0.0)
+                }
+            }
+            fn generate<'a>(
+                &'a self,
+                request: ArenaRequest,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<ArenaResponse>> {
+                Box::pin(async move {
+                    let answer = if request.prompt.contains("Return 2") {
+                        "2"
+                    } else {
+                        "1"
+                    };
+                    Ok(ArenaResponse {
+                        response_text: answer.to_string(),
+                        input_tokens: 10,
+                        output_tokens: 10,
+                        latency_ms: 5,
+                        cost_usd: Some(0.01),
+                        model: request.model,
+                    })
+                })
+            }
+        }
+        let db = Arc::new(Mutex::new(test_db()));
+        let benchmark_id = {
+            let conn = db.lock().unwrap();
+            benchmark_with_tasks(&conn)
+        };
+        // model-a is priced; mystery-model-xyz reports $0 without static pricing.
+        let provider_trait: Arc<dyn ArenaProvider> = Arc::new(MixedCostProvider);
+        let detail = run_arena(
+            db,
+            provider_trait,
+            StartArenaRequest {
+                benchmark_id,
+                models: vec!["model-a".to_string(), "mystery-model-xyz".to_string()],
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(64),
+                spend_limit_usd: Some(1.0),
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.status, "partially_completed");
+        let model_a_results: Vec<_> = detail
+            .results
+            .iter()
+            .filter(|r| r.model == "model-a")
+            .collect();
+        assert_eq!(model_a_results.len(), 2);
+        assert!(model_a_results.iter().all(|r| r.status == "passed"));
+        let skipped_results: Vec<_> = detail
+            .results
+            .iter()
+            .filter(|r| r.model == "mystery-model-xyz")
+            .collect();
+        assert_eq!(skipped_results.len(), 2);
+        assert!(skipped_results.iter().all(|r| {
+            r.status == "error"
+                && r.error_message.as_deref()
+                    == Some("skipped: model pricing unknown under spend limit")
+        }));
+    }
+
+    #[test]
+    fn prompt_requests_python_code_only_matches_python_exec_tasks() {
+        let json_task_with_python_snippet = "Normalize the CSV into deterministic JSON.\n\nStarter code:\n```python\ndef normalize_csv(csv_text):\n    return {\"rows\": []}\n```\n\nReturn only a JSON object with keys rows, duplicate_ids, dropped_count.";
+        assert!(!prompt_requests_python_code(json_task_with_python_snippet));
+
+        let python_exec_task = BenchmarkTaskFull {
+            id: 0,
+            benchmark_id: 0,
+            title: "Python exec".to_string(),
+            category: None,
+            difficulty: None,
+            origin: "synthetic".to_string(),
+            source_session_id: None,
+            prompt: "Implement solution.py so the tests pass.".to_string(),
+            starter_code: None,
+            constraints_json: "[]".to_string(),
+            verification_type: "python_exec".to_string(),
+            verification_spec_json: "{}".to_string(),
+            reference_solution: None,
+            validation_status: "validated".to_string(),
+            validation_report_json: "{}".to_string(),
+            created_at: now_rfc3339(),
+        };
+        let composed = compose_prompt(&python_exec_task);
+        assert!(prompt_requests_python_code(&composed));
     }
 
     #[tokio::test]
@@ -3329,6 +3824,15 @@ mod tests {
         assert_eq!(
             extract_arena_response_text(fenced, true).unwrap(),
             r#"{"action":"finish"}"#
+        );
+        let fenced_diff = "```diff\n--- a/x\n+++ b/x\n```";
+        assert_eq!(
+            extract_arena_response_text(fenced_diff, false).unwrap(),
+            "--- a/x\n+++ b/x"
+        );
+        assert_eq!(
+            extract_arena_response_text("plain answer", false).unwrap(),
+            "plain answer"
         );
     }
 

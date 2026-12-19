@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -34,8 +34,9 @@ use super::python_exec::{
 };
 use super::runner::{
     cancel_run, get_ab_run_detail, get_run_detail, list_ab_runs, list_runs, start_ab_run,
-    start_arena_run, AbRunError, ArenaRun, ArenaRunDetail, ContextAbRunDetail, ContextAbRunSummary,
-    FireworksArenaProvider, StartArenaRequest,
+    start_arena_run, AbRunError, ArenaProvider, ArenaRun, ArenaRunDetail, ContextAbRunDetail,
+    ContextAbRunSummary, FireworksArenaProvider, HybridArenaProvider, OpenRouterArenaProvider,
+    StartArenaRequest,
 };
 use super::schema::{
     Benchmark, BenchmarkDetail, FromSessionRequest, GenerateNlRequest, ImportBenchmarkResponse,
@@ -84,6 +85,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/analytics/harness-attribution",
             get(api_harness_attribution),
         )
+        .route("/api/arena/providers", get(api_arena_providers))
         .route("/api/arena/runs", get(api_list_runs).post(api_start_run))
         .route("/api/arena/runs/{id}", get(api_get_run))
         .route("/api/arena/runs/{id}/cancel", post(api_cancel_run))
@@ -1372,14 +1374,99 @@ async fn api_harness_attribution(
     }
 }
 
+fn openrouter_config(state: &AppState) -> crate::config::OpenRouterConfig {
+    crate::config::AppConfig::load()
+        .unwrap_or_else(|_| state.config.clone())
+        .openrouter
+}
+
+fn build_hybrid_arena_provider(state: &AppState) -> HybridArenaProvider {
+    let fireworks = if state.fireworks.is_configured() {
+        Some(FireworksArenaProvider::new(state.fireworks.clone()))
+    } else {
+        None
+    };
+    let openrouter_cfg = openrouter_config(state);
+    let (api_key, _) = openrouter_cfg.effective_api_key();
+    let openrouter =
+        api_key.map(|key| OpenRouterArenaProvider::new(key, openrouter_cfg.effective_base_url()));
+    HybridArenaProvider::new(fireworks, openrouter)
+}
+
+fn validate_arena_models(provider: &HybridArenaProvider, models: &[String]) -> Result<(), String> {
+    if models.iter().all(|model| model.trim().is_empty()) {
+        return Err("at least one model is required".to_string());
+    }
+    for model in models {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        provider.ensure_routable(trimmed)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CuratedArenaModel {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArenaProvidersResponse {
+    pub openrouter_configured: bool,
+    pub fireworks_configured: bool,
+    pub curated_models: Vec<CuratedArenaModel>,
+}
+
+fn curated_openrouter_models() -> Vec<CuratedArenaModel> {
+    [
+        ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5"),
+        ("anthropic/claude-opus-5.5", "Claude Opus 5.5"),
+        ("openai/gpt-5.6-luna", "GPT-5.6"),
+        ("google/gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("deepseek/deepseek-chat", "DeepSeek Chat"),
+    ]
+    .into_iter()
+    .map(|(id, label)| CuratedArenaModel {
+        id: id.to_string(),
+        label: label.to_string(),
+        provider: "openrouter".to_string(),
+    })
+    .collect()
+}
+
+async fn api_arena_providers(State(state): State<Arc<AppState>>) -> Response {
+    let openrouter_cfg = openrouter_config(&state);
+    let openrouter_configured = openrouter_cfg.effective_api_key().0.is_some();
+    let fireworks_configured = state.fireworks.is_configured();
+    let curated_models = if openrouter_configured {
+        curated_openrouter_models()
+    } else {
+        Vec::new()
+    };
+    (
+        StatusCode::OK,
+        Json(ArenaProvidersResponse {
+            openrouter_configured,
+            fireworks_configured,
+            curated_models,
+        }),
+    )
+        .into_response()
+}
+
 async fn api_start_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartArenaRequest>,
 ) -> Response {
-    if let Err(e) = fireworks_model(&state) {
+    let hybrid = build_hybrid_arena_provider(&state);
+    if let Err(e) = validate_arena_models(&hybrid, &req.models) {
         return err_response(StatusCode::BAD_REQUEST, e);
     }
-    let provider = Arc::new(FireworksArenaProvider::new(state.fireworks.clone()));
+    let provider: Arc<dyn ArenaProvider> = Arc::new(hybrid);
     let token = CancellationToken::new();
     match start_arena_run(state.db.conn.clone(), provider, req, token).await {
         Ok(run_id) => (
@@ -1424,10 +1511,11 @@ async fn api_start_ab_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartContextAbRequest>,
 ) -> Response {
-    if let Err(e) = fireworks_model(&state) {
+    let hybrid = build_hybrid_arena_provider(&state);
+    if let Err(e) = validate_arena_models(&hybrid, &req.models) {
         return err_response(StatusCode::BAD_REQUEST, e);
     }
-    let provider = Arc::new(FireworksArenaProvider::new(state.fireworks.clone()));
+    let provider: Arc<dyn ArenaProvider> = Arc::new(hybrid);
     match start_ab_run(state.db.conn.clone(), provider, &req).await {
         Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
         Err(AbRunError::BadRequest(msg)) => err_response(StatusCode::BAD_REQUEST, msg),

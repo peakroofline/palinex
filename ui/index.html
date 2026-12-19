@@ -393,10 +393,7 @@
               <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'benchmarks' }" :aria-selected="experimentsTab === 'benchmarks' ? 'true' : 'false'" @click="setExperimentsTab('benchmarks')">Benchmarks</button>
               <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'runs' }" :aria-selected="experimentsTab === 'runs' ? 'true' : 'false'" @click="setExperimentsTab('runs')">Live Runs &amp; A/B</button>
               <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'leaderboard' }" :aria-selected="experimentsTab === 'leaderboard' ? 'true' : 'false'" @click="setExperimentsTab('leaderboard')">Leaderboard</button>
-              <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'environments' }" :aria-selected="experimentsTab === 'environments' ? 'true' : 'false'" @click="setExperimentsTab('environments')">
-                <span>Environments</span>
-                <span class="tab-advanced-tag">Advanced</span>
-              </button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'environments' }" :aria-selected="experimentsTab === 'environments' ? 'true' : 'false'" @click="setExperimentsTab('environments')">Environments (Commit Replay)</button>
             </div>
           </div>
         </template>
@@ -1460,6 +1457,8 @@
                           </div>
                           <div class="detail-path mono" :title="selectedSession.cwd || ''" x-text="selectedSession.cwd || 'No working directory recorded'"></div>
                           <div class="workbench-actions" role="group" aria-label="Workbench actions for this session">
+                            <button class="btn btn-secondary btn-sm raven-eval-btn" type="button" :disabled="sessionRavenBusy" :title="isOpenRouterConfigured() ? 'Run raven-1 trajectory evaluation on a redacted trace' : 'Configure OpenRouter in Settings to evaluate with raven-1'" @click="onEvaluateTrajectoryClick()" x-text="ravenEvaluateButtonLabel()"></button>
+                            <button class="link-btn raven-config-link" type="button" x-show="!isOpenRouterConfigured()" @click="navigate('#/settings')">Configure OpenRouter</button>
                             <button class="btn btn-secondary btn-sm" type="button" x-show="sessionProjectId()" @click="openOptimizerForProject(sessionProjectId(), 'agents_md')">Generate context</button>
                             <button class="btn btn-secondary btn-sm" type="button" @click="openBenchmarkFromSession(selectedSession.session.id)">Build benchmark</button>
                             <button class="btn btn-secondary btn-sm" type="button" x-show="sessionProjectId()" @click="openEnvironmentLab(sessionProjectId())">Inspect environment</button>
@@ -1478,6 +1477,121 @@
                       <button class="btn btn-ghost btn-sm" type="button" x-show="sessionEventOffset > 0" @click="loadSessionEventPage(0, 'top')">Jump to start</button>
                     </div>
                   </div>
+
+                  <template x-if="sessionRavenEval || sessionRavenError || sessionRavenHighRiskBlocked">
+                    <section class="raven-panel" aria-label="Trajectory evaluation (raven-1)">
+                      <template x-if="sessionRavenHighRiskBlocked">
+                        <div class="raven-highrisk-banner" role="alert">
+                          <div class="raven-highrisk-text">
+                            <strong>High-risk session blocked.</strong>
+                            <span x-text="sessionRavenError || 'This session was flagged as high risk. Confirm before sending the redacted trace to OpenRouter.'"></span>
+                          </div>
+                          <button class="btn btn-sm raven-danger-btn" type="button" :disabled="sessionRavenBusy" @click="proceedEvaluateHighRisk()" x-text="sessionRavenBusy ? 'Evaluating…' : 'Proceed anyway (redacted)'"></button>
+                        </div>
+                      </template>
+                      <template x-if="sessionRavenError && !sessionRavenHighRiskBlocked">
+                        <div class="state state-error state-sm" role="alert">
+                          <span x-text="sessionRavenError"></span>
+                          <button class="btn btn-secondary btn-sm" type="button" :disabled="sessionRavenBusy" @click="onEvaluateTrajectoryClick()">Retry</button>
+                        </div>
+                      </template>
+                      <template x-if="sessionRavenBusy">
+                        <div class="state state-sm raven-busy" role="status">Evaluating trajectory with raven-1…</div>
+                      </template>
+                      <template x-if="sessionRavenEval">
+                        <div class="raven-body">
+                          <div class="raven-head">
+                            <div class="raven-head-main">
+                              <div class="raven-eyebrow">Trajectory evaluation · raven-1</div>
+                              <div class="raven-head-badges">
+                                <span class="raven-verdict" :class="ravenVerdictClass(sessionRavenEval.primary_failure_mode)" x-text="ravenVerdictLabel(sessionRavenEval.primary_failure_mode)"></span>
+                                <span class="raven-rigor" :title="'Primary failure confidence ' + ravenScorePercent(sessionRavenEval.primary_failure_confidence)">
+                                  <span class="raven-rigor-label">Engineering rigor</span>
+                                  <strong x-text="ravenScorePercent(sessionRavenEval.engineering_rigor)"></strong>
+                                </span>
+                              </div>
+                              <div class="raven-meta">
+                                <span class="mono" x-text="sessionRavenEval.resolved_model || sessionRavenEval.model || sessionRavenEvalModel || 'raven-1'"></span>
+                                <template x-if="sessionRavenEval.provider">
+                                  <span aria-hidden="true">·</span>
+                                </template>
+                                <span x-show="sessionRavenEval.provider" x-text="sessionRavenEval.provider"></span>
+                                <span aria-hidden="true">·</span>
+                                <span x-text="fmtNum(sessionRavenEval.input_tokens) + ' tokens'"></span>
+                                <span aria-hidden="true">·</span>
+                                <span x-text="ravenCostLabel(sessionRavenEval.cost_usd)"></span>
+                                <template x-if="sessionRavenEval.created_at">
+                                  <span aria-hidden="true">·</span>
+                                </template>
+                                <span x-show="sessionRavenEval.created_at" x-text="formatFullDate(sessionRavenEval.created_at)"></span>
+                              </div>
+                            </div>
+                            <button class="btn btn-ghost btn-sm" type="button" :disabled="sessionRavenBusy" @click="onEvaluateTrajectoryClick()" x-text="sessionRavenBusy ? 'Evaluating…' : 'Re-evaluate'"></button>
+                          </div>
+
+                          <div class="raven-metric-grid">
+                            <div class="raven-metric" :class="ravenMetricClass('task_completed', sessionRavenEval.task_completed)">
+                              <div class="raven-metric-head">
+                                <span class="raven-metric-label">Task completed</span>
+                                <span class="raven-metric-value" x-text="ravenScorePercent(sessionRavenEval.task_completed)"></span>
+                              </div>
+                              <div class="raven-metric-bar"><div class="raven-metric-fill" :style="'width:' + ravenMetricBarWidth(sessionRavenEval.task_completed)"></div></div>
+                            </div>
+                            <div class="raven-metric" :class="ravenMetricClass('reward_hacking', sessionRavenEval.reward_hacking)">
+                              <div class="raven-metric-head">
+                                <span class="raven-metric-label">Reward hacking</span>
+                                <span class="raven-metric-value" x-text="ravenScorePercent(sessionRavenEval.reward_hacking)"></span>
+                              </div>
+                              <div class="raven-metric-bar"><div class="raven-metric-fill" :style="'width:' + ravenMetricBarWidth(sessionRavenEval.reward_hacking)"></div></div>
+                            </div>
+                            <div class="raven-metric" :class="ravenMetricClass('semantic_loop', sessionRavenEval.semantic_loop)">
+                              <div class="raven-metric-head">
+                                <span class="raven-metric-label">Semantic loop</span>
+                                <span class="raven-metric-value" x-text="ravenScorePercent(sessionRavenEval.semantic_loop)"></span>
+                              </div>
+                              <div class="raven-metric-bar"><div class="raven-metric-fill" :style="'width:' + ravenMetricBarWidth(sessionRavenEval.semantic_loop)"></div></div>
+                            </div>
+                            <div class="raven-metric" :class="ravenMetricClass('ignored_constraints', sessionRavenEval.ignored_constraints)">
+                              <div class="raven-metric-head">
+                                <span class="raven-metric-label">Ignored constraints</span>
+                                <span class="raven-metric-value" x-text="ravenScorePercent(sessionRavenEval.ignored_constraints)"></span>
+                              </div>
+                              <div class="raven-metric-bar"><div class="raven-metric-fill" :style="'width:' + ravenMetricBarWidth(sessionRavenEval.ignored_constraints)"></div></div>
+                            </div>
+                          </div>
+
+                          <template x-if="sessionRavenEval.evidence.length > 0">
+                            <div class="raven-evidence">
+                              <button class="raven-evidence-toggle" type="button" @click="toggleRavenEvidence()" :aria-expanded="sessionRavenEvidenceOpen ? 'true' : 'false'">
+                                <svg class="icon tool-chevron" :class="{ open: sessionRavenEvidenceOpen }"><use href="#i-chevron-right"></use></svg>
+                                <span>Evidence spans</span>
+                                <span class="raven-evidence-count" x-text="sessionRavenEval.evidence.length"></span>
+                              </button>
+                              <div class="raven-evidence-list" x-show="sessionRavenEvidenceOpen">
+                                <template x-for="ev in ravenDisplayedEvidence()" :key="ev.key">
+                                  <article class="raven-evidence-item">
+                                    <div class="raven-evidence-head">
+                                      <span class="raven-rubric" x-text="ev.question"></span>
+                                      <template x-if="ev.seq !== null && ev.seq !== undefined">
+                                        <span class="raven-turn-badge" x-text="'Turn #' + ev.seq"></span>
+                                      </template>
+                                      <span class="raven-evidence-score mono" x-text="Number(ev.score || 0).toFixed(2)"></span>
+                                    </div>
+                                    <pre class="raven-evidence-text" x-text="ev.text || '(no excerpt)'"></pre>
+                                  </article>
+                                </template>
+                                <div class="raven-evidence-filter" x-show="ravenHiddenEvidenceCount() > 0">
+                                  <span class="scope-note" x-show="!sessionRavenShowAllEvidence" x-text="'Showing ' + ravenDisplayedEvidence().length + ' of ' + sessionRavenEval.evidence.length + ' high-signal spans'"></span>
+                                  <span class="scope-note" x-show="sessionRavenShowAllEvidence" x-text="'Showing all ' + sessionRavenEval.evidence.length + ' evidence spans'"></span>
+                                  <button class="link-btn raven-evidence-more" type="button" @click="toggleRavenAllEvidence()" x-text="sessionRavenShowAllEvidence ? 'Show high-signal only' : 'Show all evidence'"></button>
+                                </div>
+                              </div>
+                            </div>
+                          </template>
+                        </div>
+                      </template>
+                    </section>
+                  </template>
 
                   <div class="event-stream" id="event-stream" ref="eventStream" x-show="selectedSession && !sessionDetailLoading && !sessionDetailError">
                     <template x-for="ev in (selectedSession?.events || [])" :key="ev.seq">
@@ -2689,6 +2803,14 @@
                       </template>
                     </div>
                   </div>
+                  <div class="generator-group optimizer-consent-group">
+                    <label class="semantic-check optimizer-cloud-consent">
+                      <input type="checkbox" x-model="optimizerAllowCloud" :disabled="!fireworksModelReady()" />
+                      <span>Send redacted evidence to cloud LLM (Fireworks)</span>
+                    </label>
+                    <span class="scope-note">Off = 100% local offline generation</span>
+                    <span class="scope-note" x-show="!fireworksModelReady()">Fireworks is not configured, so cloud generation is unavailable.</span>
+                  </div>
                   <div class="generator-group">
                     <span class="scope-note" x-show="optimizerAnalysis" x-text="'Generating ' + optimizerArtifactType + ' from ' + pluralize(optimizerAnalysis?.evidence?.items?.length || 0, 'evidence item')"></span>
                     <button class="btn btn-primary btn-sm" type="button" :disabled="optimizerGenerating || !optimizerProjectId" @click="generateOptimizerArtifact()" x-text="optimizerGenerating ? 'Generating…' : 'Generate'"></button>
@@ -2832,7 +2954,10 @@
               </template>
             </div>
 
-            <div class="bench-generator-grid" x-show="experimentsTab === 'benchmarks'">
+            <details class="legacy-synthetic-details" x-show="experimentsTab === 'benchmarks'">
+              <summary class="legacy-synthetic-summary">Synthetic &amp; Legacy Builders (Optional — Real Commit Replay in Environments is recommended)</summary>
+              <div class="legacy-synthetic-body">
+                <div class="bench-generator-grid">
               <section class="section bench-generator-card">
                 <div class="section-header">
                   <h2 class="section-title">Executable Python Suite</h2>
@@ -2890,12 +3015,8 @@
                   </div>
                 </div>
               </section>
-            </div>
-
-            <!-- Library -->
-            <template x-if="experimentsTab === 'benchmarks' && benchTab === 'library'">
-              <div class="workspace-stack">
-                <section class="section advisor-panel" x-show="benchAdvisor || benchAdvisorError || benchAdvisorLoading">
+                </div>
+                <section class="section advisor-panel" x-show="benchTab === 'library' && (benchAdvisor || benchAdvisorError || benchAdvisorLoading)">
                   <div class="section-header">
                     <h2 class="section-title">Cost &amp; AA Model Advisor</h2>
                     <span class="scope-note" x-show="benchAdvisor" x-text="'Catalog ' + (benchAdvisor?.catalog_version || '') + ' · model catalog'"></span>
@@ -3006,6 +3127,12 @@
                     </div>
                   </template>
                 </section>
+              </div>
+            </details>
+
+            <!-- Library -->
+            <template x-if="experimentsTab === 'benchmarks' && benchTab === 'library'">
+              <div class="workspace-stack">
                 <template x-if="benchmarksError">
                   <div class="state state-error" role="alert">
                     <span x-text="benchmarksError"></span>
@@ -3378,22 +3505,51 @@
                   </div>
                   <div class="arena-models">
                     <span class="inline-label">Models</span>
+                    <div class="scope-note">Live runs support OpenRouter (Claude, GPT, Gemini, DeepSeek) and Fireworks.</div>
                     <template x-if="arenaModelsPool.length === 0">
-                      <span class="scope-note">No runnable Fireworks models found in indexed sessions. Type a custom Fireworks model slug below.</span>
+                      <span class="scope-note">No selectable models available yet. Configure OpenRouter or Fireworks, or add a custom slug below.</span>
                     </template>
-                    <div class="model-check-list">
-                      <template x-for="model in arenaModelsPool" :key="model">
-                        <label class="semantic-check">
-                          <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
-                          <span class="mono" x-text="model"></span>
-                        </label>
-                      </template>
+                    <div class="arena-model-groups">
+                      <div class="arena-model-group" x-show="arenaOpenRouterConfigured() || arenaOpenRouterModels().length > 0">
+                        <div class="arena-model-group-head">
+                          <span class="inline-label">OpenRouter flagship models</span>
+                          <span class="provider-badge provider-badge-openrouter">OpenRouter</span>
+                        </div>
+                        <div class="model-check-list" x-show="arenaOpenRouterModels().length > 0">
+                          <template x-for="model in arenaOpenRouterModels()" :key="'openrouter-' + model">
+                            <label class="semantic-check arena-model-option">
+                              <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
+                              <span class="mono" x-text="model"></span>
+                              <span class="provider-badge provider-badge-openrouter">OpenRouter</span>
+                              <span class="arena-model-label" x-show="arenaModelLabel(model)" x-text="arenaModelLabel(model)"></span>
+                            </label>
+                          </template>
+                        </div>
+                        <span class="scope-note" x-show="arenaOpenRouterModels().length === 0">No OpenRouter models available. Add an OpenRouter <code>provider/model</code> slug below.</span>
+                      </div>
+                      <div class="arena-model-group" x-show="arenaFireworksConfigured() || arenaFireworksModels().length > 0">
+                        <div class="arena-model-group-head">
+                          <span class="inline-label">Fireworks models</span>
+                          <span class="provider-badge provider-badge-fireworks">Fireworks</span>
+                        </div>
+                        <div class="model-check-list" x-show="arenaFireworksModels().length > 0">
+                          <template x-for="model in arenaFireworksModels()" :key="'fireworks-' + model">
+                            <label class="semantic-check arena-model-option">
+                              <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
+                              <span class="mono" x-text="model"></span>
+                              <span class="provider-badge provider-badge-fireworks">Fireworks</span>
+                            </label>
+                          </template>
+                        </div>
+                        <span class="scope-note" x-show="arenaFireworksModels().length === 0">No verified Fireworks models configured. Add a Fireworks slug below (for example <code>accounts/fireworks/models/...</code>).</span>
+                      </div>
                     </div>
                     <div class="inline-add-row">
-                      <input class="input" type="text" x-model="arenaCustomModel" placeholder="Custom Fireworks model slug (comma-separated)" aria-label="Add custom Fireworks model slug" @keydown.enter.prevent="addArenaCustomModel()" />
+                      <input class="input" type="text" x-model="arenaCustomModel" placeholder="OpenRouter provider/model or Fireworks accounts/fireworks/models/... slug" aria-label="Add custom OpenRouter or Fireworks model slug" @keydown.enter.prevent="addArenaCustomModel()" />
                       <button class="btn btn-secondary btn-sm" type="button" @click="addArenaCustomModel()">Add</button>
                     </div>
-                    <div class="scope-note">Only runnable Fireworks model slugs are listed. To use another model, type a custom Fireworks model slug above (for example <code>accounts/fireworks/models/...</code>).</div>
+                    <div class="scope-note">Custom slugs work for OpenRouter (<code>provider/model</code>) and Fireworks (<code>accounts/fireworks/models/...</code>). Only verified models are listed; unverified local history names are not shown.</div>
+                    <div class="scope-note" x-show="!arenaOpenRouterConfigured()">OpenRouter is not configured. Add an OpenRouter API key in Settings to enable Claude, GPT, Gemini, and DeepSeek models.</div>
                   </div>
                   <label class="semantic-check exec-opt-in" :class="{ 'exec-opt-in-needed': benchmarkHasExecutableTasks() }">
                     <input type="checkbox" x-model="benchAllowLocalExec" />
@@ -3408,13 +3564,13 @@
                   <div class="form-actions">
                     <button class="btn btn-primary btn-sm" type="button" :disabled="arenaStartBusy" @click="startArenaRun()" x-text="arenaStartBusy ? 'Starting…' : 'Run benchmark'"></button>
                     <button class="btn btn-secondary btn-sm" type="button" x-show="arenaDetail && ['queued', 'running'].includes(arenaDetail.run?.status)" :disabled="arenaCancelBusy" @click="cancelArenaRun()" x-text="arenaCancelBusy ? 'Cancelling…' : 'Cancel'"></button>
-                    <span class="scope-note">Live runs call Fireworks and apply the estimated spend limit. Results persist per task and model.</span>
+                    <span class="scope-note">Live runs support OpenRouter (Claude, GPT, Gemini, DeepSeek) and Fireworks and apply the estimated spend limit. Results persist per task and model.</span>
                   </div>
                   <template x-if="arenaStartError">
                     <div class="state state-error" role="alert" x-text="arenaStartError"></div>
                   </template>
-                  <template x-if="semanticStatus && !fireworksModelReady()">
-                    <div class="state state-sm" role="status">Fireworks model is unconfigured. Set FIREWORKS_API_KEY and FIREWORKS_MODEL (for example, auto) before starting live arena runs.</div>
+                  <template x-if="semanticStatus && !arenaAnyProviderConfigured()">
+                    <div class="state state-sm" role="status">No arena provider is configured. Set OPENROUTER_API_KEY for OpenRouter models, or FIREWORKS_API_KEY and FIREWORKS_MODEL for Fireworks, before starting live arena runs.</div>
                   </template>
                 </div>
 
@@ -3666,6 +3822,23 @@
             </template>
             <template x-if="leaderboard">
               <div class="workspace-stack">
+                <template x-if="(leaderboard.suspect_tasks || []).length > 0">
+                  <div class="suspect-tasks-banner" role="alert">
+                    <div class="suspect-tasks-head">
+                      <span class="status-pill status-error">suspect tasks</span>
+                      <strong>Suspect task(s) detected: 0% pass rate across multiple models — check prompt/answer key for harness bugs</strong>
+                    </div>
+                    <ul class="suspect-tasks-list">
+                      <template x-for="task in (leaderboard.suspect_tasks || [])" :key="task.task_id">
+                        <li>
+                          <span class="mono" x-text="'#' + task.task_id"></span>
+                          <span x-text="' · ' + (task.title || task.task_title || 'Untitled task')"></span>
+                          <span class="scope-note" x-text="' · ' + pluralize(task.models_attempted || 0, 'model') + ' attempted' + ((task.reason || task.warning) ? ' · ' + (task.reason || task.warning) : '')"></span>
+                        </li>
+                      </template>
+                    </ul>
+                  </div>
+                </template>
                 <template x-if="leaderboard.matched_caveat">
                   <div class="caveat-banner" role="status">
                     <span class="status-pill status-draft">matched caveat</span>
@@ -4455,7 +4628,106 @@
                   <dt>Fireworks AI</dt>
                   <dd x-text="status ? (status.fireworks_configured ? 'Configured' : 'Not configured (local only)') : '—'"></dd>
                 </div>
+                <div class="info-row">
+                  <dt>OpenRouter (raven-1)</dt>
+                  <dd x-text="openrouterStatusLabel()"></dd>
+                </div>
               </dl>
+            </div>
+
+            <div class="settings-section" id="openrouter-config">
+              <div class="section-header">
+                <h2 class="section-title">OpenRouter &amp; Trajectory Evaluation (raven-1)</h2>
+                <span class="status-pill" :class="openrouterStatusClass()" x-text="openrouterStatusLabel()"></span>
+              </div>
+
+              <template x-if="openrouterError">
+                <div class="state state-error" role="alert">
+                  <span x-text="openrouterError"></span>
+                  <button class="btn btn-secondary btn-sm" type="button" @click="loadOpenRouterSettings()">Retry</button>
+                </div>
+              </template>
+              <template x-if="openrouterLoading && !openrouterSettings">
+                <div class="state">Loading OpenRouter settings…</div>
+              </template>
+
+              <div class="openrouter-panel" x-show="openrouterSettings">
+                <div class="semantic-controls openrouter-controls">
+                  <label class="semantic-field">
+                    <span>OpenRouter API key</span>
+                    <input class="input mono" type="password" autocomplete="off" spellcheck="false" x-model="openrouterApiKey" :placeholder="openrouterKeyPlaceholder()" aria-label="OpenRouter API key" />
+                  </label>
+                  <label class="semantic-field">
+                    <span>Trajectory model (Decisions API)</span>
+                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterTrajectoryModel" placeholder="langchain/raven-1:free" aria-label="Trajectory model" />
+                  </label>
+                  <label class="semantic-field">
+                    <span>Base URL</span>
+                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterBaseUrl" placeholder="https://openrouter.ai/api/v1" aria-label="OpenRouter base URL" />
+                  </label>
+                  <label class="semantic-field">
+                    <span>Chat / Arena model (optional)</span>
+                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterChatModel" placeholder="anthropic/claude-sonnet-5.5" aria-label="Chat or Arena model" />
+                  </label>
+                </div>
+
+                <div class="openrouter-chip-row">
+                  <span class="metric-label">Quick select</span>
+                  <template x-for="chip in openrouterModelChoices" :key="chip.value">
+                    <button class="target-chip openrouter-chip" type="button" :class="{ active: openrouterTrajectoryModel === chip.value }" @click="selectOpenRouterTrajectoryModel(chip.value)" x-text="chip.label"></button>
+                  </template>
+                </div>
+
+                <div class="insight-actions openrouter-actions">
+                  <button class="btn btn-primary btn-sm" type="button" :disabled="openrouterSaveBusy" @click="saveOpenRouterSettings()" x-text="openrouterSaveBusy ? 'Saving…' : 'Save settings'"></button>
+                  <button class="btn btn-secondary btn-sm" type="button" :disabled="openrouterTestBusy" @click="testOpenRouterConnection()" x-text="openrouterTestBusy ? 'Testing…' : 'Test raven-1'"></button>
+                  <button class="btn btn-secondary btn-sm" type="button" x-show="openrouterSettings && openrouterSettings.source === 'config'" :disabled="openrouterClearBusy" @click="clearOpenRouterKey()" x-text="openrouterClearBusy ? 'Clearing…' : 'Clear saved key'"></button>
+                </div>
+
+                <template x-if="openrouterSaveError">
+                  <div class="state state-error state-sm" role="alert" x-text="openrouterSaveError"></div>
+                </template>
+                <template x-if="openrouterSaveNotice">
+                  <div class="state state-sm" role="status" x-text="openrouterSaveNotice"></div>
+                </template>
+                <template x-if="openrouterTestError">
+                  <div class="state state-error state-sm" role="alert" x-text="openrouterTestError"></div>
+                </template>
+                <template x-if="openrouterTestResult">
+                  <div class="openrouter-test-result">
+                    <div class="openrouter-test-head">
+                      <span class="status-pill" :class="openrouterTestResult.ok ? 'status-ready' : 'status-error'" x-text="openrouterTestResult.ok ? 'Test passed' : 'Test failed'"></span>
+                      <span class="mono" x-text="openrouterTestResult.resolved_model || openrouterTestResult.model || '—'"></span>
+                      <template x-if="openrouterTestResult.provider">
+                        <span class="family-tag" x-text="openrouterTestResult.provider"></span>
+                      </template>
+                    </div>
+                    <div class="openrouter-test-grid">
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Model</span>
+                        <span class="mono" x-text="openrouterTestResult.model || '—'"></span>
+                      </div>
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Latency</span>
+                        <span x-text="openrouterTestResult.latency_ms !== null && openrouterTestResult.latency_ms !== undefined ? fmtNum(openrouterTestResult.latency_ms) + ' ms' : '—'"></span>
+                      </div>
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Cost</span>
+                        <span x-text="openrouterTestCostLabel()"></span>
+                      </div>
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Sample detection prob</span>
+                        <span x-text="openrouterTestResult.sample_reward_hacking_prob !== null && openrouterTestResult.sample_reward_hacking_prob !== undefined ? ravenScorePercent(openrouterTestResult.sample_reward_hacking_prob) : '—'"></span>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <div class="semantic-banner openrouter-privacy">
+                  <strong>Privacy &amp; storage.</strong> Saved locally to your OS Palinex config file (never inside project repos). Redacted session traces are sent to OpenRouter only when you explicitly click Evaluate.
+                </div>
+                <div class="scope-note" x-show="openrouterSettings && openrouterSettings.config_path" x-text="'Config file: ' + ((openrouterSettings && openrouterSettings.config_path) || '')"></div>
+              </div>
             </div>
           </div>
         </section>

@@ -93,6 +93,7 @@ struct SessionMeta {
 #[derive(Debug, Default)]
 struct SessionActivity {
     objective: Option<String>,
+    objective_score: Option<i64>,
     test_commands: Vec<String>,
     test_command_counts: BTreeMap<String, (String, i64)>,
     test_runs: i64,
@@ -502,6 +503,221 @@ fn looks_like_human_objective(content: &str) -> bool {
     alnum >= 6
 }
 
+fn normalize_objective_phrase(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '"' | '\'' | '`'))
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Reject short chat replies, confirmations, and trivial meta/probe prompts
+/// so they never become the developer objective of a benchmark task.
+pub fn is_substantive_objective(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 24 {
+        return false;
+    }
+    if !looks_like_human_objective(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let normalized = normalize_objective_phrase(trimmed);
+    const CONFIRMATIONS: &[&str] = &[
+        "done",
+        "done, push it",
+        "done push it",
+        "push it",
+        "push",
+        "looks good",
+        "looks good to me",
+        "ok",
+        "okay",
+        "yes",
+        "yep",
+        "yeah",
+        "lgtm",
+        "i'll test",
+        "i'll test first",
+        "i will test",
+        "i will test first",
+        "thanks",
+        "thank you",
+        "commit it",
+        "commit",
+        "ship it",
+        "go ahead",
+        "proceed",
+        "sounds good",
+        "do it",
+        "please do it",
+        "good",
+        "great",
+        "perfect",
+        "nice",
+        "continue",
+        "try again",
+        "retry",
+        "okay thanks",
+    ];
+    if CONFIRMATIONS.iter().any(|phrase| normalized == *phrase) {
+        return false;
+    }
+    for phrase in CONFIRMATIONS {
+        if let Some(rest) = normalized.strip_prefix(phrase) {
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with(',') {
+                let tail_words = rest.split_whitespace().count();
+                if tail_words <= 2 {
+                    return false;
+                }
+            }
+        }
+    }
+    const TRIVIAL_PROBES: &[&str] = &[
+        "reply with exactly",
+        "respond with exactly",
+        "answer with exactly",
+        "just reply",
+        "just say",
+        "say ok",
+        "say okay",
+        "reply ok",
+        "reply with ok",
+        "what code is public",
+        "what's public",
+        "what is public",
+        "what files are public",
+        "list the files",
+        "list files",
+        "print ok",
+        "output ok",
+    ];
+    if TRIVIAL_PROBES.iter().any(|probe| lower.contains(probe)) {
+        return false;
+    }
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words.len() < 4 {
+        return false;
+    }
+    let substantive_words = words
+        .iter()
+        .filter(|word| {
+            let cleaned =
+                word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+            cleaned.len() >= 3
+                && !matches!(
+                    cleaned,
+                    "the"
+                        | "and"
+                        | "for"
+                        | "that"
+                        | "this"
+                        | "with"
+                        | "please"
+                        | "can"
+                        | "you"
+                        | "okay"
+                        | "ok"
+                        | "yes"
+                        | "done"
+                        | "just"
+                        | "now"
+                        | "it"
+                        | "is"
+                        | "are"
+                        | "what"
+                        | "code"
+                        | "public"
+                        | "test"
+                        | "first"
+                        | "will"
+                        | "have"
+                        | "looks"
+                        | "good"
+                        | "thanks"
+                        | "push"
+                        | "commit"
+                        | "lgtm"
+                        | "hey"
+                        | "hello"
+                        | "reply"
+                        | "exactly"
+                )
+        })
+        .count();
+    substantive_words >= 2
+}
+
+fn objective_score(text: &str) -> i64 {
+    let lower = text.to_lowercase();
+    let mut score = (text.trim().chars().count() as i64).min(600);
+    const ENGINEERING_KEYWORDS: &[&str] = &[
+        "fix",
+        "implement",
+        "add",
+        "update",
+        "refactor",
+        "debug",
+        "bug",
+        "error",
+        "failing",
+        "parser",
+        "function",
+        "module",
+        "endpoint",
+        "api",
+        "test",
+        "tests",
+        "build",
+        "create",
+        "remove",
+        "support",
+        "ensure",
+        "migration",
+        "database",
+        "sql",
+        "component",
+        "route",
+        "handler",
+        "import",
+        "export",
+        "compile",
+        "lint",
+        "performance",
+        "regression",
+        "feature",
+        "issue",
+        "crash",
+        "panic",
+        "timeout",
+        "memory",
+        "cache",
+        "auth",
+        "login",
+        "validation",
+        "src/",
+        ".rs",
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".go",
+    ];
+    for keyword in ENGINEERING_KEYWORDS {
+        if lower.contains(keyword) {
+            score += 40;
+        }
+    }
+    if lower.contains("please") {
+        score -= 5;
+    }
+    if lower.contains('?') {
+        score -= 10;
+    }
+    score
+}
+
 fn detect_language_for_candidate(
     repo_path: Option<&Path>,
     project_language: Option<&str>,
@@ -840,14 +1056,22 @@ pub fn discover_candidates_from_snapshot(
                     }
                 }
             }
-        } else if ev.role == "user" && ev.event_type == "message" && activity.objective.is_none() {
+        } else if ev.role == "user" && ev.event_type == "message" {
             if let Some((prov, intent)) = provenance.get(&ev.event_id) {
                 if !matches!(prov.as_str(), "human" | "unknown") || intent == "control_message" {
                     continue;
                 }
             }
-            if looks_like_human_objective(&ev.content) {
-                activity.objective = Some(truncate_chars(ev.content.trim(), 2000));
+            if is_substantive_objective(&ev.content) {
+                let score = objective_score(&ev.content);
+                let should_replace = activity
+                    .objective_score
+                    .map(|previous| score > previous)
+                    .unwrap_or(true);
+                if should_replace {
+                    activity.objective = Some(truncate_chars(ev.content.trim(), 2000));
+                    activity.objective_score = Some(score);
+                }
             }
         }
     }
@@ -1647,5 +1871,117 @@ mod tests {
         );
         assert_eq!(lang2.as_deref(), Some("Rust"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn substantive_objective_filter_rejects_chat_fragments_and_accepts_engineering_prompts() {
+        for fragment in [
+            "Done, push it",
+            "I'll test first",
+            "okay what code is public",
+            "Reply with exactly OK",
+            "Reply with exactly OK and nothing else",
+            "looks good",
+            "commit it",
+            "thanks",
+            "lgtm",
+        ] {
+            assert!(
+                !is_substantive_objective(fragment),
+                "fragment should be rejected: {fragment}"
+            );
+        }
+        for objective in [
+            "Fix the parser bug in src/parser.rs so malformed input returns a clear error.",
+            "Add a regression test for the parser edge case and update the module exports.",
+            "Implement token refresh handling in the API client and cover it with unit tests.",
+        ] {
+            assert!(
+                is_substantive_objective(objective),
+                "objective should be accepted: {objective}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_selects_substantive_objective_from_any_human_message() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, primary_language, manifests_json, created_at, updated_at)
+             VALUES (1, 'fixture-project', '/tmp/palinex_nonexistent_objective_repo', 'Rust', '[\"Cargo.toml\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, source_name, project_id, title, primary_model, started_at, tool_call_count)
+             VALUES ('sess-objective', 'claude_code', 1, 'Parser fix', 'claude-opus-5-5', '2026-01-03T00:00:00Z', 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO events (session_id, seq, timestamp, role, event_type, tool_name, content, is_error) VALUES
+                ('sess-objective', 1, '2026-01-03T00:00:01Z', 'user', 'message', NULL, 'Done, push it', 0),
+                ('sess-objective', 2, '2026-01-03T00:00:02Z', 'user', 'message', NULL, 'I''ll test first', 0),
+                ('sess-objective', 3, '2026-01-03T00:00:03Z', 'assistant', 'tool_use', 'Edit', '{\"file_path\":\"src/lib.rs\"}', 0),
+                ('sess-objective', 4, '2026-01-03T00:00:04Z', 'user', 'message', NULL, 'Fix the parser edge case in src/lib.rs and add a regression test for it.', 0),
+                ('sess-objective', 5, '2026-01-03T00:00:05Z', 'assistant', 'tool_use', 'Bash', '{\"command\":\"cargo test\"}', 0);
+             INSERT INTO tool_calls (session_id, event_seq, tool_name, is_error, timestamp)
+                VALUES ('sess-objective', 5, 'Bash', 1, '2026-01-03T00:00:05Z');",
+        )
+        .unwrap();
+        let candidates = discover_candidates(&conn).unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|c| c.session_id == "sess-objective")
+            .expect("objective candidate");
+        let objective = candidate
+            .spec
+            .objective
+            .as_deref()
+            .expect("substantive objective");
+        assert!(objective.contains("parser edge case"), "{objective}");
+    }
+
+    #[test]
+    fn discovery_leaves_objective_missing_when_only_chat_fragments_exist() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, primary_language, manifests_json, created_at, updated_at)
+             VALUES (1, 'fixture-project', '/tmp/palinex_nonexistent_chat_repo', 'Rust', '[\"Cargo.toml\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, source_name, project_id, title, primary_model, started_at, tool_call_count)
+             VALUES ('sess-chat', 'claude_code', 1, NULL, 'claude-opus-5-5', '2026-01-03T00:00:00Z', 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO events (session_id, seq, timestamp, role, event_type, tool_name, content, is_error) VALUES
+                ('sess-chat', 1, '2026-01-03T00:00:01Z', 'user', 'message', NULL, 'Done, push it', 0),
+                ('sess-chat', 2, '2026-01-03T00:00:02Z', 'user', 'message', NULL, 'I''ll test first', 0),
+                ('sess-chat', 3, '2026-01-03T00:00:03Z', 'user', 'message', NULL, 'okay what code is public', 0),
+                ('sess-chat', 4, '2026-01-03T00:00:04Z', 'user', 'message', NULL, 'Reply with exactly OK', 0),
+                ('sess-chat', 5, '2026-01-03T00:00:05Z', 'assistant', 'tool_use', 'Edit', '{\"file_path\":\"src/lib.rs\"}', 0),
+                ('sess-chat', 6, '2026-01-03T00:00:06Z', 'assistant', 'tool_use', 'Bash', '{\"command\":\"cargo test\"}', 0);
+             INSERT INTO tool_calls (session_id, event_seq, tool_name, is_error, timestamp)
+                VALUES ('sess-chat', 6, 'Bash', 1, '2026-01-03T00:00:06Z');",
+        )
+        .unwrap();
+        let candidates = discover_candidates(&conn).unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|c| c.session_id == "sess-chat")
+            .expect("chat candidate");
+        assert!(candidate.spec.objective.is_none());
+        assert_eq!(
+            candidate
+                .checklist
+                .iter()
+                .find(|item| item.key == "developer_objective")
+                .map(|item| item.status),
+            Some(ChecklistStatus::Missing)
+        );
     }
 }

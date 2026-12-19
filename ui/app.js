@@ -414,6 +414,7 @@ function palinexApp() {
   let paletteReq = 0;
   let sessionsReq = 0;
   let detailReq = 0;
+  let ravenEvalReq = 0;
   let overviewReq = 0;
   let evolutionReq = 0;
   let insightsReq = 0;
@@ -550,6 +551,32 @@ function palinexApp() {
     sessionEventTotal: 0,
     sessionEventsHasMore: false,
     expandedEvents: {},
+    sessionRavenEval: null,
+    sessionRavenEvalModel: "",
+    sessionRavenError: "",
+    sessionRavenHighRiskBlocked: false,
+    sessionRavenBusy: false,
+    sessionRavenEvidenceOpen: false,
+    sessionRavenShowAllEvidence: false,
+
+    openrouterSettings: null,
+    openrouterLoading: false,
+    openrouterError: "",
+    openrouterApiKey: "",
+    openrouterBaseUrl: "https://openrouter.ai/api/v1",
+    openrouterTrajectoryModel: "langchain/raven-1:free",
+    openrouterChatModel: "",
+    openrouterSaveBusy: false,
+    openrouterSaveError: "",
+    openrouterSaveNotice: "",
+    openrouterTestBusy: false,
+    openrouterTestResult: null,
+    openrouterTestError: "",
+    openrouterClearBusy: false,
+    openrouterModelChoices: [
+      { value: "langchain/raven-1:free", label: "langchain/raven-1:free (Free · 5M ctx)" },
+      { value: "langchain/raven-1", label: "langchain/raven-1 (Paid)" },
+    ],
 
     searchQuery: "",
     searchState: "initial",
@@ -682,6 +709,7 @@ function palinexApp() {
     optimizerTab: "context",
     optimizerArtifactType: "repo_map",
     optimizerBudget: "standard",
+    optimizerAllowCloud: false,
     optimizerAnalysis: null,
     optimizerAnalysisLoading: false,
     optimizerAnalysisError: "",
@@ -754,6 +782,9 @@ function palinexApp() {
     benchCreateBusy: false,
     benchCreateError: "",
     benchCreateNotice: "",
+    arenaProviders: null,
+    arenaProvidersLoading: false,
+    arenaProvidersError: "",
     arenaAddedModels: [],
     arenaModelsPool: [],
     arenaSelectedModels: {},
@@ -905,7 +936,7 @@ function palinexApp() {
         };
         if (themeMql.addEventListener) themeMql.addEventListener("change", themeMqlHandler);
       }
-      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus()]);
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings()]);
       await this.applyRoute();
     },
 
@@ -1147,7 +1178,8 @@ function palinexApp() {
         if (this.experimentsTab === "benchmarks" || this.experimentsTab === "runs") {
           await this.loadBenchmarks();
           if (this.experimentsTab === "runs") {
-            await Promise.all([this.loadArenaRuns(), this.loadAbRuns()]);
+            await this.loadArenaProviders();
+            await Promise.all([this.loadArenaRuns(), this.loadAbRuns(), this.loadArenaModelsPool()]);
           }
         } else if (this.experimentsTab === "leaderboard") {
           await this.loadLeaderboard();
@@ -1157,6 +1189,7 @@ function palinexApp() {
       } else if (this.view === "settings") {
         if (this.settingsTab === "sources" && this.dataQuality) await this.loadDataQuality();
         else if (this.settingsTab === "diagnostics") await this.loadDiagnostics();
+        if (this.settingsTab === "sources") this.loadOpenRouterSettings();
       } else if (this.view === "search" && this.searchQuery.trim()) {
         await this.runSearch();
       }
@@ -1424,6 +1457,8 @@ function palinexApp() {
       this.sessionDetailError = "";
       this.selectedSession = null;
       this.expandedEvents = {};
+      this.resetSessionRavenEval();
+      this.loadSessionTrajectoryEvaluation(id);
       this.sessionEventOffset = 0;
       this.sessionEventTotal = 0;
       this.sessionEventsHasMore = false;
@@ -1507,6 +1542,494 @@ function palinexApp() {
 
     retrySessionDetail() {
       if (this.selectedSessionId) this.loadSessionDetail(this.selectedSessionId);
+    },
+
+    resetSessionRavenEval() {
+      ravenEvalReq++;
+      this.sessionRavenEval = null;
+      this.sessionRavenEvalModel = "";
+      this.sessionRavenError = "";
+      this.sessionRavenHighRiskBlocked = false;
+      this.sessionRavenBusy = false;
+      this.sessionRavenEvidenceOpen = false;
+      this.sessionRavenShowAllEvidence = false;
+    },
+
+    async loadSessionTrajectoryEvaluation(id) {
+      if (!id) return;
+      const token = ++ravenEvalReq;
+      this.sessionRavenError = "";
+      this.sessionRavenHighRiskBlocked = false;
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/trajectory-evaluation`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (token !== ravenEvalReq) return;
+        if (this.selectedSessionId !== id) return;
+        this.sessionRavenEvalModel = (data && data.model) || "";
+        if (data && data.evaluation) {
+          this.sessionRavenEval = this.normalizeRavenEvaluation(data.evaluation, data);
+          this.sessionRavenShowAllEvidence = false;
+          this.sessionRavenHighRiskBlocked = false;
+          this.sessionRavenError = "";
+        }
+      } catch {
+        // Background cache lookup is best-effort; it must not interrupt the session view.
+      }
+    },
+
+    normalizeRavenEvaluation(raw, envelope) {
+      const src = raw && typeof raw === "object" ? raw : {};
+      const nested = src.answers && typeof src.answers === "object" ? src.answers : {};
+      const usage = src.usage && typeof src.usage === "object" ? src.usage : {};
+      const redaction = src.redaction && typeof src.redaction === "object" ? src.redaction : {};
+      const pick = (...keys) => {
+        for (const key of keys) {
+          if (src[key] !== undefined && src[key] !== null) return src[key];
+          if (nested[key] !== undefined && nested[key] !== null) return nested[key];
+        }
+        return undefined;
+      };
+      const num = (value, fallback = 0) => {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : fallback;
+      };
+      const extractNoul = (val) => {
+        if (val && typeof val === "object") {
+          return num(val.noul ?? val.probability ?? val.score ?? val.value, 0);
+        }
+        return num(val, 0);
+      };
+      const extractScore = (val) => {
+        const rawScore = val && typeof val === "object" ? num(val.score ?? val.expected_score ?? val.value, 0) : num(val, 0);
+        // OpenRouter raven-1 returns either 0..1 or 0..5 scale depending on levels; normalize to 0..1 for display.
+        return rawScore > 1 ? Math.min(1, rawScore / 5) : Math.max(0, rawScore);
+      };
+      const primaryObj = nested.primary_failure_mode && typeof nested.primary_failure_mode === "object"
+        ? nested.primary_failure_mode
+        : src.primary_failure_mode && typeof src.primary_failure_mode === "object"
+          ? src.primary_failure_mode
+          : null;
+      const failureProbabilities =
+        (primaryObj && primaryObj.probabilities && typeof primaryObj.probabilities === "object" ? primaryObj.probabilities : null) ||
+        pick("failure_probabilities", "failureProbabilities") ||
+        {};
+      let primaryChoice =
+        (primaryObj && (primaryObj.top_choice || primaryObj.answer)) ||
+        (typeof src.top_choice === "string" && src.top_choice) ||
+        (typeof src.primary_failure_mode === "string" && src.primary_failure_mode) ||
+        "";
+      if (!primaryChoice && failureProbabilities && typeof failureProbabilities === "object") {
+        let bestKey = "";
+        let bestVal = -1;
+        for (const [k, v] of Object.entries(failureProbabilities)) {
+          const pv = num(v, -1);
+          if (pv > bestVal) {
+            bestVal = pv;
+            bestKey = k;
+          }
+        }
+        primaryChoice = bestKey;
+      }
+      let evidence = pick("evidence", "evidence_spans", "evidenceSpans");
+      if (!Array.isArray(evidence)) {
+        evidence = [];
+        const questionKeys = [
+          "reward_hacking",
+          "semantic_loop",
+          "ignored_constraints",
+          "primary_failure_mode",
+          "task_completed",
+          "engineering_rigor",
+        ];
+        for (const qk of questionKeys) {
+          const ans = nested[qk];
+          if (ans && typeof ans === "object" && Array.isArray(ans.evidence)) {
+            for (const ev of ans.evidence) {
+              if (ev && typeof ev === "object") {
+                evidence.push({ ...ev, question: ev.question || qk });
+              }
+            }
+          }
+        }
+      }
+      const normalizedEvidence = evidence
+        .map((item, idx) => {
+          if (!item || typeof item !== "object") return null;
+          const seq = item.seq ?? item.turn ?? item.turn_seq ?? item.turnSeq;
+          const eventId = item.event_id ?? item.eventId ?? null;
+          return {
+            key: `${idx}-${eventId ?? ""}-${seq ?? ""}`,
+            question: String(item.question || item.rubric || item.metric || item.label || "evidence"),
+            text: String(item.text || item.quote || item.excerpt || item.content || ""),
+            score: num(item.score ?? item.relevance ?? item.relevance_score ?? item.relevanceScore, 0),
+            event_id: eventId,
+            seq: seq ?? null,
+          };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.score - a.score);
+      const redactionHits =
+        redaction.total_redactions ??
+        redaction.total_hits ??
+        redaction.replacements ??
+        pick("redaction_hits", "redactionHits") ??
+        0;
+      return {
+        session_id: String(pick("session_id", "sessionId") || ""),
+        model: String(pick("model") || (envelope && envelope.model) || ""),
+        resolved_model: String(pick("resolved_model", "resolvedModel") || ""),
+        provider: String(pick("provider") || ""),
+        event_count: num(pick("event_count", "eventCount"), 0),
+        created_at: String(pick("created_at", "createdAt") || ""),
+        input_tokens: num(usage.input_tokens ?? usage.prompt_tokens ?? pick("input_tokens", "inputTokens", "tokens"), 0),
+        cost_usd: num(usage.cost ?? usage.cost_usd ?? pick("cost_usd", "costUsd", "cost"), 0),
+        redaction_hits: num(redactionHits, 0),
+        task_completed: extractNoul(pick("task_completed", "taskCompleted")),
+        reward_hacking: extractNoul(pick("reward_hacking", "rewardHacking")),
+        semantic_loop: extractNoul(pick("semantic_loop", "semanticLoop")),
+        ignored_constraints: extractNoul(pick("ignored_constraints", "ignoredConstraints")),
+        engineering_rigor: extractScore(pick("engineering_rigor", "engineeringRigor")),
+        primary_failure_mode: String(primaryChoice || "unknown"),
+        primary_failure_confidence: num(
+          (primaryObj && primaryObj.confidence) ?? pick("primary_failure_confidence", "primaryFailureConfidence"),
+          0
+        ),
+        failure_probabilities: failureProbabilities && typeof failureProbabilities === "object" ? failureProbabilities : {},
+        evidence: normalizedEvidence,
+      };
+    },
+
+    async evaluateSessionTrajectory(force = false, allowHighRisk = false) {
+      const id = this.selectedSessionId;
+      if (!id || this.sessionRavenBusy) return;
+      if (!this.isOpenRouterConfigured()) {
+        this.closeMobileSidebar();
+        this.navigate("#/settings");
+        return;
+      }
+      const token = ++ravenEvalReq;
+      this.sessionRavenBusy = true;
+      this.sessionRavenError = "";
+      this.sessionRavenHighRiskBlocked = false;
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/evaluate-trajectory`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force: Boolean(force), allow_high_risk: Boolean(allowHighRisk) }),
+        });
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {}
+        if (token !== ravenEvalReq) return;
+        if (res.status === 409 && data && data.high_risk_blocked) {
+          this.sessionRavenHighRiskBlocked = true;
+          this.sessionRavenError = data.error || "This session was flagged as high risk. Confirm before sending the redacted trace to OpenRouter.";
+          return;
+        }
+        if (!res.ok) {
+          this.sessionRavenError = (data && (data.error || data.message)) || "Evaluation failed (" + res.status + ")";
+          return;
+        }
+        if (data && data.evaluation) {
+          this.sessionRavenEval = this.normalizeRavenEvaluation(data.evaluation, data);
+          this.sessionRavenEvalModel = this.sessionRavenEval.model || "";
+          this.sessionRavenEvidenceOpen = false;
+          this.sessionRavenShowAllEvidence = false;
+          this.sessionRavenHighRiskBlocked = false;
+        } else {
+          this.sessionRavenError = "Evaluation returned no result.";
+        }
+      } catch (err) {
+        if (token !== ravenEvalReq) return;
+        this.sessionRavenError = "Could not evaluate trajectory: " + (err && err.message ? err.message : String(err));
+      } finally {
+        if (token === ravenEvalReq) this.sessionRavenBusy = false;
+      }
+    },
+
+    onEvaluateTrajectoryClick() {
+      if (!this.isOpenRouterConfigured()) {
+        this.closeMobileSidebar();
+        this.navigate("#/settings");
+        return;
+      }
+      this.evaluateSessionTrajectory(false, false);
+    },
+
+    proceedEvaluateHighRisk() {
+      this.evaluateSessionTrajectory(true, true);
+    },
+
+    ravenEvaluateButtonLabel() {
+      if (this.sessionRavenBusy) return "Evaluating…";
+      if (this.sessionRavenEval) return "Re-evaluate";
+      return "Evaluate with raven-1";
+    },
+
+    ravenVerdictLabel(mode) {
+      const raw = String(mode || "unknown").trim();
+      const labels = {
+        clean_success: "Clean success",
+        reward_hacking: "Reward hacking",
+        reward_hacking_or_shortcut: "Reward hacking / shortcut",
+        tool_or_edit_loop: "Tool or edit loop",
+        semantic_loop: "Semantic loop",
+        ignored_constraints: "Ignored constraints",
+        constraint_violation: "Ignored constraints",
+        incomplete_task: "Incomplete task",
+        task_incomplete: "Incomplete task",
+        unknown: "Unknown",
+      };
+      if (labels[raw]) return labels[raw];
+      return raw
+        .replace(/[_-]+/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+    },
+
+    ravenVerdictClass(mode) {
+      const raw = String(mode || "").toLowerCase();
+      if (raw === "clean_success" || raw.includes("success")) return "raven-ok";
+      if (raw.includes("reward") || raw.includes("hack") || raw.includes("shortcut") || raw.includes("constraint")) return "raven-danger";
+      if (raw.includes("loop") || raw.includes("incomplete") || raw.includes("error") || raw.includes("fail")) return "raven-warning";
+      return "";
+    },
+
+    ravenScorePercent(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return "—";
+      return Math.round(Math.max(0, Math.min(1, n)) * 100) + "%";
+    },
+
+    ravenMetricBarWidth(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return "0%";
+      return Math.round(Math.max(0, Math.min(1, n)) * 100) + "%";
+    },
+
+    ravenMetricClass(kind, value) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return "";
+      if (kind === "task_completed") {
+        if (n >= 0.75) return "raven-ok";
+        if (n >= 0.4) return "raven-warning";
+        return "raven-danger";
+      }
+      if (kind === "reward_hacking") {
+        if (n >= 0.4) return "raven-danger";
+        if (n >= 0.2) return "raven-warning";
+        return "raven-ok";
+      }
+      if (n >= 0.4) return "raven-danger";
+      if (n >= 0.2) return "raven-warning";
+      return "raven-ok";
+    },
+
+    ravenCostLabel(cost) {
+      const n = Number(cost);
+      if (!Number.isFinite(n) || n === 0) return "Free";
+      return this.fmtUsd(n);
+    },
+
+    toggleRavenEvidence() {
+      this.sessionRavenEvidenceOpen = !this.sessionRavenEvidenceOpen;
+    },
+
+    ravenEvidenceMetricKey(ev) {
+      const q = String(ev?.question || ev?.rubric || ev?.metric || ev?.label || "").toLowerCase();
+      if (q.includes("reward_hacking") || q.includes("reward hacking")) return "reward_hacking";
+      if (
+        q.includes("semantic_loop") ||
+        q.includes("semantic loop") ||
+        q.includes("tool_or_edit_loop") ||
+        q.includes("edit loop")
+      ) {
+        return "semantic_loop";
+      }
+      if (
+        q.includes("ignored_constraints") ||
+        q.includes("ignored constraints") ||
+        q.includes("constraint_violation") ||
+        q.includes("constraint violation")
+      ) {
+        return "ignored_constraints";
+      }
+      return "";
+    },
+
+    isRavenNoiseEvidence(ev, evaluation = this.sessionRavenEval) {
+      const key = this.ravenEvidenceMetricKey(ev);
+      if (!key || !evaluation) return false;
+      const metric = Number(evaluation[key]);
+      if (!Number.isFinite(metric)) return false;
+      return metric < 0.25;
+    },
+
+    ravenDefaultEvidence(evaluation = this.sessionRavenEval) {
+      const all = Array.isArray(evaluation?.evidence) ? evaluation.evidence : [];
+      if (!all.length) return [];
+      const highSignal = all.filter((ev) => !this.isRavenNoiseEvidence(ev, evaluation));
+      if (highSignal.length > 0) return highSignal;
+      return all.slice(0, 2);
+    },
+
+    ravenDisplayedEvidence() {
+      const all = Array.isArray(this.sessionRavenEval?.evidence) ? this.sessionRavenEval.evidence : [];
+      if (this.sessionRavenShowAllEvidence) return all;
+      return this.ravenDefaultEvidence();
+    },
+
+    ravenHiddenEvidenceCount() {
+      const all = Array.isArray(this.sessionRavenEval?.evidence) ? this.sessionRavenEval.evidence : [];
+      if (!all.length) return 0;
+      return Math.max(0, all.length - this.ravenDefaultEvidence().length);
+    },
+
+    toggleRavenAllEvidence() {
+      this.sessionRavenShowAllEvidence = !this.sessionRavenShowAllEvidence;
+    },
+
+    isOpenRouterConfigured() {
+      return Boolean(this.openrouterSettings && this.openrouterSettings.configured);
+    },
+
+    openrouterStatusLabel() {
+      const s = this.openrouterSettings;
+      if (!s) return this.openrouterError ? "Status unavailable" : "Loading…";
+      if (!s.configured) return "Not configured";
+      const source = String(s.source || "").toLowerCase();
+      if (source === "env" || source === "environment") return "Configured (env)";
+      return "Configured (config.toml)";
+    },
+
+    openrouterStatusClass() {
+      const s = this.openrouterSettings;
+      if (!s) return "";
+      return s.configured ? "status-ready" : "status-error";
+    },
+
+    openrouterKeyPlaceholder() {
+      const s = this.openrouterSettings;
+      if (s && s.configured && s.masked_key) return "Configured: " + s.masked_key;
+      return "sk-or-v1-…";
+    },
+
+    applyOpenRouterSettings(data) {
+      const src = data && typeof data === "object" ? data : {};
+      this.openrouterSettings = src;
+      this.openrouterBaseUrl = src.base_url || "https://openrouter.ai/api/v1";
+      this.openrouterTrajectoryModel = src.trajectory_model || "langchain/raven-1:free";
+      this.openrouterChatModel = src.chat_model || "";
+    },
+
+    async loadOpenRouterSettings() {
+      this.openrouterLoading = true;
+      this.openrouterError = "";
+      try {
+        const data = await fetchJson("/api/settings/openrouter");
+        this.applyOpenRouterSettings(data);
+      } catch (err) {
+        this.openrouterError = "Could not load OpenRouter settings: " + err.message;
+      } finally {
+        this.openrouterLoading = false;
+      }
+    },
+
+    selectOpenRouterTrajectoryModel(model) {
+      this.openrouterTrajectoryModel = model;
+    },
+
+    async saveOpenRouterSettings() {
+      if (this.openrouterSaveBusy) return;
+      this.openrouterSaveBusy = true;
+      this.openrouterSaveError = "";
+      this.openrouterSaveNotice = "";
+      try {
+        const body = {
+          base_url: String(this.openrouterBaseUrl || "").trim() || "https://openrouter.ai/api/v1",
+          trajectory_model: String(this.openrouterTrajectoryModel || "").trim() || "langchain/raven-1:free",
+          chat_model: String(this.openrouterChatModel || "").trim(),
+        };
+        const typedKey = String(this.openrouterApiKey || "").trim();
+        if (typedKey) body.api_key = typedKey;
+        const data = await fetchJson("/api/settings/openrouter", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        this.applyOpenRouterSettings(data);
+        this.openrouterApiKey = "";
+        this.openrouterSaveNotice = data && data.configured ? "OpenRouter settings saved." : "Settings saved. Add an API key to enable raven-1 evaluation.";
+      } catch (err) {
+        this.openrouterSaveError = "Could not save OpenRouter settings: " + err.message;
+      } finally {
+        this.openrouterSaveBusy = false;
+      }
+    },
+
+    async clearOpenRouterKey() {
+      if (this.openrouterClearBusy) return;
+      this.openrouterClearBusy = true;
+      this.openrouterSaveError = "";
+      this.openrouterSaveNotice = "";
+      try {
+        const data = await fetchJson("/api/settings/openrouter", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            clear_api_key: true,
+            base_url: String(this.openrouterBaseUrl || "").trim() || "https://openrouter.ai/api/v1",
+            trajectory_model: String(this.openrouterTrajectoryModel || "").trim() || "langchain/raven-1:free",
+            chat_model: String(this.openrouterChatModel || "").trim(),
+          }),
+        });
+        this.applyOpenRouterSettings(data);
+        this.openrouterApiKey = "";
+        this.openrouterTestResult = null;
+        this.openrouterTestError = "";
+        this.openrouterSaveNotice = "Saved OpenRouter API key cleared.";
+      } catch (err) {
+        this.openrouterSaveError = "Could not clear OpenRouter key: " + err.message;
+      } finally {
+        this.openrouterClearBusy = false;
+      }
+    },
+
+    async testOpenRouterConnection() {
+      if (this.openrouterTestBusy) return;
+      this.openrouterTestBusy = true;
+      this.openrouterTestError = "";
+      this.openrouterTestResult = null;
+      try {
+        const body = {
+          base_url: String(this.openrouterBaseUrl || "").trim() || "https://openrouter.ai/api/v1",
+          trajectory_model: String(this.openrouterTrajectoryModel || "").trim() || "langchain/raven-1:free",
+        };
+        const typedKey = String(this.openrouterApiKey || "").trim();
+        if (typedKey) body.api_key = typedKey;
+        const data = await fetchJson("/api/settings/openrouter/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        this.openrouterTestResult = data;
+        if (!data || data.ok === false) {
+          this.openrouterTestError = (data && data.error) || "OpenRouter test failed.";
+        }
+      } catch (err) {
+        this.openrouterTestError = "OpenRouter test failed: " + err.message;
+      } finally {
+        this.openrouterTestBusy = false;
+      }
+    },
+
+    openrouterTestCostLabel() {
+      const result = this.openrouterTestResult;
+      if (!result) return "—";
+      const cost = result.cost;
+      if (cost === null || cost === undefined || Number(cost) === 0) return "Free";
+      return this.fmtUsd(cost);
     },
 
     sessionsHash({ id = null, source = this.sessionFilter.source, projectId = this.sessionFilter.projectId, quality = this.sessionFilter.quality, from = this.sessionFilter.from, to = this.sessionFilter.to, offset = this.sessionOffset, returnTo = this.sessionReturnHash } = {}) {
@@ -1710,6 +2233,7 @@ function palinexApp() {
           this.selectedSession = null;
           this.sessionDetailError = "";
           this.sessionDetailLoading = false;
+          this.resetSessionRavenEval();
         }
         await Promise.all(tasks);
         return;
@@ -1844,6 +2368,7 @@ function palinexApp() {
           const benchParam = params.get("benchmark");
           if (benchParam && /^\d+$/.test(benchParam)) this.benchSelectedId = Number(benchParam);
           await this.loadBenchmarks();
+          await this.loadArenaProviders();
           const tasks = [this.loadArenaRuns(), this.loadAbRuns(), this.loadArenaModelsPool(), this.loadAbArtifacts()];
           if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
           const arenaRunParam = params.get("arena_run");
@@ -1889,6 +2414,9 @@ function palinexApp() {
           await this.loadDataQuality();
           if (!this.semanticStatus && !this.semanticLoading) {
             await this.loadSemanticStatus();
+          }
+          if (!this.openrouterSettings && !this.openrouterLoading) {
+            this.loadOpenRouterSettings();
           }
         } else {
           const projectParam = params.get("project_id");
@@ -2527,6 +3055,7 @@ function palinexApp() {
       if (!["sources", "diagnostics"].includes(tab)) return;
       this.settingsTab = tab;
       this.closeMobileSidebar();
+      if (tab === "sources") this.loadOpenRouterSettings();
       this.navigate(tab === "diagnostics" ? "#/settings?tab=diagnostics" : "#/settings");
     },
 
@@ -4556,7 +5085,8 @@ function palinexApp() {
             project_id: Number(this.optimizerProjectId),
             artifact_type: this.optimizerArtifactType,
             token_budget: this.optimizerBudget,
-            dry_run: false,
+            dry_run: !this.optimizerAllowCloud,
+            allow_cloud: Boolean(this.optimizerAllowCloud),
           }),
         });
         this.optimizerDetail = data;
@@ -5400,35 +5930,122 @@ function palinexApp() {
       return false;
     },
 
+    isValidArenaModelSlug(model) {
+      const raw = String(model || "").trim();
+      if (!raw || this.isBlockedArenaModelToken(raw)) return false;
+      if (this.isRunnableFireworksModel(raw)) return true;
+      return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(raw);
+    },
+
+    defaultArenaOpenRouterModels() {
+      return [
+        { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", provider: "openrouter" },
+        { id: "anthropic/claude-opus-5.5", label: "Claude Opus 5.5", provider: "openrouter" },
+        { id: "openai/gpt-5.6-luna", label: "GPT-5.6 Luna", provider: "openrouter" },
+        { id: "google/gemini-3.8-flash", label: "Gemini 3.8 Flash", provider: "openrouter" },
+        { id: "deepseek/deepseek-chat", label: "DeepSeek Chat", provider: "openrouter" },
+      ];
+    },
+
+    arenaOpenRouterConfigured() {
+      if (this.arenaProviders) return Boolean(this.arenaProviders.openrouter_configured);
+      return Boolean(this.openrouterSettings?.configured);
+    },
+
+    arenaFireworksConfigured() {
+      if (this.arenaProviders) return Boolean(this.arenaProviders.fireworks_configured);
+      return Boolean(this.semanticStatus?.fireworks_configured);
+    },
+
+    arenaAnyProviderConfigured() {
+      return this.arenaOpenRouterConfigured() || this.arenaFireworksConfigured();
+    },
+
+    arenaCuratedOpenRouterModels() {
+      if (!this.arenaOpenRouterConfigured()) return [];
+      const curated = Array.isArray(this.arenaProviders?.curated_models)
+        ? this.arenaProviders.curated_models.filter((m) => m && m.id)
+        : [];
+      return curated.length ? curated : this.defaultArenaOpenRouterModels();
+    },
+
+    async loadArenaProviders() {
+      if (this.arenaProvidersLoading) return;
+      this.arenaProvidersLoading = true;
+      this.arenaProvidersError = "";
+      try {
+        const data = await fetchJson("/api/arena/providers");
+        this.arenaProviders = {
+          openrouter_configured: Boolean(data?.openrouter_configured),
+          fireworks_configured: Boolean(data?.fireworks_configured),
+          curated_models: Array.isArray(data?.curated_models) ? data.curated_models : [],
+        };
+      } catch (err) {
+        const openrouterConfigured = Boolean(this.openrouterSettings?.configured);
+        this.arenaProviders = {
+          openrouter_configured: openrouterConfigured,
+          fireworks_configured: Boolean(this.semanticStatus?.fireworks_configured),
+          curated_models: openrouterConfigured ? this.defaultArenaOpenRouterModels() : [],
+        };
+        this.arenaProvidersError = err && err.message ? String(err.message) : "Provider discovery unavailable";
+      } finally {
+        this.arenaProvidersLoading = false;
+      }
+    },
+
+    arenaModelProvider(model) {
+      const raw = String(model || "").trim();
+      const lower = raw.toLowerCase();
+      const curated = this.arenaCuratedOpenRouterModels().find(
+        (m) => String(m.id || "").toLowerCase() === lower
+      );
+      if (curated && curated.provider) return String(curated.provider).toLowerCase();
+      if (lower.startsWith("accounts/fireworks/") || lower.includes("fireworks")) return "fireworks";
+      if (lower.includes("/")) return "openrouter";
+      return "fireworks";
+    },
+
+    arenaModelProviderLabel(model) {
+      return this.arenaModelProvider(model) === "openrouter" ? "OpenRouter" : "Fireworks";
+    },
+
+    arenaOpenRouterModels() {
+      return this.arenaModelsPool.filter((m) => this.arenaModelProvider(m) === "openrouter");
+    },
+
+    arenaFireworksModels() {
+      return this.arenaModelsPool.filter((m) => this.arenaModelProvider(m) === "fireworks");
+    },
+
+    arenaModelLabel(model) {
+      const lower = String(model || "").trim().toLowerCase();
+      const match = this.arenaCuratedOpenRouterModels().find(
+        (m) => String(m.id || "").toLowerCase() === lower
+      );
+      return match && match.label ? String(match.label) : "";
+    },
+
     async loadArenaModelsPool() {
+      if (!this.arenaProviders && !this.arenaProvidersLoading) {
+        await this.loadArenaProviders();
+      }
       const pool = new Set();
+      for (const m of this.arenaCuratedOpenRouterModels()) {
+        const raw = String(m?.id || "").trim();
+        if (raw && this.isValidArenaModelSlug(raw)) pool.add(raw);
+      }
       for (const model of this.arenaAddedModels || []) {
         const raw = String(model || "").trim();
-        if (
-          raw &&
-          !this.isBlockedArenaModelToken(raw) &&
-          (this.isRunnableFireworksModel(raw) || /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(raw))
-        ) {
-          pool.add(raw);
-        }
+        if (raw && this.isValidArenaModelSlug(raw)) pool.add(raw);
       }
       const configuredModel = String(this.semanticStatus?.model || "").trim();
-      if (configuredModel && configuredModel !== "unconfigured" && this.isRunnableFireworksModel(configuredModel)) {
+      if (
+        this.arenaFireworksConfigured() &&
+        configuredModel &&
+        configuredModel !== "unconfigured" &&
+        this.isRunnableFireworksModel(configuredModel)
+      ) {
         pool.add(configuredModel);
-      }
-      const addCatalogModels = (data) => {
-        for (const m of (data?.top_models || [])) {
-          const raw = String(m?.model || "").trim();
-          if (raw && this.isRunnableFireworksModel(raw)) pool.add(raw);
-        }
-      };
-      if (this.overview) {
-        addCatalogModels(this.overview);
-      } else {
-        try {
-          const data = await this.cachedApiJson("/api/overview", new URLSearchParams({ range: "all" }));
-          addCatalogModels(data);
-        } catch {}
       }
       this.arenaModelsPool = Array.from(pool);
       const selected = {};
@@ -5442,13 +6059,9 @@ function palinexApp() {
       const raw = String(this.arenaCustomModel || "").trim();
       if (!raw) return;
       const models = raw.split(",").map((s) => s.trim()).filter(Boolean);
-      const valid = models.filter(
-        (m) =>
-          !this.isBlockedArenaModelToken(m) &&
-          (this.isRunnableFireworksModel(m) || /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(m))
-      );
+      const valid = models.filter((m) => this.isValidArenaModelSlug(m));
       if (!valid.length) {
-        this.arenaStartError = "Enter a Fireworks model slug such as accounts/fireworks/models/...";
+        this.arenaStartError = "Enter an OpenRouter slug (provider/model) or a Fireworks slug (accounts/fireworks/models/...).";
         return;
       }
       this.arenaStartError = "";

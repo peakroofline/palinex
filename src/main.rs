@@ -18,6 +18,7 @@ mod pricing;
 mod project_intel;
 mod provenance;
 mod quality;
+mod raven;
 mod redaction;
 mod semantic;
 mod semantic_dev;

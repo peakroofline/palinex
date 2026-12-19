@@ -134,8 +134,14 @@ pub struct GenerateArtifactApiRequest {
     pub token_budget: Option<String>,
     #[serde(default)]
     pub target_path: Option<String>,
+    /// Explicit client-requested dry run. When omitted, cloud generation
+    /// requires explicit consent via `allow_cloud: true`.
     #[serde(default)]
-    pub dry_run: bool,
+    pub dry_run: Option<bool>,
+    /// Explicit consent to send private project evidence to the cloud provider.
+    /// `Some(false)` always forces a dry run.
+    #[serde(default)]
+    pub allow_cloud: Option<bool>,
 }
 
 async fn api_generate_artifact(
@@ -165,12 +171,22 @@ async fn api_generate_artifact(
             }
         }
     };
+    // Explicit outbound privacy consent: `allow_cloud: false` always forces a
+    // dry run, and omitting both flags defaults to a dry run so private
+    // evidence is never sent to the cloud provider without opt-in.
+    let dry_run = match (body.allow_cloud, body.dry_run) {
+        (Some(false), _) => true,
+        (Some(true), Some(dry_run)) => dry_run,
+        (Some(true), None) => false,
+        (None, Some(dry_run)) => dry_run,
+        (None, None) => true,
+    };
     let req = GenerateArtifactRequest {
         project_id: body.project_id,
         artifact_type,
         token_budget: budget,
         target_path: body.target_path,
-        dry_run: body.dry_run,
+        dry_run,
     };
     match generate_artifact(state.db.conn.clone(), &state.fireworks, req).await {
         Ok(record) => {

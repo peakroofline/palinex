@@ -283,11 +283,19 @@ fn check_docker_daemon() -> (bool, Option<String>) {
     }
 }
 
-pub fn run_preflight(
+/// Phase 1 of preflight: read the environment and resolve requested overrides
+/// while holding the database connection.
+pub struct PreflightInputs {
+    pub existing: EnvironmentRecord,
+    pub base_commit: Option<String>,
+    pub verify_cmd: Option<String>,
+}
+
+pub fn load_preflight_inputs(
     conn: &Connection,
     id: i64,
     request: &PreflightRequest,
-) -> Result<Option<PreflightResult>> {
+) -> Result<Option<PreflightInputs>> {
     let Some(existing) = get_environment(conn, id)? else {
         return Ok(None);
     };
@@ -313,6 +321,27 @@ pub fn run_preflight(
         }
         None => existing.verify_cmd.clone(),
     };
+    Ok(Some(PreflightInputs {
+        existing,
+        base_commit,
+        verify_cmd,
+    }))
+}
+
+pub struct PreflightEvaluation {
+    pub result: PreflightResult,
+    pub verification_invalidated: bool,
+}
+
+/// Phase 2 of preflight: probe the repository and Docker daemon without
+/// holding any database lock.
+pub fn evaluate_preflight(inputs: PreflightInputs) -> PreflightEvaluation {
+    let PreflightInputs {
+        existing,
+        base_commit,
+        verify_cmd,
+    } = inputs;
+    let id = existing.id;
     let repo_path = existing.repo_path.clone();
     let repo_path_buf = repo_path
         .as_deref()
@@ -357,27 +386,6 @@ pub fn run_preflight(
     let base_commit_changed = base_commit != existing.base_commit;
     let verify_cmd_changed = verify_cmd != existing.verify_cmd;
     let verification_invalidated = base_commit_changed || verify_cmd_changed;
-    conn.execute(
-        "UPDATE environments
-         SET base_commit = ?1, verify_cmd = ?2, docker_available = ?3,
-             fail_to_pass_verified = CASE WHEN ?6 THEN 0 ELSE fail_to_pass_verified END,
-             last_verified_at = CASE WHEN ?6 THEN NULL ELSE last_verified_at END,
-             status = CASE
-                 WHEN ?6 AND status = 'verified' AND ?1 IS NOT NULL AND ?2 IS NOT NULL THEN 'ready'
-                 WHEN ?6 AND status = 'verified' THEN 'candidate'
-                 ELSE status END,
-             updated_at = ?4
-         WHERE id = ?5",
-        params![
-            base_commit,
-            verify_cmd,
-            if docker_available { 1 } else { 0 },
-            now_rfc3339(),
-            id,
-            if verification_invalidated { 1 } else { 0 }
-        ],
-    )?;
-    let _ = refresh_checklist(conn, id)?;
 
     let mut notes = Vec::new();
     if !repo_available {
@@ -407,23 +415,73 @@ pub fn run_preflight(
             .to_string(),
     );
 
-    Ok(Some(PreflightResult {
-        environment_id: id,
-        repo_path,
-        repo_available,
-        base_commit,
-        commit_valid,
-        commit_error,
-        verify_cmd,
-        verify_cmd_configured,
-        docker_available,
-        docker_error,
-        execution_mode: execution_mode.to_string(),
-        executes_untrusted_code_on_host: false,
-        ready,
-        notes,
-        checked_at: now_rfc3339(),
-    }))
+    PreflightEvaluation {
+        result: PreflightResult {
+            environment_id: id,
+            repo_path,
+            repo_available,
+            base_commit,
+            commit_valid,
+            commit_error,
+            verify_cmd,
+            verify_cmd_configured,
+            docker_available,
+            docker_error,
+            execution_mode: execution_mode.to_string(),
+            executes_untrusted_code_on_host: false,
+            ready,
+            notes,
+            checked_at: now_rfc3339(),
+        },
+        verification_invalidated,
+    }
+}
+
+/// Phase 3 of preflight: persist the evaluated state and refresh the checklist
+/// while holding the database connection only for the write.
+pub fn persist_preflight(
+    conn: &Connection,
+    evaluation: PreflightEvaluation,
+) -> Result<PreflightResult> {
+    let invalidated = evaluation.verification_invalidated;
+    let result = evaluation.result;
+    conn.execute(
+        "UPDATE environments
+         SET base_commit = ?1, verify_cmd = ?2, docker_available = ?3,
+             fail_to_pass_verified = CASE WHEN ?6 THEN 0 ELSE fail_to_pass_verified END,
+             last_verified_at = CASE WHEN ?6 THEN NULL ELSE last_verified_at END,
+             status = CASE
+                 WHEN ?6 AND status = 'verified' AND ?1 IS NOT NULL AND ?2 IS NOT NULL THEN 'ready'
+                 WHEN ?6 AND status = 'verified' THEN 'candidate'
+                 ELSE status END,
+             updated_at = ?4
+         WHERE id = ?5",
+        params![
+            result.base_commit,
+            result.verify_cmd,
+            if result.docker_available { 1 } else { 0 },
+            now_rfc3339(),
+            result.environment_id,
+            if invalidated { 1 } else { 0 }
+        ],
+    )?;
+    let _ = refresh_checklist(conn, result.environment_id)?;
+    Ok(result)
+}
+
+/// Convenience wrapper for tests and internal callers that already hold the
+/// connection: load inputs, evaluate outside any lock, then persist.
+#[allow(dead_code)]
+pub fn run_preflight(
+    conn: &Connection,
+    id: i64,
+    request: &PreflightRequest,
+) -> Result<Option<PreflightResult>> {
+    let Some(inputs) = load_preflight_inputs(conn, id, request)? else {
+        return Ok(None);
+    };
+    let evaluation = evaluate_preflight(inputs);
+    Ok(Some(persist_preflight(conn, evaluation)?))
 }
 
 fn pseudonym_ref(value: &str) -> String {

@@ -1217,7 +1217,7 @@ Input JSON:
 
 Rules:
 1. Each query has from and to dates in YYYY-MM-DD. The window is inclusive of both from and to in UTC.
-2. A record is included when the first 10 characters of its timestamp (its UTC date) satisfy from <= date <= to. Records may appear out of order in the input.
+2. A record is included when the first 10 characters of its timestamp (its UTC date) satisfy from <= date <= to. Records may appear out of order in the input. Bucket any record with a missing or empty timestamp under the empty string key "".
 3. For every query, by_day must contain one entry for every inclusive calendar day from from through to, in ascending date order, including days with zero matching records. Each by_day entry has keys date, count, total_amount.
 4. Empty windows are zero-safe: count is 0, total_amount is 0, included_ids is [], and by_day still lists every day in the window with count 0 and total_amount 0.
 5. included_ids lists matching record ids sorted by timestamp ascending, then id ascending.
@@ -2465,7 +2465,7 @@ fn build_mini_repo_localization(seed: u64, difficulty: &str) -> Result<TemplateI
     prompt.push_str("\nReturn only a JSON object with exactly these keys:\n");
     prompt.push_str("{\n  \"root_cause_file\": \"<repo-relative path>\",\n  \"symbol\": \"<function or constant name in root_cause_file>\",\n  \"affected_callers\": [\"<path>:<symbol>\"],\n  \"fix_invariant\": \"<INVARIANT-ID from AGENTS.md>\"\n}\n");
     prompt.push_str(
-        "Sort affected_callers ascending and list only direct callers in the repository.\n",
+        "Sort affected_callers ascending and list only direct callers in the repository. Exclude test files (such as tests/... or *_test.*) when listing direct callers.\n",
     );
 
     let expected = json!({

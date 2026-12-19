@@ -5307,3 +5307,576 @@ pre.mono {
     padding: 8px var(--space-3);
   }
 }
+
+/* OpenRouter & raven-1 trajectory evaluation */
+
+.openrouter-controls {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.openrouter-chip-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: var(--space-2);
+}
+
+.openrouter-chip {
+  cursor: pointer;
+  font-family: var(--font-mono);
+}
+
+.openrouter-chip.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.openrouter-actions {
+  margin-top: var(--space-3);
+}
+
+.openrouter-test-result {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.openrouter-test-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  font-size: 12.5px;
+}
+
+.openrouter-test-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-2) var(--space-4);
+}
+
+.openrouter-test-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.openrouter-privacy {
+  margin-top: var(--space-3);
+  margin-bottom: 0;
+}
+
+/* Session detail: raven-1 evaluation panel */
+
+.raven-panel {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  padding: var(--space-3) var(--space-5);
+  background: var(--surface);
+}
+
+.raven-highrisk-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  font-size: 12.5px;
+}
+
+.raven-highrisk-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.raven-highrisk-text strong {
+  color: var(--warning);
+}
+
+.raven-danger-btn {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.raven-danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
+}
+
+.raven-busy {
+  margin-bottom: var(--space-2);
+}
+
+.raven-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.raven-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.raven-head-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.raven-eyebrow {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.raven-head-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.raven-verdict {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface);
+}
+
+.raven-verdict.raven-ok {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+}
+
+.raven-verdict.raven-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.raven-verdict.raven-warning {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+}
+
+.raven-rigor {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.raven-rigor-label {
+  font-weight: 500;
+}
+
+.raven-rigor strong {
+  font-size: 14px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.raven-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.raven-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-3) var(--space-4);
+}
+
+.raven-metric {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--background);
+}
+
+.raven-metric-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: 5px;
+}
+
+.raven-metric-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.raven-metric-value {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.raven-metric-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  overflow: hidden;
+}
+
+.raven-metric-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--text-muted);
+}
+
+.raven-metric.raven-ok .raven-metric-label,
+.raven-metric.raven-ok .raven-metric-value {
+  color: var(--success);
+}
+
+.raven-metric.raven-ok .raven-metric-fill {
+  background: var(--success);
+}
+
+.raven-metric.raven-warning .raven-metric-label,
+.raven-metric.raven-warning .raven-metric-value {
+  color: var(--warning);
+}
+
+.raven-metric.raven-warning .raven-metric-fill {
+  background: var(--warning);
+}
+
+.raven-metric.raven-danger .raven-metric-label,
+.raven-metric.raven-danger .raven-metric-value {
+  color: var(--danger);
+}
+
+.raven-metric.raven-danger .raven-metric-fill {
+  background: var(--danger);
+}
+
+.raven-evidence {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-2);
+}
+
+.raven-evidence-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.raven-evidence-toggle:hover {
+  color: var(--accent);
+}
+
+.raven-evidence-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.raven-evidence-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.raven-evidence-item {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--background);
+}
+
+.raven-evidence-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.raven-rubric {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.raven-turn-badge {
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.raven-evidence-score {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.raven-evidence-text {
+  margin: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.raven-config-link {
+  font-size: 11.5px;
+}
+
+@media (max-width: 767px) {
+  .raven-panel {
+    padding: var(--space-3);
+  }
+
+  .raven-head {
+    flex-direction: column;
+  }
+
+  .raven-highrisk-banner {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+/* ===== Wave 5B: Arena providers, legacy builders, optimizer consent, suspect tasks, raven evidence filter ===== */
+
+.legacy-synthetic-details {
+  margin-bottom: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.legacy-synthetic-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: var(--space-3) var(--space-4);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.legacy-synthetic-summary::-webkit-details-marker {
+  display: none;
+}
+
+.legacy-synthetic-summary::before {
+  content: "?";
+  flex: none;
+  color: var(--text-muted);
+}
+
+.legacy-synthetic-details[open] .legacy-synthetic-summary::before {
+  content: "?";
+}
+
+.legacy-synthetic-summary:hover {
+  color: var(--text);
+}
+
+.legacy-synthetic-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-lg);
+}
+
+.legacy-synthetic-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: 0 var(--space-4) var(--space-4);
+}
+
+.legacy-synthetic-body .bench-generator-grid {
+  margin-bottom: 0;
+}
+
+.arena-model-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.arena-model-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.arena-model-group-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.arena-model-option {
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.arena-model-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.provider-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.6;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.provider-badge-openrouter {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-subtle);
+}
+
+.provider-badge-fireworks {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+}
+
+.optimizer-consent-group {
+  flex: 1 1 320px;
+}
+
+.optimizer-cloud-consent {
+  align-items: flex-start;
+}
+
+.optimizer-cloud-consent input:disabled + span {
+  opacity: 0.65;
+}
+
+.suspect-tasks-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.suspect-tasks-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.suspect-tasks-head strong {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.suspect-tasks-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.suspect-tasks-list li {
+  overflow-wrap: anywhere;
+}
+
+.raven-evidence-filter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.raven-evidence-more {
+  font-size: 11.5px;
+}

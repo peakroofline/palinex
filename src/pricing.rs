@@ -4,6 +4,50 @@ use serde::Serialize;
 
 pub const PRICING_SOURCE: &str = "palinex_static_list_price";
 pub const PRICING_VERSION: &str = "2026-12-16.1";
+/// Calendar date of the per-version list-price table below.
+#[allow(dead_code)]
+pub const PRICE_TABLE_DATE: &str = "2026-12-19";
+
+/// Provider/vendor prefixes (OpenRouter, Fireworks accounts, etc.) stripped
+/// before matching so prefixed IDs price identically to bare model IDs.
+const PROVIDER_PREFIXES: &[&str] = &[
+    "accounts/fireworks/models/",
+    "anthropic/",
+    "openai/",
+    "google/",
+    "deepseek/",
+    "qwen/",
+    "moonshotai/",
+    "z-ai/",
+];
+
+/// Lowercase a model ID and strip known provider prefixes and routing
+/// suffixes. Returns the bare model ID plus whether the `:free` tier was set.
+fn normalize_model_id(raw: &str) -> (String, bool) {
+    let mut m = raw.trim().to_lowercase();
+    loop {
+        let mut stripped = false;
+        for prefix in PROVIDER_PREFIXES {
+            if let Some(rest) = m.strip_prefix(prefix) {
+                m = rest.to_string();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let mut free_tier = false;
+    for suffix in [":free", ":batch"] {
+        if let Some(rest) = m.strip_suffix(suffix) {
+            m = rest.to_string();
+            if suffix == ":free" {
+                free_tier = true;
+            }
+        }
+    }
+    (m, free_tier)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PriceEstimate {
@@ -56,6 +100,17 @@ fn known_estimate(
     }
 }
 
+fn free_tier_estimate() -> PriceEstimate {
+    PriceEstimate {
+        cost_usd: Some(0.0),
+        pricing_source: PRICING_SOURCE,
+        pricing_version: PRICING_VERSION,
+        pricing_status: "estimated",
+        pricing_coverage: 1.0,
+        matched_rule: "free_tier",
+    }
+}
+
 /// Estimate API-equivalent list-price cost from recorded token counts.
 /// Unknown or placeholder model labels return `cost_usd = None` instead of an
 /// arbitrary fallback price. Raw token counts are never modified.
@@ -66,7 +121,7 @@ pub fn estimate_cost_usd(
     cache_read_tokens: i64,
     cache_write_tokens: i64,
 ) -> PriceEstimate {
-    let m = model.trim().to_lowercase();
+    let (m, free_tier) = normalize_model_id(model);
     if m.is_empty()
         || m == "unknown"
         || m == "default"
@@ -75,39 +130,12 @@ pub fn estimate_cost_usd(
     {
         return unknown_estimate();
     }
-    if m.contains("gemini") {
-        let (in_r, out_r, cache_r, rule) = if m.contains("gemini-4") || m.contains("gemini 4") {
-            if m.contains("flash") {
-                (0.25, 1.0, 0.06, "gemini_4_flash")
-            } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
-                (2.5, 12.0, 0.6, "gemini_4_pro")
-            } else {
-                (1.25, 6.0, 0.3, "gemini_4_other")
-            }
-        } else if m.contains("gemini-3") || m.contains("gemini 3") {
-            if m.contains("flash") {
-                (0.15, 0.6, 0.04, "gemini_3_flash")
-            } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
-                (1.25, 10.0, 0.3125, "gemini_3_pro")
-            } else {
-                (0.75, 3.0, 0.18, "gemini_3_other")
-            }
-        } else if m.contains("gemini-2.5") || m.contains("gemini 2.5") {
-            if m.contains("flash") {
-                (0.15, 0.6, 0.0375, "gemini_2_5_flash")
-            } else if m.contains("pro") {
-                (1.25, 10.0, 0.3125, "gemini_2_5_pro")
-            } else {
-                (0.5, 2.0, 0.1, "gemini_2_5_other")
-            }
-        } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
-            (1.25, 10.0, 0.3125, "gemini_pro_family")
-        } else if m.contains("flash") {
-            (0.15, 0.6, 0.0375, "gemini_flash_family")
-        } else {
-            (0.5, 2.0, 0.1, "gemini_family")
-        };
-        return known_estimate(
+    if free_tier {
+        return free_tier_estimate();
+    }
+
+    let priced = |in_r: f64, out_r: f64, cache_r: f64, rule: &'static str| {
+        known_estimate(
             model,
             input_tokens,
             output_tokens,
@@ -117,13 +145,89 @@ pub fn estimate_cost_usd(
             out_r,
             cache_r,
             rule,
-        );
+        )
+    };
+
+    if m.contains("gemini") {
+        return if m.contains("gemini-4") || m.contains("gemini 4") {
+            if m.contains("flash") {
+                priced(0.25, 1.0, 0.06, "gemini_4_flash")
+            } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
+                priced(2.5, 12.0, 0.6, "gemini_4_pro")
+            } else {
+                priced(1.25, 6.0, 0.3, "gemini_4_other")
+            }
+        } else if m.contains("gemini-3") || m.contains("gemini 3") {
+            if m.contains("flash") {
+                priced(0.15, 0.6, 0.04, "gemini_3_flash")
+            } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
+                priced(1.25, 10.0, 0.3125, "gemini_3_pro")
+            } else {
+                priced(0.75, 3.0, 0.18, "gemini_3_other")
+            }
+        } else if m.contains("gemini-2.5") || m.contains("gemini 2.5") {
+            if m.contains("flash") {
+                priced(0.15, 0.6, 0.0375, "gemini_2_5_flash")
+            } else if m.contains("pro") {
+                priced(1.25, 10.0, 0.3125, "gemini_2_5_pro")
+            } else {
+                priced(0.5, 2.0, 0.1, "gemini_2_5_other")
+            }
+        } else if m.contains("pro") || m.contains("neon") || m.contains("hydrogen") {
+            priced(1.25, 10.0, 0.3125, "gemini_pro_family")
+        } else if m.contains("flash") {
+            priced(0.15, 0.6, 0.0375, "gemini_flash_family")
+        } else {
+            priced(0.5, 2.0, 0.1, "gemini_family")
+        };
     }
-    let rules: [(&str, f64, f64, f64, &'static str); 17] = [
-        ("fable", 10.0, 50.0, 1.0, "claude_fable"),
-        ("opus", 15.0, 75.0, 1.5, "claude_opus"),
-        ("sonnet", 3.0, 15.0, 0.3, "claude_sonnet"),
-        ("haiku", 0.8, 4.0, 0.08, "claude_haiku"),
+
+    // Claude per-version list prices (USD per 1M tokens), PRICE_TABLE_DATE.
+    if m.contains("fable") {
+        return priced(6.0, 30.0, 0.60, "claude_fable");
+    }
+    if m.contains("opus") {
+        if m.contains("opus-5-5") || m.contains("opus-5.5") || m.contains("opus 5.5") {
+            return priced(4.0, 20.0, 0.40, "claude_opus_5_5");
+        }
+        if m.contains("opus-5")
+            || m.contains("opus 5")
+            || m.contains("opus-4-9")
+            || m.contains("opus-4.9")
+            || m.contains("opus-4-8")
+            || m.contains("opus-4.8")
+            || m.contains("opus-4-7")
+            || m.contains("opus-4.7")
+            || m.contains("opus-4-6")
+            || m.contains("opus-4.6")
+            || m.contains("opus-4-5")
+            || m.contains("opus-4.5")
+        {
+            return priced(5.0, 25.0, 0.50, "claude_opus_5");
+        }
+        return priced(15.0, 75.0, 1.50, "claude_opus_legacy");
+    }
+    if m.contains("sonnet") {
+        return priced(3.0, 15.0, 0.30, "claude_sonnet");
+    }
+    if m.contains("haiku") {
+        if m.contains("haiku-5")
+            || m.contains("haiku 5")
+            || m.contains("haiku-4-5")
+            || m.contains("haiku-4.5")
+        {
+            return priced(1.0, 5.0, 0.10, "claude_haiku_5");
+        }
+        return priced(0.8, 4.0, 0.08, "claude_haiku_legacy");
+    }
+    if m.contains("glm") {
+        if m.contains("flash") {
+            return priced(0.15, 0.50, 0.03, "glm_flash");
+        }
+        return priced(0.4, 1.2, 0.05, "glm");
+    }
+
+    let rules: [(&str, f64, f64, f64, &'static str); 16] = [
         ("claude", 3.0, 15.0, 0.3, "claude_family"),
         ("gpt-6", 3.0, 12.0, 0.3, "openai_gpt6"),
         ("gpt-5", 2.5, 10.0, 0.25, "openai_gpt5"),
@@ -133,47 +237,22 @@ pub fn estimate_cost_usd(
         ("o3", 2.5, 10.0, 0.25, "openai_o3"),
         ("o1", 2.5, 10.0, 0.25, "openai_o1"),
         ("mistral", 0.5, 1.5, 0.05, "mistral"),
-        ("kimi", 0.6, 2.4, 0.06, "kimi"),
+        ("kimi", 0.60, 2.50, 0.15, "kimi"),
         ("minimax", 0.6, 2.4, 0.06, "minimax"),
         ("openrouter", 0.6, 2.4, 0.06, "openrouter"),
         ("deepseek", 0.4, 1.2, 0.05, "deepseek"),
+        ("qwen", 0.40, 1.20, 0.05, "qwen"),
+        ("llama", 0.4, 1.2, 0.05, "llama"),
+        ("space-bunny", 0.4, 1.2, 0.05, "space_bunny"),
     ];
     for (needle, in_r, out_r, cache_r, rule) in rules {
         if m.contains(needle) {
-            return known_estimate(
-                model,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                in_r,
-                out_r,
-                cache_r,
-                rule,
-            );
+            return priced(in_r, out_r, cache_r, rule);
         }
     }
-    for (needle, rule) in [
-        ("qwen", "qwen"),
-        ("llama", "llama"),
-        ("glm", "glm"),
-        ("space-bunny", "space_bunny"),
-        ("muse", "muse"),
-        ("beam", "beam"),
-        ("auto", "auto"),
-    ] {
+    for (needle, rule) in [("muse", "muse"), ("beam", "beam"), ("auto", "auto")] {
         if m.contains(needle) {
-            return known_estimate(
-                model,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                0.4,
-                1.2,
-                0.05,
-                rule,
-            );
+            return priced(0.4, 1.2, 0.05, rule);
         }
     }
     unknown_estimate()
@@ -404,6 +483,78 @@ pub fn get_pricing_reconciliation(conn: &Connection) -> Result<PricingReconcilia
 mod tests {
     use super::*;
     use crate::adapters::test_support::memory_db;
+
+    #[test]
+    fn per_version_price_table_matches_dated_list_prices() {
+        assert_eq!(PRICE_TABLE_DATE, "2026-12-19");
+
+        // claude-opus-5-5: $4 input / $20 output per 1M.
+        let opus55 = estimate_cost_usd("claude-opus-5-5", 1_000_000, 1_000_000, 0, 0);
+        assert!((opus55.cost_usd.unwrap() - 24.0).abs() < 1e-9);
+        assert_eq!(opus55.matched_rule, "claude_opus_5_5");
+        assert_eq!(opus55.pricing_version, PRICING_VERSION);
+
+        // claude-opus-4-6: $5 input / $25 output per 1M.
+        let opus46 = estimate_cost_usd("claude-opus-4-6", 1_000_000, 1_000_000, 0, 0);
+        assert!((opus46.cost_usd.unwrap() - 30.0).abs() < 1e-9);
+        assert_eq!(opus46.matched_rule, "claude_opus_5");
+
+        // Provider-prefixed IDs price identically to bare IDs.
+        let prefixed = estimate_cost_usd("anthropic/claude-opus-5.5", 1_000_000, 1_000_000, 0, 0);
+        assert!((prefixed.cost_usd.unwrap() - 24.0).abs() < 1e-9);
+        assert_eq!(prefixed.matched_rule, "claude_opus_5_5");
+
+        // glm-5.3-flash: $0.15 input / $0.50 output per 1M.
+        let glm = estimate_cost_usd("glm-5.3-flash", 1_000_000, 1_000_000, 0, 0);
+        assert!((glm.cost_usd.unwrap() - 0.65).abs() < 1e-9);
+        assert_eq!(glm.matched_rule, "glm_flash");
+        let fireworks_glm = estimate_cost_usd(
+            "accounts/fireworks/models/glm-5.3-flash",
+            1_000_000,
+            1_000_000,
+            0,
+            0,
+        );
+        assert!((fireworks_glm.cost_usd.unwrap() - 0.65).abs() < 1e-9);
+
+        // Other per-version rules from the dated table.
+        let fable = estimate_cost_usd("claude-fable-5.2", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(fable.matched_rule, "claude_fable");
+        assert!((fable.cost_usd.unwrap() - 36.0).abs() < 1e-9);
+        let haiku5 = estimate_cost_usd("claude-haiku-5.5", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(haiku5.matched_rule, "claude_haiku_5");
+        let legacy_haiku = estimate_cost_usd("claude-3-haiku", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(legacy_haiku.matched_rule, "claude_haiku_legacy");
+        let legacy_opus = estimate_cost_usd("claude-opus-4-1", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(legacy_opus.matched_rule, "claude_opus_legacy");
+        let sonnet = estimate_cost_usd("claude-sonnet-5-5", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(sonnet.matched_rule, "claude_sonnet");
+        let kimi = estimate_cost_usd("kimi-k3", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(kimi.matched_rule, "kimi");
+        assert!((kimi.cost_usd.unwrap() - 3.1).abs() < 1e-9);
+        let qwen = estimate_cost_usd("qwen3.8-max", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(qwen.matched_rule, "qwen");
+    }
+
+    #[test]
+    fn free_tier_suffix_prices_at_zero_and_batch_strips() {
+        // `:free` must price at $0 with the free_tier rule, even for otherwise
+        // unknown model families.
+        let free = estimate_cost_usd("langchain/raven-1:free", 12_345, 678, 100, 50);
+        assert_eq!(free.cost_usd, Some(0.0));
+        assert_eq!(free.matched_rule, "free_tier");
+        assert_eq!(free.pricing_status, "estimated");
+
+        let free_known =
+            estimate_cost_usd("anthropic/claude-opus-5-5:free", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(free_known.cost_usd, Some(0.0));
+        assert_eq!(free_known.matched_rule, "free_tier");
+
+        // `:batch` is a routing suffix only: it prices like the base model.
+        let batch = estimate_cost_usd("openai/gpt-5:batch", 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(batch.matched_rule, "openai_gpt5");
+        assert!((batch.cost_usd.unwrap() - 12.5).abs() < 1e-9);
+    }
 
     #[test]
     fn unknown_models_do_not_receive_arbitrary_prices() {

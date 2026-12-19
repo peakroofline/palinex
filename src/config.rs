@@ -1,16 +1,104 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use directories::{BaseDirs, ProjectDirs};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Deserialize, Default)]
+pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_OPENROUTER_TRAJECTORY_MODEL: &str = "langchain/raven-1:free";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub sources: BTreeMap<String, SourceConfig>,
+    #[serde(default)]
+    pub openrouter: OpenRouterConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpenRouterConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_model: Option<String>,
+}
+
+impl OpenRouterConfig {
+    /// Resolve the API key from config first, then the environment.
+    /// Returns the key together with its source ("config", "env" or "none").
+    pub fn effective_api_key(&self) -> (Option<String>, &'static str) {
+        if let Some(key) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return (Some(key.to_string()), "config");
+        }
+        if let Ok(key) = std::env::var("OPENROUTER_API_KEY") {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                return (Some(trimmed.to_string()), "env");
+            }
+        }
+        (None, "none")
+    }
+
+    pub fn effective_base_url(&self) -> String {
+        if let Some(url) = self
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return url.to_string();
+        }
+        if let Ok(url) = std::env::var("OPENROUTER_BASE_URL") {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        DEFAULT_OPENROUTER_BASE_URL.to_string()
+    }
+
+    pub fn effective_trajectory_model(&self) -> String {
+        if let Some(model) = self
+            .trajectory_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            return model.to_string();
+        }
+        if let Ok(model) = std::env::var("OPENROUTER_TRAJECTORY_MODEL") {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        DEFAULT_OPENROUTER_TRAJECTORY_MODEL.to_string()
+    }
+
+    /// Mask an API key so the middle characters never leak.
+    /// Keys shorter than 14 characters are fully masked.
+    pub fn mask_api_key(key: &str) -> String {
+        let key = key.trim();
+        let len = key.chars().count();
+        if len < 14 {
+            return "***".to_string();
+        }
+        let prefix: String = key.chars().take(9).collect();
+        let suffix: String = key.chars().skip(len - 3).collect();
+        format!("{prefix}...{suffix}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -54,6 +142,23 @@ impl AppConfig {
         let cfg: Self = toml::from_str(&text)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Persist the configuration to `Self::config_path()` as TOML.
+    pub fn save(&self) -> Result<PathBuf> {
+        let path =
+            Self::config_path().ok_or_else(|| anyhow!("could not resolve Palinex config path"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create config directory {}", parent.display())
+                })?;
+            }
+        }
+        let text = toml::to_string_pretty(self).context("failed to serialize config to TOML")?;
+        std::fs::write(&path, text)
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        Ok(path)
     }
 
     pub fn source(&self, name: &str) -> SourceConfig {

@@ -25,10 +25,12 @@ use super::discovery::{
     DiscoveryResponse,
 };
 use super::executor::{
-    list_verifications, mine_git_episode, verify_fail_to_pass, MineGitRequest, VerifyGateRequest,
+    list_verifications, persist_fail_to_pass, persist_mined_git_episode, prepare_fail_to_pass,
+    prepare_mined_git_episode, MineGitRequest, VerifyGateRequest,
 };
 use super::reconstruct::{
-    export_manifest, run_preflight, update_environment, PreflightRequest, UpdateEnvironmentRequest,
+    evaluate_preflight, export_manifest, load_preflight_inputs, persist_preflight,
+    update_environment, PreflightRequest, UpdateEnvironmentRequest,
 };
 use super::{now_rfc3339, EnvironmentInventoryResponse, EnvironmentSummary};
 
@@ -204,12 +206,34 @@ async fn api_preflight(
             }
         }
     };
-    let conn = state.db.conn.lock().unwrap();
-    match run_preflight(&conn, id, &request) {
-        Ok(Some(result)) => (StatusCode::OK, Json(result)).into_response(),
-        Ok(None) => error_response(StatusCode::NOT_FOUND, "Environment not found"),
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
+    // Phase 1 (short DB read): load the environment and request overrides.
+    let inputs = {
+        let conn = state.db.conn.lock().unwrap();
+        match load_preflight_inputs(&conn, id, &request) {
+            Ok(Some(inputs)) => inputs,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "Environment not found"),
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    // Phase 2 (probes): git commit and Docker daemon checks run without the lock.
+    let evaluation = match tokio::task::spawn_blocking(move || evaluate_preflight(inputs)).await {
+        Ok(evaluation) => evaluation,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("preflight task failed: {err}"),
+            )
+        }
+    };
+    // Phase 3 (short DB write): persist evaluated preflight state.
+    let result = {
+        let conn = state.db.conn.lock().unwrap();
+        match persist_preflight(&conn, evaluation) {
+            Ok(result) => result,
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    (StatusCode::OK, Json(result)).into_response()
 }
 
 async fn api_mine_git(
@@ -230,14 +254,27 @@ async fn api_mine_git(
             }
         }
     };
-    let conn = state.db.conn.lock().unwrap();
-    match mine_git_episode(&conn, id, &request) {
-        Ok(episode) => (StatusCode::OK, Json(episode)).into_response(),
-        Err(err) => {
+    // Phase 1 (short DB read): load the environment record.
+    let env = {
+        let conn = state.db.conn.lock().unwrap();
+        match get_environment(&conn, id) {
+            Ok(Some(env)) => env,
+            Ok(None) => {
+                return error_response(StatusCode::NOT_FOUND, format!("environment {id} not found"))
+            }
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    // Phase 2 (git mining): resolve commits, diff, and context without the lock.
+    let prepared = match tokio::task::spawn_blocking(move || {
+        prepare_mined_git_episode(&env, &request)
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(err)) => {
             let message = err.to_string();
-            let status = if message.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("no_end_commit_in_window") {
+            if message.contains("no_end_commit_in_window") {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
@@ -246,12 +283,30 @@ async fn api_mine_git(
                     })),
                 )
                     .into_response();
+            }
+            let status = if message.contains("not found") {
+                StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
             };
-            error_response(status, message)
+            return error_response(status, message);
         }
-    }
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("mine-git task failed: {err}"),
+            )
+        }
+    };
+    // Phase 3 (short DB write): persist mined patches and refresh checklist.
+    let episode = {
+        let conn = state.db.conn.lock().unwrap();
+        match persist_mined_git_episode(&conn, prepared) {
+            Ok(episode) => episode,
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    (StatusCode::OK, Json(episode)).into_response()
 }
 
 async fn api_verify_gate(
@@ -278,19 +333,47 @@ async fn api_verify_gate(
             "confirm_execution must be true to run isolated worktree verification",
         );
     }
-    let conn = state.db.conn.lock().unwrap();
-    match verify_fail_to_pass(&conn, id, &request) {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
-        Err(err) => {
-            let message = err.to_string();
-            let status = if message.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            error_response(status, message)
+    // Phase 1 (short DB read): load the environment record.
+    let env = {
+        let conn = state.db.conn.lock().unwrap();
+        match get_environment(&conn, id) {
+            Ok(Some(env)) => env,
+            Ok(None) => {
+                return error_response(StatusCode::NOT_FOUND, format!("environment {id} not found"))
+            }
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         }
-    }
+    };
+    // Phase 2 (isolated worktree execution): run fail-before and pass-after
+    // verify commands without holding the database lock.
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_fail_to_pass(&env, &request)).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(err)) => {
+                let message = err.to_string();
+                let status = if message.contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return error_response(status, message);
+            }
+            Err(err) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("verify-gate task failed: {err}"),
+                )
+            }
+        };
+    // Phase 3 (short DB write): persist the verification proof.
+    let result = {
+        let conn = state.db.conn.lock().unwrap();
+        match persist_fail_to_pass(&conn, prepared) {
+            Ok(result) => result,
+            Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    };
+    (StatusCode::OK, Json(result)).into_response()
 }
 
 async fn api_verifications(

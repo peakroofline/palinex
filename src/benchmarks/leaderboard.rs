@@ -112,6 +112,21 @@ pub struct EscalationSimulation {
     pub note: String,
 }
 
+/// A task where multiple models attempted it, none passed, and every failure
+/// was a verification failure (no provider errors). This usually indicates a
+/// prompt or answer-key harness bug rather than model incapability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuspectTask {
+    pub task_id: i64,
+    pub benchmark_id: Option<i64>,
+    pub task_title: Option<String>,
+    pub models_attempted: i64,
+    pub models_passed: i64,
+    pub verification_failures: i64,
+    pub provider_errors: i64,
+    pub warning: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaderboardResponse {
     pub benchmark_id: Option<i64>,
@@ -135,6 +150,9 @@ pub struct LeaderboardResponse {
     /// Escalation policy simulation (matched mode only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_simulation: Option<EscalationSimulation>,
+    /// Tasks with a 0% pass rate across multiple models and no provider errors.
+    #[serde(default)]
+    pub suspect_tasks: Vec<SuspectTask>,
 }
 
 /// Canonical workload-category taxonomy. Overlapping historical labels (for
@@ -348,8 +366,18 @@ fn recommendation(
     }
 }
 
+/// A model must have at least one completed (passed or failed) provider call
+/// to be recommendable. Error-only models with zero completed calls are never
+/// recommended.
+fn has_completed_calls(model: &ModelLeaderboard) -> bool {
+    model.passed + model.failed > 0
+}
+
 fn choose_best_quality(models: &[ModelLeaderboard]) -> Option<ModelRecommendation> {
-    let mut candidates: Vec<&ModelLeaderboard> = models.iter().filter(|m| m.attempts > 0).collect();
+    let mut candidates: Vec<&ModelLeaderboard> = models
+        .iter()
+        .filter(|m| m.attempts > 0 && has_completed_calls(m))
+        .collect();
     if candidates.is_empty() {
         return None;
     }
@@ -424,7 +452,7 @@ fn choose_best_value(models: &[ModelLeaderboard]) -> Option<ModelRecommendation>
 fn choose_lowest_latency(models: &[ModelLeaderboard]) -> Option<ModelRecommendation> {
     let mut candidates: Vec<&ModelLeaderboard> = models
         .iter()
-        .filter(|m| m.attempts > 0 && m.median_latency_ms.is_some())
+        .filter(|m| m.attempts > 0 && has_completed_calls(m) && m.median_latency_ms.is_some())
         .collect();
     if candidates.is_empty() {
         return None;
@@ -455,7 +483,7 @@ fn choose_lowest_latency(models: &[ModelLeaderboard]) -> Option<ModelRecommendat
 fn choose_open_weight_best(models: &[ModelLeaderboard]) -> Option<ModelRecommendation> {
     let mut candidates: Vec<&ModelLeaderboard> = models
         .iter()
-        .filter(|m| m.open_weight && m.attempts > 0)
+        .filter(|m| m.open_weight && m.attempts > 0 && has_completed_calls(m))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -546,6 +574,16 @@ pub fn get_leaderboard_with_mode(
     // Provider `error` rows are tracked separately and never counted as test
     // failures in matched mode.
     let mut matched_cells: BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>> = BTreeMap::new();
+    #[derive(Default)]
+    struct SuspectAcc {
+        benchmark_id: Option<i64>,
+        title: Option<String>,
+        models: BTreeSet<String>,
+        passed_models: BTreeSet<String>,
+        verification_failures: i64,
+        provider_errors: i64,
+    }
+    let mut suspect_accs: BTreeMap<i64, SuspectAcc> = BTreeMap::new();
     if table_exists(conn, "arena_results") && table_exists(conn, "benchmark_tasks") {
         // Only query arena_runs columns that actually exist; experimental
         // configuration columns that are absent default deterministically
@@ -571,7 +609,7 @@ pub fn get_leaderboard_with_mode(
             "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd, \
              ar.benchmark_id, ar.status, t.validation_status, ar.max_output_tokens, \
              ar.attempts_per_task, {exec_mode_expr}, {system_context_expr}, \
-             {context_hash_expr}, ar.id
+             {context_hash_expr}, ar.id, t.title
              FROM arena_results r
              JOIN benchmark_tasks t ON t.id = r.task_id
              LEFT JOIN arena_runs ar ON ar.id = r.run_id
@@ -596,6 +634,7 @@ pub fn get_leaderboard_with_mode(
                 r.get::<_, Option<String>>(12)?,
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, Option<i64>>(14)?,
+                r.get::<_, Option<String>>(15)?,
             ))
         })?;
         for row in rows {
@@ -615,7 +654,22 @@ pub fn get_leaderboard_with_mode(
                 row_system_context,
                 row_context_hash,
                 row_run_id,
+                row_task_title,
             ) = row?;
+            let suspect = suspect_accs.entry(task_id).or_default();
+            suspect.benchmark_id = suspect.benchmark_id.or(row_benchmark_id);
+            if suspect.title.is_none() {
+                suspect.title = row_task_title;
+            }
+            suspect.models.insert(model.clone());
+            match status.as_str() {
+                "passed" => {
+                    suspect.passed_models.insert(model.clone());
+                }
+                "failed" => suspect.verification_failures += 1,
+                "error" => suspect.provider_errors += 1,
+                _ => {}
+            }
             let acc = accs.entry(model.clone()).or_default();
             let cat_key = normalize_category(category.as_deref());
             let cat = acc.categories.entry(cat_key).or_default();
@@ -623,18 +677,20 @@ pub fn get_leaderboard_with_mode(
             cat.attempts += 1;
             acc.tasks.insert(task_id);
             cat.tasks.insert(task_id);
-            acc.latencies.push(latency_ms as f64);
-            cat.latencies.push(latency_ms as f64);
             acc.cost += cost_usd;
             cat.cost += cost_usd;
             match status.as_str() {
                 "passed" => {
                     acc.passed += 1;
                     cat.passed += 1;
+                    acc.latencies.push(latency_ms as f64);
+                    cat.latencies.push(latency_ms as f64);
                 }
                 "failed" => {
                     acc.failed += 1;
                     cat.failed += 1;
+                    acc.latencies.push(latency_ms as f64);
+                    cat.latencies.push(latency_ms as f64);
                 }
                 "error" => {
                     acc.errors += 1;
@@ -646,7 +702,12 @@ pub fn get_leaderboard_with_mode(
                 && row_benchmark_id.is_some()
                 && run_status
                     .as_deref()
-                    .map(|s| s.trim().eq_ignore_ascii_case("completed"))
+                    .map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "completed" | "partially_completed"
+                        )
+                    })
                     .unwrap_or(false)
                 && task_validation_status
                     .as_deref()
@@ -701,6 +762,31 @@ pub fn get_leaderboard_with_mode(
             }
         }
     }
+
+    let suspect_tasks: Vec<SuspectTask> = suspect_accs
+        .into_iter()
+        .filter(|(_, acc)| {
+            acc.models.len() >= 2
+                && acc.passed_models.is_empty()
+                && acc.verification_failures > 0
+                && acc.provider_errors == 0
+        })
+        .map(|(task_id, acc)| {
+            let model_count = acc.models.len();
+            SuspectTask {
+                task_id,
+                benchmark_id: acc.benchmark_id,
+                task_title: acc.title,
+                models_attempted: model_count as i64,
+                models_passed: 0,
+                verification_failures: acc.verification_failures,
+                provider_errors: acc.provider_errors,
+                warning: format!(
+                    "0% pass rate across {model_count} models — verify prompt/answer key for harness bugs"
+                ),
+            }
+        })
+        .collect();
 
     let total_weight: f64 = weights.iter().map(|w| w.weight).sum();
     let mut models: Vec<ModelLeaderboard> = Vec::new();
@@ -835,15 +921,22 @@ pub fn get_leaderboard_with_mode(
             "Matched mode: displayed model rows, comparative recommendations, and the escalation \
              simulation all use only the shared task intersection under identical experimental \
              identity (benchmark_id + task_id + execution_mode + max_output_tokens + \
-             attempts_per_task + context_condition) across completed runs on validated tasks; \
-             incomplete, cancelled, provider-failure, and draft-task runs are excluded. \
-             Provider errors are excluded from test-failure counts and reported separately as \
-             provider_error_rate."
+             attempts_per_task + context_condition) across completed or partially_completed \
+             runs on validated tasks; incomplete, cancelled, provider-failure, and draft-task \
+             runs are excluded. Provider errors are excluded from test-failure counts and \
+             reported separately as provider_error_rate."
                 .to_string(),
         );
     }
     for note in matched_notes {
         notes.push(note);
+    }
+    if !suspect_tasks.is_empty() {
+        notes.push(format!(
+            "{} task(s) have a 0% pass rate across multiple models with no provider errors; \
+             verify prompt/answer key for harness bugs.",
+            suspect_tasks.len()
+        ));
     }
     if weights.is_empty() {
         notes.push("No observed task categories in tasks table; workload-weighted pass rate is unavailable.".to_string());
@@ -875,6 +968,7 @@ pub fn get_leaderboard_with_mode(
         matched_caveat,
         matched_tasks,
         escalation_simulation,
+        suspect_tasks,
     })
 }
 
@@ -1948,5 +2042,134 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("max_output_tokens")));
+    }
+
+    #[test]
+    fn leaderboard_never_recommends_zero_completed_call_model() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            9,
+            &[91, 92],
+            9,
+            r#"["model-a","zero-call"]"#,
+            &[
+                (91, "model-a", "passed", 100, 0.01),
+                (92, "model-a", "passed", 100, 0.01),
+                (91, "zero-call", "error", 0, 0.0),
+                (92, "zero-call", "error", 0, 0.0),
+            ],
+        );
+        let lb =
+            get_leaderboard_with_mode(&conn, Some(9), None, LEADERBOARD_MODE_EXPLORATORY).unwrap();
+        let zero = lb.models.iter().find(|m| m.model == "zero-call").unwrap();
+        assert_eq!(zero.attempts, 2);
+        assert_eq!(zero.passed + zero.failed, 0);
+        assert!(zero.median_latency_ms.is_none());
+        assert_eq!(
+            lb.recommendations.best_quality.as_ref().unwrap().model,
+            "model-a"
+        );
+        assert_eq!(
+            lb.recommendations.lowest_latency.as_ref().unwrap().model,
+            "model-a"
+        );
+        for rec in [
+            lb.recommendations.best_quality.as_ref(),
+            lb.recommendations.best_value.as_ref(),
+            lb.recommendations.lowest_latency.as_ref(),
+            lb.recommendations.open_weight_best.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert_ne!(rec.model, "zero-call");
+        }
+    }
+
+    #[test]
+    fn leaderboard_flags_zero_pass_multi_model_task_as_suspect() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            11,
+            &[111, 112, 113],
+            11,
+            r#"["model-a","model-b"]"#,
+            &[
+                (111, "model-a", "failed", 100, 0.01),
+                (111, "model-b", "failed", 100, 0.01),
+                (112, "model-a", "passed", 100, 0.01),
+                (112, "model-b", "passed", 100, 0.01),
+                (113, "model-a", "failed", 100, 0.01),
+                (113, "model-b", "error", 0, 0.0),
+            ],
+        );
+        let lb =
+            get_leaderboard_with_mode(&conn, Some(11), None, LEADERBOARD_MODE_EXPLORATORY).unwrap();
+        assert_eq!(lb.suspect_tasks.len(), 1);
+        let suspect = &lb.suspect_tasks[0];
+        assert_eq!(suspect.task_id, 111);
+        assert_eq!(suspect.models_attempted, 2);
+        assert_eq!(suspect.models_passed, 0);
+        assert_eq!(suspect.verification_failures, 2);
+        assert_eq!(suspect.provider_errors, 0);
+        assert_eq!(
+            suspect.warning,
+            "0% pass rate across 2 models — verify prompt/answer key for harness bugs"
+        );
+        assert!(lb
+            .notes
+            .iter()
+            .any(|n| n.contains("verify prompt/answer key for harness bugs")));
+    }
+
+    #[test]
+    fn matched_mode_includes_partially_completed_run_results() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            12,
+            &[121, 122],
+            12,
+            r#"["model-a","model-b"]"#,
+            &[
+                (121, "model-a", "passed", 100, 0.1),
+                (122, "model-a", "passed", 100, 0.1),
+                (121, "model-b", "passed", 200, 0.2),
+                (122, "model-b", "failed", 200, 0.2),
+            ],
+        );
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE arena_runs SET status='partially_completed' WHERE id=12",
+            [],
+        )
+        .unwrap();
+        // One provider error row must not remove the other valid task results.
+        conn.execute(
+            "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+             VALUES (12,121,'model-b',99,'error','{}',0,0.0,?1)",
+            params![now],
+        )
+        .unwrap();
+        let lb = get_leaderboard_with_mode(&conn, Some(12), None, "matched").unwrap();
+        assert_eq!(
+            lb.matched_tasks.as_deref(),
+            Some([121i64, 122i64].as_slice())
+        );
+        assert!(lb.matched_caveat.is_none());
+        assert_eq!(lb.models.len(), 2);
+        let model_a = lb.models.iter().find(|m| m.model == "model-a").unwrap();
+        assert_eq!(model_a.attempts, 2);
+        assert_eq!(model_a.passed, 2);
+        let model_b = lb.models.iter().find(|m| m.model == "model-b").unwrap();
+        assert_eq!(model_b.attempts, 2);
+        assert_eq!(model_b.passed, 1);
+        assert_eq!(model_b.failed, 1);
+        assert_eq!(
+            lb.recommendations.best_quality.as_ref().unwrap().model,
+            "model-a"
+        );
     }
 }

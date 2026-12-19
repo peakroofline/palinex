@@ -235,6 +235,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(environments::api::routes())
         .merge(semantic::api::routes())
         .merge(project_intel::routes())
+        .merge(crate::raven::routes())
         .fallback(serve_static)
         .with_state(state)
 }
@@ -243,6 +244,12 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let background_scan = state.scan_status.lock().unwrap().clone();
     let db_path = state.db.path.to_string_lossy().to_string();
     let fireworks_configured = state.fireworks.is_configured();
+    let openrouter_configured = AppConfig::load()
+        .unwrap_or_default()
+        .openrouter
+        .effective_api_key()
+        .0
+        .is_some();
     match run_read_only(state.db.clone(), move |conn| {
         analytics::get_status(conn, &db_path, fireworks_configured)
     })
@@ -254,6 +261,10 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 obj.insert(
                     "background_scan".to_string(),
                     serde_json::to_value(background_scan).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "openrouter_configured".to_string(),
+                    serde_json::Value::Bool(openrouter_configured),
                 );
             }
             (StatusCode::OK, Json(json)).into_response()
