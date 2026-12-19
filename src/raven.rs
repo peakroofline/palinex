@@ -17,6 +17,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,9 @@ use crate::config::{AppConfig, OpenRouterConfig};
 use crate::redaction::{RedactionPolicy, RedactionReport, Redactor};
 use crate::server::AppState;
 
+/// Version tag for the raven-1 evaluation rubric. Bump when questions,
+/// criteria, or instructions change so cached evaluations are recomputed.
+pub const RAVEN_RUBRIC_VERSION: &str = "v1";
 /// Maximum characters kept per individual event content before submission.
 pub const MAX_EVENT_CONTENT_CHARS: usize = 8_000;
 /// Hard cap on evaluable events included in one trajectory request.
@@ -275,6 +279,21 @@ pub fn build_trajectory_messages(events: &[SessionEvent]) -> TrajectoryBuild {
         truncated_events,
         redaction: redactor.report(),
     }
+}
+
+/// Deterministic SHA-256 hex digest over the canonical trajectory messages
+/// JSON plus the rubric version. Used to invalidate cached evaluations when
+/// message content or rubric semantics change.
+pub fn compute_trajectory_content_hash(messages: &[Value], rubric_version: &str) -> String {
+    let canonical =
+        serde_json::to_string(&(rubric_version, messages)).unwrap_or_else(|_| "[]".to_string());
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    use std::fmt::Write as _;
+    for &byte in digest.iter() {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -697,6 +716,10 @@ pub struct RavenEvaluationRecord {
     pub resolved_model: Option<String>,
     pub provider: Option<String>,
     pub event_count: i64,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub rubric_version: Option<String>,
     pub response_id: Option<String>,
     pub answers: RavenAnswers,
     pub top_choice: Option<String>,
@@ -714,11 +737,37 @@ pub fn ensure_raven_table(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             resolved_model TEXT,
             provider TEXT,
             event_count INTEGER NOT NULL,
+            content_hash TEXT,
+            rubric_version TEXT,
             result_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
             UNIQUE(session_id, model)
         );",
-    )
+    )?;
+    let existing_columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(raven_evaluations)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !existing_columns
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("content_hash"))
+    {
+        conn.execute(
+            "ALTER TABLE raven_evaluations ADD COLUMN content_hash TEXT",
+            [],
+        )?;
+    }
+    if !existing_columns
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("rubric_version"))
+    {
+        conn.execute(
+            "ALTER TABLE raven_evaluations ADD COLUMN rubric_version TEXT",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn load_raven_evaluation(
@@ -728,7 +777,8 @@ pub fn load_raven_evaluation(
 ) -> anyhow::Result<Option<RavenEvaluationRecord>> {
     ensure_raven_table(conn)?;
     let row = conn.query_row(
-        "SELECT id, session_id, model, resolved_model, provider, event_count, result_json, created_at
+        "SELECT id, session_id, model, resolved_model, provider, event_count, result_json,
+                created_at, content_hash, rubric_version
          FROM raven_evaluations
          WHERE session_id = ?1 AND model = ?2",
         rusqlite::params![session_id, model],
@@ -742,11 +792,24 @@ pub fn load_raven_evaluation(
                 row.get::<_, i64>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
             ))
         },
     );
     match row {
-        Ok((id, sid, model, resolved_model, provider, event_count, result_json, created_at)) => {
+        Ok((
+            id,
+            sid,
+            model,
+            resolved_model,
+            provider,
+            event_count,
+            result_json,
+            created_at,
+            content_hash,
+            rubric_version,
+        )) => {
             let mut record: RavenEvaluationRecord = serde_json::from_str(&result_json)?;
             record.id = Some(id);
             record.session_id = sid;
@@ -754,6 +817,8 @@ pub fn load_raven_evaluation(
             record.resolved_model = resolved_model;
             record.provider = provider;
             record.event_count = event_count;
+            record.content_hash = content_hash.or(record.content_hash);
+            record.rubric_version = rubric_version.or(record.rubric_version);
             record.created_at = created_at;
             Ok(Some(record))
         }
@@ -772,12 +837,15 @@ pub fn save_raven_evaluation(
     let result_json = serde_json::to_string(&to_store)?;
     conn.execute(
         "INSERT INTO raven_evaluations
-            (session_id, model, resolved_model, provider, event_count, result_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            (session_id, model, resolved_model, provider, event_count, content_hash,
+             rubric_version, result_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(session_id, model) DO UPDATE SET
             resolved_model = excluded.resolved_model,
             provider = excluded.provider,
             event_count = excluded.event_count,
+            content_hash = excluded.content_hash,
+            rubric_version = excluded.rubric_version,
             result_json = excluded.result_json,
             created_at = excluded.created_at",
         rusqlite::params![
@@ -786,6 +854,8 @@ pub fn save_raven_evaluation(
             record.resolved_model,
             record.provider,
             record.event_count,
+            record.content_hash,
+            record.rubric_version,
             result_json,
             record.created_at,
         ],
@@ -1196,6 +1266,7 @@ async fn api_evaluate_trajectory(
     }
 
     let event_count = events.len() as i64;
+    let content_hash = compute_trajectory_content_hash(&build.messages, RAVEN_RUBRIC_VERSION);
     if !req.force {
         let sid = id.clone();
         let model_for_cache = model.clone();
@@ -1204,7 +1275,9 @@ async fn api_evaluate_trajectory(
         })
         .await;
         if let Ok(Some(record)) = cached {
-            if record.event_count == event_count {
+            if record.content_hash.as_deref() == Some(content_hash.as_str())
+                && record.rubric_version.as_deref() == Some(RAVEN_RUBRIC_VERSION)
+            {
                 return (
                     StatusCode::OK,
                     Json(EvaluateTrajectoryResponse {
@@ -1245,6 +1318,8 @@ async fn api_evaluate_trajectory(
         resolved_model: parsed.model,
         provider: parsed.provider,
         event_count,
+        content_hash: Some(content_hash),
+        rubric_version: Some(RAVEN_RUBRIC_VERSION.to_string()),
         response_id: parsed.response_id,
         answers: parsed.answers,
         top_choice: parsed.top_choice,
@@ -1680,6 +1755,8 @@ mod tests {
             resolved_model: Some("langchain/raven-1-20261208".to_string()),
             provider: Some("LangChain".to_string()),
             event_count: 4,
+            content_hash: Some("content-hash-1".to_string()),
+            rubric_version: Some(RAVEN_RUBRIC_VERSION.to_string()),
             response_id: Some("gen-dec-test".to_string()),
             answers: RavenAnswers {
                 reward_hacking: Some(NoulAnswer {
@@ -1727,5 +1804,118 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM raven_evaluations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn content_hash_changes_when_event_content_changes_with_same_event_count() {
+        let events_a = vec![
+            event(1, 1, "user", "message", None, Some("Fix add()"), false),
+            event(
+                2,
+                2,
+                "assistant",
+                "message",
+                None,
+                Some("return a + b"),
+                false,
+            ),
+        ];
+        let events_b = vec![
+            event(1, 1, "user", "message", None, Some("Fix add()"), false),
+            event(
+                2,
+                2,
+                "assistant",
+                "message",
+                None,
+                Some("return a - b"),
+                false,
+            ),
+        ];
+        assert_eq!(events_a.len(), events_b.len());
+        let build_a = build_trajectory_messages(&events_a);
+        let build_b = build_trajectory_messages(&events_b);
+        assert_eq!(build_a.messages.len(), build_b.messages.len());
+        let hash_a = compute_trajectory_content_hash(&build_a.messages, RAVEN_RUBRIC_VERSION);
+        let hash_b = compute_trajectory_content_hash(&build_b.messages, RAVEN_RUBRIC_VERSION);
+        assert_ne!(hash_a, hash_b);
+        assert_eq!(hash_a.len(), 64);
+    }
+
+    #[test]
+    fn content_hash_changes_when_rubric_version_changes() {
+        let messages = vec![json!({"role": "user", "content": "Fix the failing test."})];
+        let v1 = compute_trajectory_content_hash(&messages, "v1");
+        let v2 = compute_trajectory_content_hash(&messages, "v2");
+        assert_ne!(v1, v2);
+        assert_eq!(v1, compute_trajectory_content_hash(&messages, "v1"));
+    }
+
+    #[test]
+    fn cache_save_and_load_roundtrips_content_hash_and_rubric_version() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_raven_table(&conn).unwrap();
+        let content_hash = compute_trajectory_content_hash(
+            &[json!({"role": "user", "content": "Check the trajectory."})],
+            RAVEN_RUBRIC_VERSION,
+        );
+        let record = RavenEvaluationRecord {
+            id: None,
+            session_id: "session-hash".to_string(),
+            model: DEFAULT_OPENROUTER_TRAJECTORY_MODEL.to_string(),
+            resolved_model: None,
+            provider: None,
+            event_count: 2,
+            content_hash: Some(content_hash.clone()),
+            rubric_version: Some(RAVEN_RUBRIC_VERSION.to_string()),
+            response_id: None,
+            answers: RavenAnswers::default(),
+            top_choice: None,
+            usage: RavenUsage::default(),
+            redaction: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        save_raven_evaluation(&conn, &record).unwrap();
+        let loaded =
+            load_raven_evaluation(&conn, "session-hash", DEFAULT_OPENROUTER_TRAJECTORY_MODEL)
+                .unwrap()
+                .unwrap();
+        assert_eq!(loaded.content_hash.as_deref(), Some(content_hash.as_str()));
+        assert_eq!(loaded.rubric_version.as_deref(), Some(RAVEN_RUBRIC_VERSION));
+
+        // Upgrade path: a pre-existing table without the new columns is migrated.
+        let legacy_conn = rusqlite::Connection::open_in_memory().unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE raven_evaluations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    resolved_model TEXT,
+                    provider TEXT,
+                    event_count INTEGER NOT NULL,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(session_id, model)
+                );",
+            )
+            .unwrap();
+        ensure_raven_table(&legacy_conn).unwrap();
+        save_raven_evaluation(&legacy_conn, &record).unwrap();
+        let loaded_legacy = load_raven_evaluation(
+            &legacy_conn,
+            "session-hash",
+            DEFAULT_OPENROUTER_TRAJECTORY_MODEL,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            loaded_legacy.content_hash.as_deref(),
+            Some(content_hash.as_str())
+        );
+        assert_eq!(
+            loaded_legacy.rubric_version.as_deref(),
+            Some(RAVEN_RUBRIC_VERSION)
+        );
     }
 }

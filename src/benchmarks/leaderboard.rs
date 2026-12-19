@@ -5,7 +5,10 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::runner::{compute_context_condition, ExperimentIdentity, VERIFIER_VERSION};
+use super::runner::{
+    compute_context_condition, compute_full_context_hash, context_condition_from_full_hash,
+    ExperimentIdentity, VERIFIER_VERSION,
+};
 
 pub const OBJECTIVES: &[&str] = &[
     "best_quality",
@@ -153,6 +156,9 @@ pub struct LeaderboardResponse {
     /// Tasks with a 0% pass rate across multiple models and no provider errors.
     #[serde(default)]
     pub suspect_tasks: Vec<SuspectTask>,
+    /// Explicit caveats about excluded or non-comparable evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caveats: Vec<String>,
 }
 
 /// Canonical workload-category taxonomy. Overlapping historical labels (for
@@ -244,23 +250,34 @@ fn table_columns(conn: &Connection, table: &str) -> BTreeSet<String> {
     cols
 }
 
-/// Context conditions for optimized runs of Context A/B pairs. The schema does
-/// not persist the full system context on `arena_runs`, so the persisted
-/// `arena_ab_runs.context_preview` is hashed deterministically; baseline runs
-/// remain `"baseline"`.
+/// Context conditions for optimized runs of Context A/B pairs. New rows carry
+/// `arena_ab_runs.full_context_hash`; legacy rows fall back to hashing the
+/// persisted 240-char `context_preview`. Baseline runs remain `"baseline"`.
 fn load_ab_context_conditions(conn: &Connection) -> BTreeMap<i64, String> {
     let mut map = BTreeMap::new();
     if !table_exists(conn, "arena_ab_runs") {
         return map;
     }
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT optimized_run_id, context_preview FROM arena_ab_runs")
-    {
+    let columns = table_columns(conn, "arena_ab_runs");
+    let sql = if columns.contains("full_context_hash") {
+        "SELECT optimized_run_id, context_preview, full_context_hash FROM arena_ab_runs"
+    } else {
+        "SELECT optimized_run_id, context_preview, NULL FROM arena_ab_runs"
+    };
+    if let Ok(mut stmt) = conn.prepare(sql) {
         if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
         }) {
-            for (run_id, preview) in rows.flatten() {
-                map.insert(run_id, compute_context_condition(preview.as_deref()));
+            for (run_id, preview, full_hash) in rows.flatten() {
+                let condition = match full_hash.filter(|h| !h.trim().is_empty()) {
+                    Some(hash) => context_condition_from_full_hash(&hash),
+                    None => compute_context_condition(preview.as_deref()),
+                };
+                map.insert(run_id, condition);
             }
         }
     }
@@ -511,16 +528,17 @@ fn choose_open_weight_best(models: &[ModelLeaderboard]) -> Option<ModelRecommend
     ))
 }
 
-/// Matched-key for a per-task outcome: identical `benchmark_id`, `task_id`,
-/// `execution_mode`, `max_output_tokens`, `attempts_per_task`, and
-/// `context_condition` (the experimental identity plus the task). Runs that
-/// share a task but differ on any configuration dimension are never blended
-/// into the same matched cell. Matched mode additionally restricts rows to
-/// completed runs on validated tasks.
-type MatchedKey = (i64, ExperimentIdentity);
+/// Matched-key for a per-task outcome: the task id plus the persisted
+/// experimental identity hash. Runs that share a task but differ on any
+/// configuration dimension (task set, context, max output tokens, execution
+/// mode, verifier version, attempts) are never blended into the same matched
+/// cell. Matched mode additionally restricts rows to completed runs on
+/// validated tasks and excludes legacy runs without a persisted identity.
+type MatchedKey = (i64, String);
 
 #[derive(Default, Clone)]
 struct MatchedCell {
+    identity: Option<ExperimentIdentity>,
     passed: i64,
     failed: i64,
     errors: i64,
@@ -584,32 +602,46 @@ pub fn get_leaderboard_with_mode(
         provider_errors: i64,
     }
     let mut suspect_accs: BTreeMap<i64, SuspectAcc> = BTreeMap::new();
+    let mut legacy_unidentified_runs: BTreeSet<i64> = BTreeSet::new();
     if table_exists(conn, "arena_results") && table_exists(conn, "benchmark_tasks") {
-        // Only query arena_runs columns that actually exist; experimental
-        // configuration columns that are absent default deterministically
-        // ("structured" execution mode, baseline context).
+        // Only query arena_runs columns that actually exist. Runs without a
+        // persisted experimental identity are never promoted into matched mode.
         let run_columns = table_columns(conn, "arena_runs");
         let ab_context_conditions = load_ab_context_conditions(conn);
-        let exec_mode_expr = if run_columns.contains("execution_mode") {
-            "ar.execution_mode"
-        } else {
-            "NULL"
+        let column_expr = |name: &str| -> &'static str {
+            match name {
+                "execution_mode" if run_columns.contains("execution_mode") => "ar.execution_mode",
+                "system_context" if run_columns.contains("system_context") => "ar.system_context",
+                "context_hash" if run_columns.contains("context_hash") => "ar.context_hash",
+                "identity_hash" if run_columns.contains("identity_hash") => "ar.identity_hash",
+                "identity_json" if run_columns.contains("identity_json") => "ar.identity_json",
+                "task_set_hash" if run_columns.contains("task_set_hash") => "ar.task_set_hash",
+                "verifier_version" if run_columns.contains("verifier_version") => {
+                    "ar.verifier_version"
+                }
+                "benchmark_revision_hash" if run_columns.contains("benchmark_revision_hash") => {
+                    "ar.benchmark_revision_hash"
+                }
+                "max_turns" if run_columns.contains("max_turns") => "ar.max_turns",
+                _ => "NULL",
+            }
         };
-        let system_context_expr = if run_columns.contains("system_context") {
-            "ar.system_context"
-        } else {
-            "NULL"
-        };
-        let context_hash_expr = if run_columns.contains("context_hash") {
-            "ar.context_hash"
-        } else {
-            "NULL"
-        };
+        let exec_mode_expr = column_expr("execution_mode");
+        let system_context_expr = column_expr("system_context");
+        let context_hash_expr = column_expr("context_hash");
+        let identity_hash_expr = column_expr("identity_hash");
+        let identity_json_expr = column_expr("identity_json");
+        let task_set_hash_expr = column_expr("task_set_hash");
+        let verifier_version_expr = column_expr("verifier_version");
+        let benchmark_revision_hash_expr = column_expr("benchmark_revision_hash");
+        let max_turns_expr = column_expr("max_turns");
         let sql = format!(
             "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd, \
              ar.benchmark_id, ar.status, t.validation_status, ar.max_output_tokens, \
              ar.attempts_per_task, {exec_mode_expr}, {system_context_expr}, \
-             {context_hash_expr}, ar.id, t.title
+             {context_hash_expr}, ar.id, t.title, {identity_hash_expr}, \
+             {identity_json_expr}, {task_set_hash_expr}, {verifier_version_expr}, \
+             {benchmark_revision_hash_expr}, {max_turns_expr}
              FROM arena_results r
              JOIN benchmark_tasks t ON t.id = r.task_id
              LEFT JOIN arena_runs ar ON ar.id = r.run_id
@@ -635,6 +667,12 @@ pub fn get_leaderboard_with_mode(
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, Option<i64>>(14)?,
                 r.get::<_, Option<String>>(15)?,
+                r.get::<_, Option<String>>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<String>>(18)?,
+                r.get::<_, Option<String>>(19)?,
+                r.get::<_, Option<String>>(20)?,
+                r.get::<_, Option<i64>>(21)?,
             ))
         })?;
         for row in rows {
@@ -655,6 +693,12 @@ pub fn get_leaderboard_with_mode(
                 row_context_hash,
                 row_run_id,
                 row_task_title,
+                row_identity_hash,
+                row_identity_json,
+                row_task_set_hash,
+                row_verifier_version,
+                row_benchmark_revision_hash,
+                row_max_turns,
             ) = row?;
             let suspect = suspect_accs.entry(task_id).or_default();
             suspect.benchmark_id = suspect.benchmark_id.or(row_benchmark_id);
@@ -714,41 +758,95 @@ pub fn get_leaderboard_with_mode(
                     .map(|s| s.trim().eq_ignore_ascii_case("validated"))
                     .unwrap_or(false);
             if let (true, Some(bid)) = (matched_eligible, row_benchmark_id) {
-                let execution_mode = row_execution_mode
-                    .map(|s| s.trim().to_ascii_lowercase())
+                let persisted_identity_hash = row_identity_hash
+                    .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "structured".to_string());
-                let max_output_tokens = row_max_output_tokens.unwrap_or(512);
-                let attempts_per_task = row_attempts_per_task.unwrap_or(1);
-                let context_condition = match row_system_context {
-                    Some(ctx) if !ctx.trim().is_empty() => compute_context_condition(Some(&ctx)),
-                    _ => match row_context_hash {
-                        Some(hash) if !hash.trim().is_empty() => {
-                            let hash = hash.trim();
-                            if hash.starts_with("context:") {
-                                hash.to_string()
-                            } else {
-                                format!("context:{}", hash)
-                            }
+                    .map(str::to_string);
+                let has_config_evidence = row_execution_mode
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || row_context_hash
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                if persisted_identity_hash.is_none() && !has_config_evidence {
+                    if let Some(run_id) = row_run_id {
+                        legacy_unidentified_runs.insert(run_id);
+                    }
+                    continue;
+                }
+                let parsed_identity = row_identity_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<ExperimentIdentity>(raw).ok());
+                let identity = parsed_identity.unwrap_or_else(|| {
+                    let execution_mode = row_execution_mode
+                        .clone()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "structured".to_string());
+                    let max_output_tokens = row_max_output_tokens.unwrap_or(512);
+                    let attempts_per_task = row_attempts_per_task.unwrap_or(1);
+                    let full_context_hash = row_context_hash
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            row_system_context
+                                .as_deref()
+                                .filter(|ctx| !ctx.trim().is_empty())
+                                .map(|ctx| compute_full_context_hash(Some(ctx)))
+                        })
+                        .unwrap_or_else(|| "baseline".to_string());
+                    let context_condition = match row_system_context {
+                        Some(ctx) if !ctx.trim().is_empty() => {
+                            compute_context_condition(Some(&ctx))
                         }
-                        _ => row_run_id
-                            .and_then(|id| ab_context_conditions.get(&id).cloned())
-                            .unwrap_or_else(|| "baseline".to_string()),
-                    },
-                };
-                let identity = ExperimentIdentity {
-                    benchmark_id: bid,
-                    execution_mode,
-                    max_output_tokens,
-                    attempts_per_task,
-                    context_condition,
-                    verifier_version: VERIFIER_VERSION.to_string(),
-                };
+                        _ => match row_context_hash
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(hash) => context_condition_from_full_hash(hash),
+                            None => row_run_id
+                                .and_then(|id| ab_context_conditions.get(&id).cloned())
+                                .unwrap_or_else(|| "baseline".to_string()),
+                        },
+                    };
+                    ExperimentIdentity {
+                        benchmark_id: bid,
+                        benchmark_revision_hash: row_benchmark_revision_hash
+                            .clone()
+                            .unwrap_or_default(),
+                        task_set_hash: row_task_set_hash.clone().unwrap_or_default(),
+                        execution_mode,
+                        max_output_tokens,
+                        max_turns: row_max_turns.unwrap_or(0).max(0) as u32,
+                        attempts_per_task,
+                        context_condition,
+                        full_context_hash,
+                        verifier_version: row_verifier_version
+                            .clone()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| VERIFIER_VERSION.to_string()),
+                    }
+                });
+                let identity_key =
+                    persisted_identity_hash.unwrap_or_else(|| identity.identity_hash());
                 let cell = matched_cells
                     .entry(model.clone())
                     .or_default()
-                    .entry((task_id, identity))
-                    .or_default();
+                    .entry((task_id, identity_key))
+                    .or_insert_with(|| MatchedCell {
+                        identity: Some(identity.clone()),
+                        ..Default::default()
+                    });
+                if cell.identity.is_none() {
+                    cell.identity = Some(identity);
+                }
                 cell.cost += cost_usd;
                 if latency_ms > 0 {
                     cell.latencies.push(latency_ms as f64);
@@ -762,6 +860,14 @@ pub fn get_leaderboard_with_mode(
             }
         }
     }
+    let legacy_identity_caveat = if matched_mode && !legacy_unidentified_runs.is_empty() {
+        Some(format!(
+            "{} legacy run(s) without persisted experimental identity were excluded from matched comparison; switch to exploratory mode to view them.",
+            legacy_unidentified_runs.len()
+        ))
+    } else {
+        None
+    };
 
     let suspect_tasks: Vec<SuspectTask> = suspect_accs
         .into_iter()
@@ -916,15 +1022,19 @@ pub fn get_leaderboard_with_mode(
         "Workload-weighted pass rate is sum(w_c * pass_rate(m,c)) over observed task categories. Missing categories are reported in missing_categories and are not silently renormalized.".to_string(),
         "Recommendations are emitted only when evidence exists; open_weight detection uses model-label heuristics.".to_string(),
     ];
+    if let Some(ref caveat) = legacy_identity_caveat {
+        notes.push(caveat.clone());
+    }
     if matched_mode {
         notes.push(
             "Matched mode: displayed model rows, comparative recommendations, and the escalation \
-             simulation all use only the shared task intersection under identical experimental \
-             identity (benchmark_id + task_id + execution_mode + max_output_tokens + \
-             attempts_per_task + context_condition) across completed or partially_completed \
-             runs on validated tasks; incomplete, cancelled, provider-failure, and draft-task \
-             runs are excluded. Provider errors are excluded from test-failure counts and \
-             reported separately as provider_error_rate."
+             simulation all use only the shared task intersection under identical persisted \
+             experimental identity (benchmark_id + task_id + identity_hash covering task set, \
+             execution mode, max_output_tokens, max_turns, attempts_per_task, full context hash, \
+             benchmark revision, and verifier version) across completed or partially_completed \
+             runs on validated tasks; incomplete, cancelled, provider-failure, draft-task, and \
+             legacy unidentified runs are excluded. Provider errors are excluded from \
+             test-failure counts and reported separately as provider_error_rate."
                 .to_string(),
         );
     }
@@ -955,6 +1065,15 @@ pub fn get_leaderboard_with_mode(
             ));
         }
     }
+    let mut caveats = Vec::new();
+    if let Some(ref caveat) = legacy_identity_caveat {
+        caveats.push(caveat.clone());
+    }
+    if let Some(ref caveat) = matched_caveat {
+        if !caveats.contains(caveat) {
+            caveats.push(caveat.clone());
+        }
+    }
     Ok(LeaderboardResponse {
         benchmark_id,
         workload_total_tasks: workload_total,
@@ -969,6 +1088,7 @@ pub fn get_leaderboard_with_mode(
         matched_tasks,
         escalation_simulation,
         suspect_tasks,
+        caveats,
     })
 }
 
@@ -1327,18 +1447,30 @@ fn configuration_mismatches(
     matched_cells: &BTreeMap<String, BTreeMap<MatchedKey, MatchedCell>>,
 ) -> (usize, Vec<String>) {
     type IdentityDimensionGetter = fn(&ExperimentIdentity) -> String;
-    let dims: [(&'static str, IdentityDimensionGetter); 5] = [
+    let dims: [(&'static str, IdentityDimensionGetter); 9] = [
+        ("benchmark_revision_hash", |i: &ExperimentIdentity| {
+            i.benchmark_revision_hash.clone()
+        }),
+        ("task_set_hash", |i: &ExperimentIdentity| {
+            i.task_set_hash.clone()
+        }),
         ("execution_mode", |i: &ExperimentIdentity| {
             i.execution_mode.clone()
         }),
         ("max_output_tokens", |i: &ExperimentIdentity| {
             i.max_output_tokens.to_string()
         }),
+        ("max_turns", |i: &ExperimentIdentity| {
+            i.max_turns.to_string()
+        }),
         ("attempts_per_task", |i: &ExperimentIdentity| {
             i.attempts_per_task.to_string()
         }),
         ("context_condition", |i: &ExperimentIdentity| {
             i.context_condition.clone()
+        }),
+        ("full_context_hash", |i: &ExperimentIdentity| {
+            i.full_context_hash.clone()
         }),
         ("verifier_version", |i: &ExperimentIdentity| {
             i.verifier_version.clone()
@@ -1348,7 +1480,10 @@ fn configuration_mismatches(
     let mut by_task: BTreeMap<(i64, i64), BTreeMap<String, BTreeSet<ExperimentIdentity>>> =
         BTreeMap::new();
     for (model, cells) in matched_cells {
-        for (task_id, identity) in cells.keys() {
+        for ((task_id, _identity_hash), cell) in cells {
+            let Some(identity) = cell.identity.as_ref() else {
+                continue;
+            };
             by_task
                 .entry((identity.benchmark_id, *task_id))
                 .or_default()
@@ -1408,6 +1543,8 @@ fn configuration_mismatches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::benchmarks::builder::get_full_tasks;
+    use crate::benchmarks::runner::{compute_task_set_hash, ensure_arena_identity_columns};
     use crate::benchmarks::schema::now_rfc3339;
 
     fn test_db() -> Connection {
@@ -1417,6 +1554,51 @@ mod tests {
         conn.execute_batch(include_str!("../../migrations/007_benchmarks_arena.sql"))
             .unwrap();
         conn
+    }
+
+    fn populate_run_identity(
+        conn: &Connection,
+        run_id: i64,
+        benchmark_id: i64,
+        attempts_per_task: i64,
+        max_output_tokens: i64,
+        execution_mode: &str,
+        context: Option<&str>,
+    ) {
+        ensure_arena_identity_columns(conn).unwrap();
+        let tasks = get_full_tasks(conn, benchmark_id).unwrap();
+        let identity = ExperimentIdentity {
+            benchmark_id,
+            benchmark_revision_hash: format!("test-revision-{benchmark_id}"),
+            task_set_hash: compute_task_set_hash(&tasks),
+            execution_mode: execution_mode.to_string(),
+            max_output_tokens,
+            max_turns: 8,
+            attempts_per_task,
+            context_condition: compute_context_condition(context),
+            full_context_hash: compute_full_context_hash(context),
+            verifier_version: VERIFIER_VERSION.to_string(),
+        };
+        let identity_json = serde_json::to_string(&identity).unwrap();
+        let identity_hash = identity.identity_hash();
+        conn.execute(
+            "UPDATE arena_runs SET execution_mode=?1, context_hash=?2,
+                benchmark_revision_hash=?3, task_set_hash=?4, verifier_version=?5,
+                max_turns=?6, identity_json=?7, identity_hash=?8
+             WHERE id=?9",
+            params![
+                identity.execution_mode,
+                identity.full_context_hash,
+                identity.benchmark_revision_hash,
+                identity.task_set_hash,
+                identity.verifier_version,
+                identity.max_turns as i64,
+                identity_json,
+                identity_hash,
+                run_id
+            ],
+        )
+        .unwrap();
     }
 
     fn seed(conn: &Connection) {
@@ -1652,6 +1834,7 @@ mod tests {
             params![run_id, benchmark_id, models_json, now],
         )
         .unwrap();
+        populate_run_identity(conn, run_id, benchmark_id, 1, 512, "structured", None);
         for (idx, (task_id, model, status, latency, cost)) in results.iter().enumerate() {
             conn.execute(
                 "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
@@ -1838,6 +2021,7 @@ mod tests {
             params![now],
         )
         .unwrap();
+        populate_run_identity(&conn, 6, 5, 1, 512, "structured", None);
         conn.execute(
             "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
              VALUES (6,51,'model-a',2,'failed','{}',9999,99.0,?1)",
@@ -1857,6 +2041,7 @@ mod tests {
             params![now],
         )
         .unwrap();
+        populate_run_identity(&conn, 7, 5, 1, 512, "structured", None);
         conn.execute(
             "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
              VALUES (7,53,'model-a',1,'passed','{}',100,99.0,?1)",
@@ -2003,12 +2188,14 @@ mod tests {
             params![now],
         )
         .unwrap();
+        populate_run_identity(&conn, 81, 8, 1, 512, "structured", None);
         conn.execute(
             "INSERT INTO arena_runs (id,benchmark_id,status,models_json,attempts_per_task,max_output_tokens,created_at)
              VALUES (82,8,'completed','[\"model-b\"]',1,2048,?1)",
             params![now],
         )
         .unwrap();
+        populate_run_identity(&conn, 82, 8, 1, 2048, "structured", None);
         let results = [
             (81, 81, "model-a", "passed", 0.1),
             (81, 82, "model-a", "passed", 0.1),
@@ -2171,5 +2358,137 @@ mod tests {
             lb.recommendations.best_quality.as_ref().unwrap().model,
             "model-a"
         );
+    }
+
+    #[test]
+    fn two_contexts_with_same_240_char_prefix_have_distinct_identity_hashes() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            21,
+            &[211, 212],
+            2101,
+            r#"["model-a"]"#,
+            &[
+                (211, "model-a", "passed", 100, 0.1),
+                (212, "model-a", "passed", 100, 0.1),
+            ],
+        );
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO arena_runs (id,benchmark_id,status,models_json,created_at)
+             VALUES (2102,21,'completed','[\"model-b\"]',?1)",
+            params![now],
+        )
+        .unwrap();
+        for (idx, task_id) in [211i64, 212].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO arena_results (run_id,task_id,model,attempt,status,verifier_output_json,latency_ms,cost_usd,created_at)
+                 VALUES (2102,?1,'model-b',1,'passed','{}',100,0.1,?2)",
+                params![task_id, format!("{now}-{idx}")],
+            )
+            .unwrap();
+        }
+        let prefix = "p".repeat(240);
+        let ctx_a = format!("{prefix}-alpha");
+        let ctx_b = format!("{prefix}-beta");
+        assert_eq!(&ctx_a[..240], &ctx_b[..240]);
+        assert_ne!(
+            compute_full_context_hash(Some(&ctx_a)),
+            compute_full_context_hash(Some(&ctx_b))
+        );
+        assert_ne!(
+            compute_context_condition(Some(&ctx_a)),
+            compute_context_condition(Some(&ctx_b))
+        );
+        populate_run_identity(&conn, 2101, 21, 1, 512, "structured", Some(&ctx_a));
+        populate_run_identity(&conn, 2102, 21, 1, 512, "structured", Some(&ctx_b));
+        let hash_a: String = conn
+            .query_row(
+                "SELECT identity_hash FROM arena_runs WHERE id=2101",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hash_b: String = conn
+            .query_row(
+                "SELECT identity_hash FROM arena_runs WHERE id=2102",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(hash_a, hash_b);
+        let full_a: String = conn
+            .query_row(
+                "SELECT context_hash FROM arena_runs WHERE id=2101",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let full_b: String = conn
+            .query_row(
+                "SELECT context_hash FROM arena_runs WHERE id=2102",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(full_a, full_b);
+        assert_eq!(full_a.len(), 64);
+
+        let matched = get_leaderboard_with_mode(&conn, Some(21), None, "matched").unwrap();
+        assert!(matched.models.is_empty());
+        assert_eq!(matched.matched_tasks.as_deref().map(|v| v.len()), Some(0));
+        let caveat = matched.matched_caveat.as_deref().unwrap();
+        assert!(caveat.contains("configuration mismatch"), "{caveat}");
+        assert!(caveat.contains("context_condition"), "{caveat}");
+    }
+
+    #[test]
+    fn legacy_runs_without_persisted_identity_excluded_from_matched_but_visible_in_exploratory() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            22,
+            &[221, 222],
+            2201,
+            r#"["model-a","model-b"]"#,
+            &[
+                (221, "model-a", "passed", 100, 0.1),
+                (222, "model-a", "passed", 100, 0.1),
+                (221, "model-b", "passed", 200, 0.2),
+                (222, "model-b", "failed", 200, 0.2),
+            ],
+        );
+        // Simulate a legacy run: the row predates persisted experimental identity.
+        conn.execute(
+            "UPDATE arena_runs SET execution_mode=NULL, context_hash=NULL,
+                benchmark_revision_hash=NULL, task_set_hash=NULL, verifier_version=NULL,
+                max_turns=NULL, identity_json=NULL, identity_hash=NULL
+             WHERE id=2201",
+            [],
+        )
+        .unwrap();
+
+        let matched = get_leaderboard_with_mode(&conn, Some(22), None, "matched").unwrap();
+        assert!(matched.models.is_empty());
+        assert_eq!(matched.matched_tasks.as_deref().map(|v| v.len()), Some(0));
+        let expected_caveat = "1 legacy run(s) without persisted experimental identity were excluded from matched comparison; switch to exploratory mode to view them.";
+        assert!(
+            matched.caveats.iter().any(|c| c == expected_caveat),
+            "{:?}",
+            matched.caveats
+        );
+        assert!(matched.notes.iter().any(|n| n == expected_caveat));
+
+        let exploratory =
+            get_leaderboard_with_mode(&conn, Some(22), None, LEADERBOARD_MODE_EXPLORATORY).unwrap();
+        assert_eq!(exploratory.models.len(), 2);
+        let model_a = exploratory
+            .models
+            .iter()
+            .find(|m| m.model == "model-a")
+            .unwrap();
+        assert_eq!(model_a.attempts, 2);
+        assert_eq!(model_a.passed, 2);
     }
 }

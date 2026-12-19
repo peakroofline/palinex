@@ -24,8 +24,16 @@ use crate::discovery::{
 use crate::pricing;
 use crate::provenance;
 
-pub const PARSER_VERSION: i64 = 4;
+pub const PARSER_VERSION: i64 = 5;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
+
+/// Parser version recorded in `file_index` for a given source. All sources
+/// currently share [`PARSER_VERSION`]; source-specific overrides can be added
+/// here later without breaking existing callers.
+pub fn source_parser_version(source_name: &str) -> i64 {
+    let _ = source_name;
+    PARSER_VERSION
+}
 
 #[derive(Debug, Default, Serialize)]
 pub struct ScanSummary {
@@ -562,16 +570,18 @@ pub fn file_needs_indexing(conn: &Connection, path: &Path) -> Result<(bool, i64,
 }
 
 pub fn fingerprint_changed(conn: &Connection, key: &str, size: i64, mtime: i64) -> Result<bool> {
-    let existing: Option<(i64, i64, i64)> = conn
+    let existing: Option<(i64, i64, i64, String)> = conn
         .query_row(
-            "SELECT file_size, last_modified, parser_version FROM file_index WHERE file_path = ?1",
+            "SELECT file_size, last_modified, parser_version, COALESCE(source_name, '')
+             FROM file_index WHERE file_path = ?1",
             params![key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    if let Some((old_size, old_mtime, old_ver)) = existing {
-        if old_size == size && old_mtime == mtime && old_ver == PARSER_VERSION {
+    if let Some((old_size, old_mtime, old_ver, source_name)) = existing {
+        if old_size == size && old_mtime == mtime && old_ver == source_parser_version(&source_name)
+        {
             return Ok(false);
         }
     }
@@ -619,7 +629,16 @@ pub fn mark_fingerprint_status(
            parser_version = excluded.parser_version,
            status = excluded.status,
            updated_at = excluded.updated_at",
-        params![key, source_name, size, mtime, size, PARSER_VERSION, status, now],
+        params![
+            key,
+            source_name,
+            size,
+            mtime,
+            size,
+            source_parser_version(source_name),
+            status,
+            now
+        ],
     )?;
     Ok(())
 }
@@ -1014,16 +1033,36 @@ pub mod test_support {
         include_str!("../../migrations/003_analytics_indexes.sql");
     pub const TELEMETRY_MIGRATION: &str =
         include_str!("../../migrations/004_telemetry_integrity.sql");
+    pub const SEMANTIC_MIGRATION: &str =
+        include_str!("../../migrations/005_semantic_intelligence.sql");
+    pub const OPTIMIZER_MIGRATION: &str =
+        include_str!("../../migrations/006_optimizer_artifacts.sql");
+    pub const BENCHMARKS_MIGRATION: &str =
+        include_str!("../../migrations/007_benchmarks_arena.sql");
+    pub const ENVIRONMENTS_MIGRATION: &str =
+        include_str!("../../migrations/008_environments_lab.sql");
+    pub const CONTEXT_AB_MIGRATION: &str = include_str!("../../migrations/009_context_ab.sql");
+    pub const EXECUTABLE_BENCHMARKS_MIGRATION: &str =
+        include_str!("../../migrations/010_executable_benchmarks.sql");
+    pub const PERF_INDEXES_MIGRATION: &str = include_str!("../../migrations/011_perf_indexes.sql");
 
     pub fn memory_db() -> Connection {
         let conn = Connection::open_in_memory().expect("open memory db");
-        conn.execute_batch(INITIAL_MIGRATION).expect("apply schema");
-        conn.execute_batch(ANALYTICS_MIGRATION)
-            .expect("apply analytics schema");
-        conn.execute_batch(ANALYTICS_INDEX_MIGRATION)
-            .expect("apply analytics indexes");
-        conn.execute_batch(TELEMETRY_MIGRATION)
-            .expect("apply telemetry schema");
+        for migration in [
+            INITIAL_MIGRATION,
+            ANALYTICS_MIGRATION,
+            ANALYTICS_INDEX_MIGRATION,
+            TELEMETRY_MIGRATION,
+            SEMANTIC_MIGRATION,
+            OPTIMIZER_MIGRATION,
+            BENCHMARKS_MIGRATION,
+            ENVIRONMENTS_MIGRATION,
+            CONTEXT_AB_MIGRATION,
+            EXECUTABLE_BENCHMARKS_MIGRATION,
+            PERF_INDEXES_MIGRATION,
+        ] {
+            conn.execute_batch(migration).expect("apply schema");
+        }
         conn.execute_batch(
             "ALTER TABLE sessions ADD COLUMN project_provenance TEXT;
              ALTER TABLE sessions ADD COLUMN project_confidence REAL NOT NULL DEFAULT 0.0;
@@ -1321,5 +1360,125 @@ mod tests {
         assert_eq!(overview.top_tools[0].tool_name, "Read");
         assert_eq!(overview.top_tools[0].calls, 1);
         assert_eq!(overview.top_tools[0].errors, 1);
+    }
+
+    #[test]
+    fn upgrade_from_parser_v4_reindexes_and_reconciles_claude_usage() {
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_parser_upgrade_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sess-upgrade.jsonl");
+        let lines = [
+            r#"{"type":"user","sessionId":"sess-upgrade","cwd":"/tmp/synthetic-repo","timestamp":"2026-01-02T10:00:00Z","message":{"role":"user","content":"Fix the parser"}}"#,
+            r#"{"type":"assistant","sessionId":"sess-upgrade","requestId":"req-upgrade","timestamp":"2026-01-02T10:00:05Z","message":{"id":"msg_upgrade","role":"assistant","model":"claude-sonnet-4","content":[{"type":"thinking","thinking":"plan"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":10}}}"#,
+            r#"{"type":"assistant","sessionId":"sess-upgrade","requestId":"req-upgrade","timestamp":"2026-01-02T10:00:06Z","message":{"id":"msg_upgrade","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Working on it"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":50}}}"#,
+            r#"{"type":"assistant","sessionId":"sess-upgrade","requestId":"req-upgrade","timestamp":"2026-01-02T10:00:07Z","message":{"id":"msg_upgrade","role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"toolu_upgrade","name":"Read","input":{"path":"a.txt"}}],"usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":120}}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let meta = std::fs::metadata(&path).unwrap();
+        let size = meta.len() as i64;
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let mut conn = memory_db();
+        let key = path.to_string_lossy().to_string();
+        // Simulated v0.2 state: same file fingerprint, parser_version 4, and
+        // inflated model_usage rows from the pre-dedup parser.
+        conn.execute(
+            "INSERT INTO file_index (
+                file_path, source_name, file_size, last_modified, last_processed_offset,
+                parser_version, status, updated_at
+             ) VALUES (?1, 'claude_code', ?2, ?3, ?2, 4, 'active', '2026-01-01T00:00:00Z')",
+            params![key, size, mtime],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (
+                id, source_name, title, started_at, ended_at,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd
+             ) VALUES ('claude:sess-upgrade', 'claude_code', 'old', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 10000, 1200, 50000, 0, 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage (
+                session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, turns, estimated_cost_usd
+             ) VALUES ('claude:sess-upgrade', 'claude-sonnet-4', '2026-01-02', 10000, 1200, 50000, 0, 1, 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO benchmarks (id, name, description, version, origin, language, created_at, updated_at)
+             VALUES (42, 'user-benchmark-sentinel', NULL, '1', 'user', 'Rust', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        let (needs, detected_size, detected_mtime) = file_needs_indexing(&conn, &path).unwrap();
+        assert!(needs, "parser_version change must force re-indexing");
+        assert_eq!(detected_size, size);
+        assert_eq!(detected_mtime, mtime);
+
+        let mut summary = ScanSummary::default();
+        claude::index_claude_dir(&mut conn, &dir, &mut summary).unwrap();
+        assert_eq!(summary.files_scanned, 1);
+        assert_eq!(summary.files_skipped, 0);
+
+        let indexed_version: i64 = conn
+            .query_row(
+                "SELECT parser_version FROM file_index WHERE file_path = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_version, PARSER_VERSION);
+        assert_eq!(indexed_version, 5);
+
+        let mut fresh = memory_db();
+        let mut fresh_summary = ScanSummary::default();
+        claude::index_claude_dir(&mut fresh, &dir, &mut fresh_summary).unwrap();
+
+        type UsageTotals = (i64, i64, i64, i64, i64);
+        let usage_totals = |db: &Connection| -> UsageTotals {
+            db.query_row(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+                        COUNT(*)
+                 FROM model_usage WHERE session_id = 'claude:sess-upgrade'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap()
+        };
+        let upgraded_totals = usage_totals(&conn);
+        let fresh_totals = usage_totals(&fresh);
+        assert_eq!(
+            upgraded_totals, fresh_totals,
+            "upgraded DB usage must exactly match a fresh index of the same file"
+        );
+        assert_eq!(upgraded_totals, (1000, 120, 5000, 0, 1));
+        assert_eq!(count(&conn, "events"), count(&fresh, "events"));
+        assert_eq!(count(&conn, "events_fts"), count(&conn, "events"));
+        assert_eq!(count(&conn, "events_fts"), count(&fresh, "events_fts"));
+
+        let sentinel: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM benchmarks WHERE id = 42 AND name = 'user-benchmark-sentinel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sentinel, 1, "user-generated benchmark rows must survive");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

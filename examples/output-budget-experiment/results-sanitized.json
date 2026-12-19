@@ -1,0 +1,211 @@
+{
+  "fixture_version": "1",
+  "experiment": "output-budget-experiment",
+  "sanitized": true,
+  "note": "Synthetic task metadata and outcome records only. No private paths, secrets, or proprietary repository names are included.",
+  "provider": "fireworks",
+  "model": "auto",
+  "total_tasks": 8,
+  "budgets": {
+    "512": {
+      "max_output_tokens": 512,
+      "scheduled_tasks": 8,
+      "summary": {
+        "evaluated_tasks": 2,
+        "total_tasks": 8,
+        "evaluation_coverage_pct": 25.0,
+        "truncation_errors": 6
+      },
+      "results": [
+        {
+          "task_ref": "t0",
+          "title": "Deduplicate and count event IDs",
+          "verification_type": "json_compare",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON comparison passed"
+        },
+        {
+          "task_ref": "t1",
+          "title": "Roll up UTC day totals",
+          "verification_type": "json_compare",
+          "status": "failed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON mismatch: key '2026-01-02': expected 9, got 6"
+        },
+        {
+          "task_ref": "t2",
+          "title": "Merge layered configuration",
+          "verification_type": "json_compare",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        },
+        {
+          "task_ref": "t3",
+          "title": "Normalize a user record",
+          "verification_type": "json_schema",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        },
+        {
+          "task_ref": "t4",
+          "title": "Emit a usage summary report",
+          "verification_type": "json_schema",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        },
+        {
+          "task_ref": "t5",
+          "title": "Emit sorted dependency inventory",
+          "verification_type": "json_schema",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        },
+        {
+          "task_ref": "t6",
+          "title": "Compute an integer result",
+          "verification_type": "exact_match",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        },
+        {
+          "task_ref": "t7",
+          "title": "Return the canonical CSV header",
+          "verification_type": "exact_match",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        }
+      ]
+    },
+    "2048": {
+      "max_output_tokens": 2048,
+      "scheduled_tasks": 8,
+      "summary": {
+        "evaluated_tasks": 7,
+        "total_tasks": 8,
+        "evaluation_coverage_pct": 87.5,
+        "truncation_errors": 1
+      },
+      "results": [
+        {
+          "task_ref": "t0",
+          "title": "Deduplicate and count event IDs",
+          "verification_type": "json_compare",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON comparison passed"
+        },
+        {
+          "task_ref": "t1",
+          "title": "Roll up UTC day totals",
+          "verification_type": "json_compare",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON comparison passed"
+        },
+        {
+          "task_ref": "t2",
+          "title": "Merge layered configuration",
+          "verification_type": "json_compare",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON comparison passed"
+        },
+        {
+          "task_ref": "t3",
+          "title": "Normalize a user record",
+          "verification_type": "json_schema",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON schema validation passed"
+        },
+        {
+          "task_ref": "t4",
+          "title": "Emit a usage summary report",
+          "verification_type": "json_schema",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON schema validation passed"
+        },
+        {
+          "task_ref": "t5",
+          "title": "Emit sorted dependency inventory",
+          "verification_type": "json_schema",
+          "status": "passed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "JSON schema validation passed"
+        },
+        {
+          "task_ref": "t6",
+          "title": "Compute an integer result",
+          "verification_type": "exact_match",
+          "status": "failed",
+          "evaluated": true,
+          "finish_reason": "stop",
+          "truncated": false,
+          "error": null,
+          "verifier_reason": "candidate does not match expected output"
+        },
+        {
+          "task_ref": "t7",
+          "title": "Return the canonical CSV header",
+          "verification_type": "exact_match",
+          "status": "error",
+          "evaluated": false,
+          "finish_reason": "length",
+          "truncated": true,
+          "error": "provider response truncated (finish_reason=length)",
+          "verifier_reason": null
+        }
+      ]
+    }
+  }
+}

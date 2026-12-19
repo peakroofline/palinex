@@ -78,6 +78,8 @@ pub struct VerifiedCommand {
     pub command: String,
     pub success_count: i64,
     pub failure_count: i64,
+    #[serde(default)]
+    pub unconfirmed_count: usize,
     pub evidence_refs: Vec<String>,
 }
 
@@ -151,11 +153,19 @@ impl ProjectIntelligence {
         if !self.verified_commands.is_empty() {
             let _ = writeln!(out, "\nVerified commands:");
             for cmd in &self.verified_commands {
-                let _ = writeln!(
-                    out,
-                    "- `{}` ({} pass, {} fail)",
-                    cmd.command, cmd.success_count, cmd.failure_count
-                );
+                if cmd.unconfirmed_count > 0 {
+                    let _ = writeln!(
+                        out,
+                        "- `{}` ({} pass, {} fail, {} unconfirmed)",
+                        cmd.command, cmd.success_count, cmd.failure_count, cmd.unconfirmed_count
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "- `{}` ({} pass, {} fail)",
+                        cmd.command, cmd.success_count, cmd.failure_count
+                    );
+                }
             }
         }
         if !self.central_files.is_empty() {
@@ -393,11 +403,19 @@ struct ProjectAnalysis {
     known_failures: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandOutcome {
+    ConfirmedSuccess,
+    ConfirmedFailure,
+    OutcomeUnavailable,
+}
+
 #[derive(Default)]
 struct CommandAgg {
     display: String,
-    success: i64,
-    failure: i64,
+    success: usize,
+    failure: usize,
+    unconfirmed: usize,
     sessions: BTreeSet<String>,
     event_ids: Vec<i64>,
     last_ts: Option<String>,
@@ -1318,6 +1336,45 @@ fn is_shell_tool(tool: &str) -> bool {
         || t.contains("terminal")
         || t.contains("command")
         || t.contains("powershell")
+}
+
+/// Classify a shell invocation from the evidence actually recorded for it.
+/// Only an observed, non-error tool result counts as a confirmed success.
+fn command_outcome(tu: &ToolUseInfo) -> CommandOutcome {
+    if tu.is_error {
+        return CommandOutcome::ConfirmedFailure;
+    }
+    if tu.result_event_id.is_some() {
+        if tu
+            .result_content
+            .as_deref()
+            .is_some_and(shell_result_indicates_failure)
+        {
+            return CommandOutcome::ConfirmedFailure;
+        }
+        return CommandOutcome::ConfirmedSuccess;
+    }
+    CommandOutcome::OutcomeUnavailable
+}
+
+/// Detect explicit non-zero exit or failure markers in a non-error shell result.
+fn shell_result_indicates_failure(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("non-zero exit") || lower.contains("nonzero exit") {
+        return true;
+    }
+    for marker in ["exit code", "exited with code", "exit_code", "exitcode"] {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(marker) {
+            let tail = rest[pos + marker.len()..].trim_start_matches([' ', '=', ':']);
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if matches!(digits.parse::<i32>(), Ok(code) if code != 0) {
+                return true;
+            }
+            rest = &rest[pos + marker.len()..];
+        }
+    }
+    false
 }
 
 fn is_verification_command(cmd: &str) -> bool {
@@ -2681,10 +2738,10 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
         if entry.display.is_empty() {
             entry.display = display;
         }
-        if tu.is_error {
-            entry.failure += 1;
-        } else {
-            entry.success += 1;
+        match command_outcome(tu) {
+            CommandOutcome::ConfirmedSuccess => entry.success += 1,
+            CommandOutcome::ConfirmedFailure => entry.failure += 1,
+            CommandOutcome::OutcomeUnavailable => entry.unconfirmed += 1,
         }
         entry.sessions.insert(tu.session_id.clone());
         if entry.event_ids.len() < 12 {
@@ -2695,17 +2752,18 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
 
     let mut verified_commands: Vec<VerifiedCommand> = command_aggs
         .iter()
-        .filter(|(key, _)| is_verification_command(key))
+        .filter(|(key, agg)| is_verification_command(key) && agg.success > 0)
         .map(|(_, agg)| VerifiedCommand {
             command: agg.display.clone(),
-            success_count: agg.success,
-            failure_count: agg.failure,
+            success_count: agg.success as i64,
+            failure_count: agg.failure as i64,
+            unconfirmed_count: agg.unconfirmed,
             evidence_refs: build_refs(&agg.event_ids, &agg.sessions, 12),
         })
         .collect();
     verified_commands.sort_by(|a, b| {
-        (b.success_count + b.failure_count)
-            .cmp(&(a.success_count + a.failure_count))
+        (b.success_count + b.failure_count + b.unconfirmed_count as i64)
+            .cmp(&(a.success_count + a.failure_count + a.unconfirmed_count as i64))
             .then_with(|| b.success_count.cmp(&a.success_count))
             .then_with(|| a.command.cmp(&b.command))
     });
@@ -2713,20 +2771,37 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
 
     let mut command_list: Vec<&CommandAgg> = command_aggs.values().collect();
     command_list.sort_by(|a, b| {
-        (b.success + b.failure)
-            .cmp(&(a.success + a.failure))
+        (b.success + b.failure + b.unconfirmed)
+            .cmp(&(a.success + a.failure + a.unconfirmed))
             .then_with(|| ts_sort_key(b.last_ts.as_deref()).cmp(&ts_sort_key(a.last_ts.as_deref())))
             .then_with(|| a.display.cmp(&b.display))
     });
     let commands_attempted: Vec<String> = command_list
         .iter()
         .map(|agg| {
-            let status = if agg.failure == 0 {
-                format!("pass ({} run(s))", agg.success)
-            } else if agg.success == 0 {
-                format!("fail ({} run(s))", agg.failure)
+            let status = if agg.failure > 0 && agg.success > 0 {
+                let mut line = format!("mixed ({} pass, {} fail", agg.success, agg.failure);
+                if agg.unconfirmed > 0 {
+                    line.push_str(&format!(", {} unconfirmed", agg.unconfirmed));
+                }
+                line.push(')');
+                line
+            } else if agg.failure > 0 {
+                let mut line = format!("fail ({} run(s)", agg.failure);
+                if agg.unconfirmed > 0 {
+                    line.push_str(&format!(", {} unconfirmed", agg.unconfirmed));
+                }
+                line.push(')');
+                line
+            } else if agg.success > 0 {
+                let mut line = format!("pass ({} run(s)", agg.success);
+                if agg.unconfirmed > 0 {
+                    line.push_str(&format!(", {} unconfirmed", agg.unconfirmed));
+                }
+                line.push(')');
+                line
             } else {
-                format!("mixed ({} pass, {} fail)", agg.success, agg.failure)
+                format!("unconfirmed ({} run(s))", agg.unconfirmed)
             };
             format!("`{}` - {}", agg.display, status)
         })
@@ -2739,6 +2814,9 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
             let mut line = format!("`{}` passed {} time(s)", agg.display, agg.success);
             if agg.failure > 0 {
                 line.push_str(&format!(" ({} failure(s))", agg.failure));
+            }
+            if agg.unconfirmed > 0 {
+                line.push_str(&format!(" ({} unconfirmed run(s))", agg.unconfirmed));
             }
             line
         })
@@ -2777,6 +2855,9 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
         let mut line = format!("Command `{}` failed {} time(s)", agg.display, agg.failure);
         if agg.success > 0 {
             line.push_str(&format!(" ({} pass)", agg.success));
+        }
+        if agg.unconfirmed > 0 {
+            line.push_str(&format!(" ({} unconfirmed)", agg.unconfirmed));
         }
         known_failures.push(line);
     }
@@ -3840,21 +3921,80 @@ pub fn compute_config_diagnostics(
     if crate::adapters::table_exists(conn, "arena_runs")?
         && crate::adapters::table_exists(conn, "arena_results")?
     {
-        let mut run_meta: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        // Inspect columns dynamically so older databases without optional
+        // pairing columns still work.
+        let run_columns = table_columns_set(conn, "arena_runs")?;
+        let benchmark_expr = if run_columns.contains("benchmark_id") {
+            "COALESCE(benchmark_id, 0)"
+        } else {
+            "0"
+        };
+        let models_expr = if run_columns.contains("models_json") {
+            "COALESCE(models_json, '[]')"
+        } else {
+            "'[]'"
+        };
+        let execution_mode_expr = if run_columns.contains("execution_mode") {
+            "COALESCE(NULLIF(TRIM(execution_mode), ''), 'structured')"
+        } else {
+            "'structured'"
+        };
+        let context_hash_expr = if run_columns.contains("context_hash") {
+            "COALESCE(context_hash, '')"
+        } else {
+            "''"
+        };
+
+        // Runs are only comparable when benchmark, models, execution mode, and
+        // context match; otherwise a higher budget may belong to a different suite.
+        type ArenaPairingKey = (i64, String, String, String);
+        struct ArenaRunMeta {
+            max_tokens: i64,
+            total_requests: i64,
+            pairing: ArenaPairingKey,
+        }
+        let mut run_meta: BTreeMap<i64, ArenaRunMeta> = BTreeMap::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT id, max_output_tokens, COALESCE(total_requests,0) FROM arena_runs",
-            )?;
+            let sql = format!(
+                "SELECT id, max_output_tokens, COALESCE(total_requests,0),
+                        {benchmark_expr}, {models_expr}, {execution_mode_expr}, {context_hash_expr}
+                 FROM arena_runs"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?;
             for row in rows {
-                let (id, max_tokens, total_requests) = row?;
-                run_meta.insert(id, (max_tokens, total_requests));
+                let (
+                    id,
+                    max_tokens,
+                    total_requests,
+                    benchmark_id,
+                    models_json,
+                    execution_mode,
+                    context_hash,
+                ) = row?;
+                run_meta.insert(
+                    id,
+                    ArenaRunMeta {
+                        max_tokens,
+                        total_requests,
+                        pairing: (
+                            benchmark_id,
+                            models_json.trim().to_string(),
+                            execution_mode.trim().to_string(),
+                            context_hash.trim().to_string(),
+                        ),
+                    },
+                );
             }
         }
         let mut run_results: BTreeMap<i64, RunResultAgg> = BTreeMap::new();
@@ -3887,10 +4027,12 @@ pub fn compute_config_diagnostics(
                 }
             }
         }
-        let mut budget_groups: BTreeMap<i64, BudgetDiagAgg> = BTreeMap::new();
-        for (run_id, (max_tokens, total_requests)) in &run_meta {
+        let mut pair_budgets: BTreeMap<ArenaPairingKey, BTreeMap<i64, BudgetDiagAgg>> =
+            BTreeMap::new();
+        for (run_id, meta) in &run_meta {
             let results = run_results.get(run_id);
-            let group = budget_groups.entry(*max_tokens).or_default();
+            let budgets = pair_budgets.entry(meta.pairing.clone()).or_default();
+            let group = budgets.entry(meta.max_tokens).or_default();
             group.run_ids.insert(*run_id);
             if let Some(res) = results {
                 group.evaluated += res.evaluated;
@@ -3900,128 +4042,144 @@ pub fn compute_config_diagnostics(
                         group.truncated_result_ids.push(*id);
                     }
                 }
-                let scheduled = if *total_requests > 0 {
-                    *total_requests
+                let scheduled = if meta.total_requests > 0 {
+                    meta.total_requests
                 } else {
                     res.total
                 };
                 group.scheduled += scheduled;
-            } else if *total_requests > 0 {
-                group.scheduled += *total_requests;
+            } else if meta.total_requests > 0 {
+                group.scheduled += meta.total_requests;
             }
         }
-        let total_truncated: i64 = budget_groups.values().map(|g| g.truncated).sum();
+        let total_truncated: i64 = pair_budgets
+            .values()
+            .flat_map(|budgets| budgets.values())
+            .map(|group| group.truncated)
+            .sum();
         if total_truncated > 0 {
-            let mut budgets: Vec<(i64, BudgetDiagAgg)> = budget_groups.into_iter().collect();
-            budgets.sort_by_key(|(max_tokens, _)| *max_tokens);
-            let before_idx = budgets.iter().position(|(_, g)| g.truncated > 0);
-            let mut evidence_refs: Vec<String> = Vec::new();
-            if let Some(bi) = before_idx {
-                let before_budget = budgets[bi].0;
-                let before_cov = coverage_pct(budgets[bi].1.evaluated, budgets[bi].1.scheduled);
-                let mut after_candidate: Option<(i64, f64, i64, i64, i64)> = None;
-                for (budget, group) in budgets.iter().skip(bi + 1) {
-                    let cov = coverage_pct(group.evaluated, group.scheduled);
-                    let replace = match after_candidate {
-                        None => true,
-                        Some((best_budget, best_cov, _, _, _)) => {
-                            cov > best_cov || (cov == best_cov && *budget > best_budget)
-                        }
-                    };
-                    if replace {
-                        after_candidate = Some((
-                            *budget,
-                            cov,
-                            group.evaluated,
-                            group.scheduled,
-                            group.truncated,
-                        ));
+            let mut unpaired_truncated: Vec<(i64, i64)> = Vec::new();
+            let mut unpaired_evidence_refs: Vec<String> = Vec::new();
+            for (pairing, budget_map) in &pair_budgets {
+                let budgets: Vec<(i64, &BudgetDiagAgg)> = budget_map
+                    .iter()
+                    .map(|(budget, group)| (*budget, group))
+                    .collect();
+                let mut emitted_paired = false;
+                for (bi, (before_budget, before)) in budgets.iter().enumerate() {
+                    if before.truncated == 0 {
+                        continue;
                     }
-                }
-                if let Some((after_budget, after_cov, after_eval, after_sched, _)) = after_candidate
-                {
-                    if after_cov > before_cov {
-                        let before = &budgets[bi].1;
-                        let summary = format!(
-                            "Arena runs with max_output_tokens={} had {} truncated response(s) and evaluated {:.1}% of scheduled requests ({}/{}). Raising max_output_tokens to {} achieved {:.1}% evaluation coverage ({}/{}).",
-                            before_budget,
-                            before.truncated,
-                            before_cov,
-                            before.evaluated,
-                            before.scheduled,
-                            after_budget,
-                            after_cov,
-                            after_eval,
-                            after_sched
-                        );
-                        let recommendation = format!(
-                            "Raise max_output_tokens from {} to at least {} so truncated responses stop dropping evaluation coverage.",
-                            before_budget, after_budget
-                        );
-                        for (budget, group) in &budgets {
-                            if *budget == before_budget || *budget == after_budget {
-                                for rid in &group.run_ids {
-                                    push_unique(&mut evidence_refs, format!("arena_run:{}", rid));
-                                }
-                                for rid in &group.truncated_result_ids {
-                                    push_unique(
-                                        &mut evidence_refs,
-                                        format!("arena_result:{}", rid),
-                                    );
-                                }
+                    let before_cov = coverage_pct(before.evaluated, before.scheduled);
+                    let mut after_candidate: Option<(i64, f64, i64, i64)> = None;
+                    for (budget, group) in budgets.iter().skip(bi + 1) {
+                        let cov = coverage_pct(group.evaluated, group.scheduled);
+                        let replace = match after_candidate {
+                            None => true,
+                            Some((best_budget, best_cov, _, _)) => {
+                                cov > best_cov || (cov == best_cov && *budget > best_budget)
+                            }
+                        };
+                        if replace {
+                            after_candidate =
+                                Some((*budget, cov, group.evaluated, group.scheduled));
+                        }
+                    }
+                    let Some((after_budget, after_cov, after_eval, after_sched)) = after_candidate
+                    else {
+                        continue;
+                    };
+                    if after_cov <= before_cov {
+                        continue;
+                    }
+                    let (benchmark_id, models_json, execution_mode, context_hash) = pairing;
+                    let context_label = if context_hash.is_empty() {
+                        "none"
+                    } else {
+                        context_hash.as_str()
+                    };
+                    let summary = format!(
+                        "Paired Arena runs for benchmark #{} (models {}, execution_mode={}, context_hash={}) at max_output_tokens={} had {} truncated response(s) and evaluated {:.1}% of scheduled requests ({}/{}). The same pairing at max_output_tokens={} achieved {:.1}% evaluation coverage ({}/{}).",
+                        benchmark_id,
+                        models_json,
+                        execution_mode,
+                        context_label,
+                        before_budget,
+                        before.truncated,
+                        before_cov,
+                        before.evaluated,
+                        before.scheduled,
+                        after_budget,
+                        after_cov,
+                        after_eval,
+                        after_sched
+                    );
+                    let recommendation = format!(
+                        "Raise max_output_tokens from {} to at least {} so truncated responses stop dropping evaluation coverage.",
+                        before_budget, after_budget
+                    );
+                    let mut evidence_refs: Vec<String> = Vec::new();
+                    for (budget, group) in &budgets {
+                        if *budget == *before_budget || *budget == after_budget {
+                            for rid in &group.run_ids {
+                                push_unique(&mut evidence_refs, format!("arena_run:{}", rid));
+                            }
+                            for rid in &group.truncated_result_ids {
+                                push_unique(&mut evidence_refs, format!("arena_result:{}", rid));
                             }
                         }
-                        diagnostics.push(DiagnosticItem {
-                            category: "output_truncation".to_string(),
-                            severity: "high".to_string(),
-                            title: "Output token truncation lowers evaluation coverage".to_string(),
-                            summary,
-                            recommendation,
-                            evidence_refs,
-                        });
+                    }
+                    diagnostics.push(DiagnosticItem {
+                        category: "output_truncation".to_string(),
+                        severity: "high".to_string(),
+                        title: "Output token truncation lowers evaluation coverage".to_string(),
+                        summary,
+                        recommendation,
+                        evidence_refs,
+                    });
+                    emitted_paired = true;
+                    break;
+                }
+                if !emitted_paired {
+                    for (budget, group) in &budgets {
+                        if group.truncated == 0 {
+                            continue;
+                        }
+                        unpaired_truncated.push((*budget, group.truncated));
+                        for rid in &group.run_ids {
+                            push_unique(&mut unpaired_evidence_refs, format!("arena_run:{}", rid));
+                        }
+                        for rid in &group.truncated_result_ids {
+                            push_unique(
+                                &mut unpaired_evidence_refs,
+                                format!("arena_result:{}", rid),
+                            );
+                        }
                     }
                 }
             }
-            if !diagnostics
-                .iter()
-                .any(|d| d.category == "output_truncation")
-            {
-                let before_budget = budgets
+            if !unpaired_truncated.is_empty() {
+                unpaired_truncated.sort_unstable();
+                let observations: Vec<String> = unpaired_truncated
                     .iter()
-                    .find(|(_, g)| g.truncated > 0)
-                    .map(|(b, _)| *b)
-                    .unwrap_or(0);
-                let (eval, sched) = budgets
-                    .iter()
-                    .find(|(b, _)| *b == before_budget)
-                    .map(|(_, g)| (g.evaluated, g.scheduled))
-                    .unwrap_or((0, 0));
-                let cov = coverage_pct(eval, sched);
-                let mut evidence_refs: Vec<String> = Vec::new();
-                for (budget, group) in &budgets {
-                    if group.truncated > 0 {
-                        for rid in &group.run_ids {
-                            push_unique(&mut evidence_refs, format!("arena_run:{}", rid));
-                        }
-                        for rid in &group.truncated_result_ids {
-                            push_unique(&mut evidence_refs, format!("arena_result:{}", rid));
-                        }
-                    }
-                    let _ = budget;
-                }
+                    .map(|(budget, truncated)| {
+                        format!(
+                            "max_output_tokens={} ({} truncated response(s))",
+                            budget, truncated
+                        )
+                    })
+                    .collect();
                 diagnostics.push(DiagnosticItem {
                     category: "output_truncation".to_string(),
                     severity: "medium".to_string(),
-                    title: "Output token truncation detected".to_string(),
+                    title: "Output token truncation detected without a paired budget baseline"
+                        .to_string(),
                     summary: format!(
-                        "{} Arena response(s) were truncated (finish_reason=length or truncated). At max_output_tokens={} evaluation coverage is {:.1}% ({}/{}).",
-                        total_truncated, before_budget, cov, eval, sched
+                        "Output truncation observed at {}. No paired higher-budget run exists on the same benchmark, model, execution mode, and context to measure recovery.",
+                        observations.join(", ")
                     ),
-                    recommendation: format!(
-                        "Raise max_output_tokens above {} and re-run the truncated tasks.",
-                        before_budget
-                    ),
-                    evidence_refs,
+                    recommendation: "Run a paired replay at a higher output budget on the same benchmark and model to measure recovery.".to_string(),
+                    evidence_refs: unpaired_evidence_refs,
                 });
             }
         }
@@ -6223,5 +6381,363 @@ mod tests {
                 "unexpected shell command in friction summary: {forbidden}"
             );
         }
+    }
+
+    fn seed_shell_call(
+        conn: &Connection,
+        session_id: &str,
+        command: &str,
+        result: Option<(&str, bool)>,
+    ) {
+        let content = format!(r#"{{"command":"{command}"}}"#);
+        insert_event(
+            conn,
+            session_id,
+            2,
+            "2026-01-01T10:00:10Z",
+            "assistant",
+            "tool_use",
+            &content,
+            Some("Bash"),
+            false,
+        );
+        if let Some((result_content, is_error)) = result {
+            insert_event(
+                conn,
+                session_id,
+                3,
+                "2026-01-01T10:00:11Z",
+                "tool",
+                "tool_result",
+                result_content,
+                Some("Bash"),
+                is_error,
+            );
+        }
+    }
+
+    #[test]
+    fn shell_call_without_tool_result_is_unconfirmed_not_verified() {
+        let conn = test_db();
+        insert_project(
+            &conn,
+            1,
+            "unconfirmed-project",
+            "/tmp/palinex-unconfirmed-project",
+        );
+        insert_session(
+            &conn,
+            "s1",
+            Some(1),
+            "claude_code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            1,
+            1,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            1,
+            "2026-01-01T10:00:00Z",
+            "user",
+            "message",
+            "Run the linter",
+            None,
+            false,
+        );
+        seed_shell_call(&conn, "s1", "cargo clippy", None);
+
+        let intel = get_project_intelligence(&conn, 1).unwrap().unwrap();
+        assert!(
+            intel
+                .verified_commands
+                .iter()
+                .all(|c| c.command != "cargo clippy"),
+            "a shell call without a recorded tool result must not be recommended as verified"
+        );
+        let handoff = generate_project_handoff(&conn, 1, HandoffBudget::Standard, None).unwrap();
+        let attempted = handoff
+            .commands_attempted
+            .iter()
+            .find(|c| c.contains("cargo clippy"))
+            .expect("attempted command listed");
+        assert!(attempted.contains("unconfirmed (1 run(s))"), "{attempted}");
+        assert!(!attempted.contains("pass"), "{attempted}");
+        assert!(handoff
+            .verification_performed
+            .iter()
+            .all(|v| !v.contains("cargo clippy")));
+    }
+
+    #[test]
+    fn shell_call_with_error_tool_result_is_failure_not_verified() {
+        let conn = test_db();
+        insert_project(&conn, 1, "failed-project", "/tmp/palinex-failed-project");
+        insert_session(
+            &conn,
+            "s1",
+            Some(1),
+            "claude_code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            1,
+            1,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            1,
+            "2026-01-01T10:00:00Z",
+            "user",
+            "message",
+            "Build the project",
+            None,
+            false,
+        );
+        seed_shell_call(
+            &conn,
+            "s1",
+            "cargo build",
+            Some(("error: could not compile palinex", true)),
+        );
+
+        let intel = get_project_intelligence(&conn, 1).unwrap().unwrap();
+        assert!(
+            intel
+                .verified_commands
+                .iter()
+                .all(|c| c.command != "cargo build"),
+            "a failed shell call must not be recommended as verified"
+        );
+        let handoff = generate_project_handoff(&conn, 1, HandoffBudget::Standard, None).unwrap();
+        let attempted = handoff
+            .commands_attempted
+            .iter()
+            .find(|c| c.contains("cargo build"))
+            .expect("attempted command listed");
+        assert!(attempted.contains("fail (1 run(s))"), "{attempted}");
+        assert!(!attempted.contains("pass"), "{attempted}");
+        assert!(handoff
+            .known_failures
+            .iter()
+            .any(|f| f.contains("cargo build")));
+    }
+
+    #[test]
+    fn shell_call_with_non_error_tool_result_is_confirmed_success() {
+        let conn = test_db();
+        insert_project(&conn, 1, "passing-project", "/tmp/palinex-passing-project");
+        insert_session(
+            &conn,
+            "s1",
+            Some(1),
+            "claude_code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            1,
+            1,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            1,
+            "2026-01-01T10:00:00Z",
+            "user",
+            "message",
+            "Run the tests",
+            None,
+            false,
+        );
+        seed_shell_call(
+            &conn,
+            "s1",
+            "cargo test",
+            Some(("test result: ok. 12 passed", false)),
+        );
+
+        let intel = get_project_intelligence(&conn, 1).unwrap().unwrap();
+        let cargo = intel
+            .verified_commands
+            .iter()
+            .find(|c| c.command == "cargo test")
+            .expect("confirmed success is included in verified commands");
+        assert_eq!(cargo.success_count, 1);
+        assert_eq!(cargo.failure_count, 0);
+        assert_eq!(cargo.unconfirmed_count, 0);
+        let handoff = generate_project_handoff(&conn, 1, HandoffBudget::Standard, None).unwrap();
+        let attempted = handoff
+            .commands_attempted
+            .iter()
+            .find(|c| c.contains("cargo test"))
+            .expect("attempted command listed");
+        assert!(attempted.contains("pass (1 run(s))"), "{attempted}");
+        assert!(!attempted.contains("unconfirmed"), "{attempted}");
+    }
+
+    #[test]
+    fn unpaired_truncation_is_not_compared_across_benchmarks() {
+        let conn = test_db();
+        insert_project(&conn, 1, "unpaired-bench", "/tmp/palinex-unpaired-bench");
+        insert_project(&conn, 2, "other-bench", "/tmp/palinex-other-bench");
+        conn.execute(
+            "INSERT INTO benchmarks (id, name, description, version, origin, language, created_at, updated_at)
+             VALUES (1, 'easy-bench', NULL, '1', 'synthetic', 'Rust', '2026-01-01', '2026-01-01'),
+                    (2, 'hard-bench', NULL, '1', 'synthetic', 'Rust', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO benchmark_tasks (
+                id, benchmark_id, title, category, difficulty, origin, prompt,
+                constraints_json, verification_type, verification_spec_json,
+                validation_status, validation_report_json, created_at
+             ) VALUES (1, 1, 'task-a', 'other', 'easy', 'synthetic', 'prompt', '[]',
+                       'exact_match', '{}', 'validated', '{}', '2026-01-01'),
+                      (2, 2, 'task-b', 'other', 'hard', 'synthetic', 'prompt', '[]',
+                       'exact_match', '{}', 'validated', '{}', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_runs (
+                id, benchmark_id, status, models_json, attempts_per_task, concurrency,
+                max_output_tokens, total_requests, completed_requests, estimated_cost_usd, created_at
+             ) VALUES (1, 1, 'completed', '[\"m\"]', 1, 1, 512, 4, 4, 0.0, '2026-01-01'),
+                      (2, 2, 'completed', '[\"m\"]', 1, 1, 2048, 4, 4, 0.0, '2026-01-02')",
+            [],
+        )
+        .unwrap();
+        for attempt in 1..=4 {
+            let (status_512, error_512) = if attempt <= 2 {
+                ("passed", None)
+            } else {
+                (
+                    "error",
+                    Some("provider response truncated (finish_reason=length)"),
+                )
+            };
+            conn.execute(
+                "INSERT INTO arena_results (
+                    run_id, task_id, model, attempt, status, response_text,
+                    verifier_output_json, input_tokens, output_tokens, latency_ms,
+                    cost_usd, error_message, created_at
+                 ) VALUES (1, 1, 'm', ?1, ?2, NULL, '{}', 10, 5, 10, 0.0, ?3, '2026-01-01')",
+                params![attempt, status_512, error_512],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO arena_results (
+                    run_id, task_id, model, attempt, status, response_text,
+                    verifier_output_json, input_tokens, output_tokens, latency_ms,
+                    cost_usd, error_message, created_at
+                 ) VALUES (2, 2, 'm', ?1, 'passed', NULL, '{}', 10, 20, 10, 0.0, NULL, '2026-01-02')",
+                params![attempt],
+            )
+            .unwrap();
+        }
+
+        let report = compute_config_diagnostics(&conn, Some(1)).unwrap();
+        let truncation = report
+            .diagnostics
+            .iter()
+            .find(|d| d.category == "output_truncation")
+            .expect("unpaired truncation observation");
+        assert!(truncation
+            .summary
+            .contains("Output truncation observed at max_output_tokens=512"));
+        assert!(truncation.recommendation.contains("paired replay"));
+        assert!(
+            !truncation.summary.contains("2048"),
+            "unpaired run must not be compared to another benchmark: {}",
+            truncation.summary
+        );
+        assert!(
+            !truncation
+                .recommendation
+                .contains("Raise max_output_tokens from"),
+            "unpaired run must not emit a paired budget recommendation"
+        );
+        assert!(report
+            .diagnostics
+            .iter()
+            .all(|d| !(d.category == "output_truncation"
+                && d.recommendation
+                    .contains("Raise max_output_tokens from 512 to at least 2048"))));
+    }
+
+    #[test]
+    fn paired_budget_runs_emit_coverage_delta_recommendation() {
+        let conn = test_db();
+        insert_project(&conn, 1, "paired-bench", "/tmp/palinex-paired-bench");
+        conn.execute(
+            "INSERT INTO benchmarks (id, name, description, version, origin, language, created_at, updated_at)
+             VALUES (1, 'paired-bench', NULL, '1', 'synthetic', 'Rust', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO benchmark_tasks (
+                id, benchmark_id, title, category, difficulty, origin, prompt,
+                constraints_json, verification_type, verification_spec_json,
+                validation_status, validation_report_json, created_at
+             ) VALUES (1, 1, 'task', 'other', 'easy', 'synthetic', 'prompt', '[]',
+                       'exact_match', '{}', 'validated', '{}', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO arena_runs (
+                id, benchmark_id, status, models_json, attempts_per_task, concurrency,
+                max_output_tokens, total_requests, completed_requests, estimated_cost_usd, created_at
+             ) VALUES (1, 1, 'completed', '[\"m\"]', 1, 1, 512, 4, 4, 0.0, '2026-01-01'),
+                      (2, 1, 'completed', '[\"m\"]', 1, 1, 2048, 4, 4, 0.0, '2026-01-02')",
+            [],
+        )
+        .unwrap();
+        for attempt in 1..=4 {
+            let (status_512, error_512) = if attempt <= 2 {
+                ("passed", None)
+            } else {
+                (
+                    "error",
+                    Some("provider response truncated (finish_reason=length)"),
+                )
+            };
+            conn.execute(
+                "INSERT INTO arena_results (
+                    run_id, task_id, model, attempt, status, response_text,
+                    verifier_output_json, input_tokens, output_tokens, latency_ms,
+                    cost_usd, error_message, created_at
+                 ) VALUES (1, 1, 'm', ?1, ?2, NULL, '{}', 10, 5, 10, 0.0, ?3, '2026-01-01')",
+                params![attempt, status_512, error_512],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO arena_results (
+                    run_id, task_id, model, attempt, status, response_text,
+                    verifier_output_json, input_tokens, output_tokens, latency_ms,
+                    cost_usd, error_message, created_at
+                 ) VALUES (2, 1, 'm', ?1, 'passed', NULL, '{}', 10, 20, 10, 0.0, NULL, '2026-01-02')",
+                params![attempt],
+            )
+            .unwrap();
+        }
+
+        let report = compute_config_diagnostics(&conn, Some(1)).unwrap();
+        let truncation = report
+            .diagnostics
+            .iter()
+            .find(|d| d.category == "output_truncation")
+            .expect("paired truncation diagnostic");
+        assert!(truncation.summary.contains("Paired Arena runs"));
+        assert!(truncation.summary.contains("max_output_tokens=512"));
+        assert!(truncation.summary.contains("max_output_tokens=2048"));
+        assert!(truncation.summary.contains("50.0%"));
+        assert!(truncation.summary.contains("100.0%"));
+        assert!(truncation
+            .recommendation
+            .contains("Raise max_output_tokens from 512 to at least 2048"));
+        assert!(!truncation.evidence_refs.is_empty());
     }
 }

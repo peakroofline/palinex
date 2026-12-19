@@ -1,0 +1,25 @@
+{
+  "fixture_version": "1",
+  "experiment": "output-budget-experiment",
+  "total_tasks": 8,
+  "primary_comparison": [512, 2048],
+  "512": {
+    "evaluated_tasks": 2,
+    "total_tasks": 8,
+    "evaluation_coverage_pct": 25.0,
+    "truncation_errors": 6
+  },
+  "2048": {
+    "evaluated_tasks": 7,
+    "total_tasks": 8,
+    "evaluation_coverage_pct": 87.5,
+    "truncation_errors": 1
+  },
+  "coverage_delta_pp": 62.5,
+  "truncation_reduction_pct": 83.3,
+  "formulas": {
+    "evaluation_coverage_pct": "evaluated_tasks / total_tasks * 100",
+    "coverage_delta_pp": "evaluation_coverage_pct(2048) - evaluation_coverage_pct(512)",
+    "truncation_reduction_pct": "(truncation_errors(512) - truncation_errors(2048)) / truncation_errors(512) * 100, rounded to 1 decimal place"
+  }
+}

@@ -258,16 +258,31 @@ const EXPERIMENT_HASH_PREFIX_LEN: usize = 16;
 
 /// Immutable experimental identity for an arena run. Two runs are directly
 /// comparable only when every field except the intended context intervention
-/// is identical. Derived deterministically from existing `arena_runs` columns
-/// so no SQL schema change is required.
+/// is identical. New runs persist this identity in `arena_runs.identity_json`
+/// and `arena_runs.identity_hash` at creation time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExperimentIdentity {
+    #[serde(default)]
     pub benchmark_id: i64,
+    #[serde(default)]
+    pub benchmark_revision_hash: String,
+    #[serde(default)]
+    pub task_set_hash: String,
+    #[serde(default)]
     pub execution_mode: String,
+    #[serde(default)]
     pub max_output_tokens: i64,
+    #[serde(default)]
+    pub max_turns: u32,
+    #[serde(default)]
     pub attempts_per_task: i64,
     /// `"baseline"` or `"context:<sha256_prefix>"`.
+    #[serde(default)]
     pub context_condition: String,
+    /// `"baseline"` or the full SHA-256 hex digest of the complete context.
+    #[serde(default)]
+    pub full_context_hash: String,
+    #[serde(default)]
     pub verifier_version: String,
 }
 
@@ -275,12 +290,16 @@ impl ExperimentIdentity {
     /// Deterministic SHA-256 hex prefix over the canonical field encoding.
     pub fn identity_hash(&self) -> String {
         let canonical = format!(
-            "benchmark_id={};execution_mode={};max_output_tokens={};attempts_per_task={};context_condition={};verifier_version={}",
+            "benchmark_id={};benchmark_revision_hash={};task_set_hash={};execution_mode={};max_output_tokens={};max_turns={};attempts_per_task={};context_condition={};full_context_hash={};verifier_version={}",
             self.benchmark_id,
+            self.benchmark_revision_hash,
+            self.task_set_hash,
             self.execution_mode,
             self.max_output_tokens,
+            self.max_turns,
             self.attempts_per_task,
             self.context_condition,
+            self.full_context_hash,
             self.verifier_version
         );
         let hash = crate::tasks::sha256_hex(&canonical);
@@ -288,25 +307,107 @@ impl ExperimentIdentity {
     }
 }
 
+/// Compute the full SHA-256 hex digest of a system context. `None` or blank
+/// context is `"baseline"`. Never truncates the input context.
+pub fn compute_full_context_hash(context: Option<&str>) -> String {
+    match context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => crate::tasks::sha256_hex(ctx),
+        None => "baseline".to_string(),
+    }
+}
+
+/// Derive the display context condition from a persisted full context hash.
+pub fn context_condition_from_full_hash(full_context_hash: &str) -> String {
+    let hash = full_context_hash.trim();
+    if hash.is_empty() || hash.eq_ignore_ascii_case("baseline") {
+        "baseline".to_string()
+    } else if hash.starts_with("context:") {
+        hash.to_string()
+    } else {
+        format!(
+            "context:{}",
+            &hash[..EXPERIMENT_HASH_PREFIX_LEN.min(hash.len())]
+        )
+    }
+}
+
 /// Compute the context condition label for a system context. `None` or blank
 /// context is `"baseline"`; otherwise `"context:<sha256_prefix>"`.
 pub fn compute_context_condition(system_context: Option<&str>) -> String {
-    match system_context.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ctx) => {
-            let hash = crate::tasks::sha256_hex(ctx);
-            format!(
-                "context:{}",
-                &hash[..EXPERIMENT_HASH_PREFIX_LEN.min(hash.len())]
-            )
-        }
-        None => "baseline".to_string(),
-    }
+    context_condition_from_full_hash(&compute_full_context_hash(system_context))
+}
+
+/// Deterministic hash over the sorted task set: task ids, prompts, verifier
+/// types, and verifier configuration JSON.
+pub fn compute_task_set_hash(tasks: &[BenchmarkTaskFull]) -> String {
+    let mut sorted: Vec<&BenchmarkTaskFull> = tasks.iter().collect();
+    sorted.sort_by_key(|task| task.id);
+    let entries: Vec<serde_json::Value> = sorted
+        .iter()
+        .map(|task| {
+            json!({
+                "id": task.id,
+                "prompt": &task.prompt,
+                "verification_type": &task.verification_type,
+                "verification_config_json": &task.verification_spec_json,
+            })
+        })
+        .collect();
+    let canonical = serde_json::to_string(&entries).unwrap_or_default();
+    crate::tasks::sha256_hex(&canonical)
 }
 
 /// `arena_runs` does not persist `execution_mode`; legacy rows default to
 /// `"structured"`.
 pub fn run_execution_mode(_run: &ArenaRun) -> String {
     "structured".to_string()
+}
+
+fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut columns = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
+            for name in rows.flatten() {
+                columns.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    columns
+}
+
+/// Idempotently add the persisted experimental-identity columns to
+/// `arena_runs` and the full context hash column to the Context A/B table.
+pub fn ensure_arena_identity_columns(conn: &Connection) -> Result<()> {
+    let columns = table_columns(conn, "arena_runs");
+    if !columns.is_empty() {
+        for (name, decl) in [
+            ("execution_mode", "TEXT"),
+            ("context_hash", "TEXT"),
+            ("benchmark_revision_hash", "TEXT"),
+            ("task_set_hash", "TEXT"),
+            ("verifier_version", "TEXT"),
+            ("max_turns", "INTEGER"),
+            ("identity_json", "TEXT"),
+            ("identity_hash", "TEXT"),
+        ] {
+            if !columns.contains(name) {
+                conn.execute(
+                    &format!("ALTER TABLE arena_runs ADD COLUMN {name} {decl}"),
+                    [],
+                )?;
+            }
+        }
+    }
+    for table in ["arena_ab_runs", "context_ab_runs"] {
+        let ab_columns = table_columns(conn, table);
+        if !ab_columns.is_empty() && !ab_columns.contains("full_context_hash") {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN full_context_hash TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1162,7 +1263,84 @@ fn count_non_validated_tasks(conn: &Connection, benchmark_id: i64) -> Result<i64
     Ok(count)
 }
 
+fn compute_benchmark_revision_hash(conn: &Connection, benchmark_id: i64) -> Result<String> {
+    type BenchmarkRevisionRow = (
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
+    let row: Option<BenchmarkRevisionRow> = conn
+        .query_row(
+            "SELECT name, description, version, origin, language, updated_at
+             FROM benchmarks WHERE id = ?1",
+            params![benchmark_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let canonical = match row {
+        Some((name, description, version, origin, language, updated_at)) => {
+            serde_json::to_string(&json!([
+                benchmark_id,
+                name,
+                description,
+                version,
+                origin,
+                language,
+                updated_at
+            ]))?
+        }
+        None => format!("benchmark:{benchmark_id}"),
+    };
+    Ok(crate::tasks::sha256_hex(&canonical))
+}
+
+fn resolve_execution_mode(req: &StartArenaRequest, tasks: &[BenchmarkTaskFull]) -> String {
+    if let Some(explicit) = req
+        .execution_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match explicit.to_ascii_lowercase().as_str() {
+            "agentic" => "agentic".to_string(),
+            "python_exec" => "python_exec".to_string(),
+            "patch" | "structured" => "structured".to_string(),
+            other => other.to_string(),
+        };
+    }
+    if !tasks.is_empty()
+        && tasks
+            .iter()
+            .all(|task| task.verification_type == "python_exec")
+    {
+        "python_exec".to_string()
+    } else {
+        "structured".to_string()
+    }
+}
+
 pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
+    create_run_with_context(conn, req, None)
+}
+
+pub fn create_run_with_context(
+    conn: &Connection,
+    req: &StartArenaRequest,
+    system_context: Option<&str>,
+) -> Result<i64> {
+    ensure_arena_identity_columns(conn)?;
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM benchmarks WHERE id = ?1",
@@ -1215,14 +1393,39 @@ pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
             return Err(anyhow!("spend_limit_usd must be a non-negative number"));
         }
     }
+    let execution_mode = resolve_execution_mode(req, &tasks);
+    let max_turns = req.normalized_max_turns();
+    let benchmark_revision_hash = compute_benchmark_revision_hash(conn, req.benchmark_id)?;
+    let task_set_hash = compute_task_set_hash(&tasks);
+    let full_context_hash = compute_full_context_hash(system_context);
+    let context_condition = context_condition_from_full_hash(&full_context_hash);
+    let identity = ExperimentIdentity {
+        benchmark_id: req.benchmark_id,
+        benchmark_revision_hash: benchmark_revision_hash.clone(),
+        task_set_hash: task_set_hash.clone(),
+        execution_mode: execution_mode.clone(),
+        max_output_tokens,
+        max_turns,
+        attempts_per_task: attempts,
+        context_condition,
+        full_context_hash: full_context_hash.clone(),
+        verifier_version: VERIFIER_VERSION.to_string(),
+    };
+    let identity_json = serde_json::to_string(&identity)?;
+    let identity_hash = identity.identity_hash();
     let total_requests = (tasks.len() as i64) * (models.len() as i64) * attempts;
     let now = now_rfc3339();
     conn.execute(
         "INSERT INTO arena_runs (
             benchmark_id, status, models_json, attempts_per_task, concurrency,
             max_output_tokens, spend_limit_usd, total_requests, completed_requests,
-            estimated_cost_usd, started_at, finished_at, created_at
-         ) VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0.0, NULL, NULL, ?8)",
+            estimated_cost_usd, started_at, finished_at, created_at,
+            execution_mode, context_hash, benchmark_revision_hash, task_set_hash,
+            verifier_version, max_turns, identity_json, identity_hash
+         ) VALUES (
+            ?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0.0, NULL, NULL, ?8,
+            ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+         )",
         params![
             req.benchmark_id,
             serde_json::to_string(&models)?,
@@ -1231,7 +1434,15 @@ pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
             max_output_tokens,
             spend_limit,
             total_requests,
-            now
+            now,
+            execution_mode,
+            full_context_hash,
+            benchmark_revision_hash,
+            task_set_hash,
+            VERIFIER_VERSION,
+            max_turns,
+            identity_json,
+            identity_hash
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -1337,48 +1548,85 @@ pub fn get_run_detail(conn: &Connection, run_id: i64) -> Result<Option<ArenaRunD
     }))
 }
 
-/// Derive the immutable experimental identity of a run from existing
-/// `arena_runs` columns (plus the `arena_ab_runs` context preview for
-/// optimized Context A/B runs when that table exists). No schema change.
+/// Return the immutable experimental identity of a run, preferring the
+/// identity persisted at run creation and falling back to deterministic
+/// derivation for legacy runs.
 fn experiment_identity_for_run(conn: &Connection, run: &ArenaRun) -> Option<ExperimentIdentity> {
     let benchmark_id = run.benchmark_id?;
+    let columns = table_columns(conn, "arena_runs");
+    if columns.contains("identity_json") {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT identity_json FROM arena_runs WHERE id = ?1",
+                params![run.id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        if let Some(raw) = raw {
+            if let Ok(identity) = serde_json::from_str::<ExperimentIdentity>(&raw) {
+                return Some(identity);
+            }
+        }
+    }
     let context_condition =
         ab_optimized_context_condition(conn, run.id).unwrap_or_else(|| "baseline".to_string());
+    let full_context_hash = ab_optimized_context_full_hash(conn, run.id)
+        .unwrap_or_else(|| context_condition.trim_start_matches("context:").to_string());
     Some(ExperimentIdentity {
         benchmark_id,
+        benchmark_revision_hash: String::new(),
+        task_set_hash: String::new(),
         execution_mode: run_execution_mode(run),
         max_output_tokens: run.max_output_tokens,
+        max_turns: 0,
         attempts_per_task: run.attempts_per_task,
         context_condition,
+        full_context_hash,
         verifier_version: VERIFIER_VERSION.to_string(),
     })
 }
 
-/// Context condition for a run that is the optimized side of a Context A/B
-/// pair, derived from the persisted `arena_ab_runs.context_preview` (a
-/// deterministic preview hash). Returns `None` for baseline runs.
-fn ab_optimized_context_condition(conn: &Connection, run_id: i64) -> Option<String> {
-    let has_ab_table = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='arena_ab_runs' LIMIT 1",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
-    if !has_ab_table {
+fn ab_optimized_context_values(
+    conn: &Connection,
+    run_id: i64,
+) -> Option<(Option<String>, Option<String>)> {
+    let columns = table_columns(conn, "arena_ab_runs");
+    if columns.is_empty() {
         return None;
     }
-    let preview: Option<Option<String>> = conn
-        .query_row(
-            "SELECT context_preview FROM arena_ab_runs WHERE optimized_run_id = ?1
-             ORDER BY id DESC LIMIT 1",
-            params![run_id],
-            |r| r.get(0),
-        )
+    let sql = if columns.contains("full_context_hash") {
+        "SELECT context_preview, full_context_hash FROM arena_ab_runs
+         WHERE optimized_run_id = ?1 ORDER BY id DESC LIMIT 1"
+    } else {
+        "SELECT context_preview, NULL FROM arena_ab_runs
+         WHERE optimized_run_id = ?1 ORDER BY id DESC LIMIT 1"
+    };
+    conn.query_row(sql, params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .ok()
-        .flatten();
-    preview.map(|p| compute_context_condition(p.as_deref()))
+        .flatten()
+}
+
+/// Context condition for a run that is the optimized side of a Context A/B
+/// pair. Prefers the persisted full context hash and only falls back to the
+/// legacy 240-char preview for older rows. Returns `None` for baseline runs.
+fn ab_optimized_context_condition(conn: &Connection, run_id: i64) -> Option<String> {
+    let (preview, full_hash) = ab_optimized_context_values(conn, run_id)?;
+    if let Some(hash) = full_hash.filter(|h| !h.trim().is_empty()) {
+        return Some(context_condition_from_full_hash(&hash));
+    }
+    Some(match preview {
+        Some(p) => compute_context_condition(Some(&p)),
+        None => "baseline".to_string(),
+    })
+}
+
+fn ab_optimized_context_full_hash(conn: &Connection, run_id: i64) -> Option<String> {
+    let (_, full_hash) = ab_optimized_context_values(conn, run_id)?;
+    full_hash.filter(|h| !h.trim().is_empty())
 }
 
 #[derive(Clone)]
@@ -2785,6 +3033,7 @@ pub fn create_ab_run(
     req: &StartContextAbRequest,
 ) -> std::result::Result<CreatedAbRun, AbRunError> {
     apply_ab_migration(conn).map_err(AbRunError::Internal)?;
+    ensure_arena_identity_columns(conn).map_err(AbRunError::Internal)?;
 
     let custom_ctx = req
         .optimized_context
@@ -2886,21 +3135,22 @@ pub fn create_ab_run(
         .map(str::to_string)
         .or(fetched_title);
     let context_preview = make_context_preview(&system_context);
+    let full_context_hash = compute_full_context_hash(Some(&system_context));
     let now = now_rfc3339();
 
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| AbRunError::Internal(e.into()))?;
-    let baseline_run_id =
-        create_run(&tx, &base_req).map_err(|e| AbRunError::BadRequest(e.to_string()))?;
-    let optimized_run_id =
-        create_run(&tx, &base_req).map_err(|e| AbRunError::BadRequest(e.to_string()))?;
+    let baseline_run_id = create_run_with_context(&tx, &base_req, None)
+        .map_err(|e| AbRunError::BadRequest(e.to_string()))?;
+    let optimized_run_id = create_run_with_context(&tx, &base_req, Some(&system_context))
+        .map_err(|e| AbRunError::BadRequest(e.to_string()))?;
 
     tx.execute(
         "INSERT INTO arena_ab_runs (
             benchmark_id, baseline_run_id, optimized_run_id, artifact_id,
-            artifact_title, context_preview, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            artifact_title, context_preview, created_at, full_context_hash
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             req.benchmark_id,
             baseline_run_id,
@@ -2908,7 +3158,8 @@ pub fn create_ab_run(
             req.artifact_id,
             artifact_title,
             context_preview,
-            now
+            now,
+            full_context_hash
         ],
     )
     .map_err(|e| AbRunError::Internal(e.into()))?;
@@ -3021,6 +3272,7 @@ fn row_to_ab_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<AbRowMeta> {
 
 pub fn list_ab_runs(conn: &Connection) -> Result<Vec<ContextAbRunSummary>> {
     apply_ab_migration(conn)?;
+    ensure_arena_identity_columns(conn)?;
     let mut stmt = conn.prepare(
         "SELECT ab.id, ab.benchmark_id, b.name, ab.baseline_run_id, ab.optimized_run_id,
                 ab.artifact_id, ab.artifact_title, ab.context_preview, ab.created_at
@@ -3078,6 +3330,7 @@ pub fn list_ab_runs(conn: &Connection) -> Result<Vec<ContextAbRunSummary>> {
 
 pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<ContextAbRunDetail>> {
     apply_ab_migration(conn)?;
+    ensure_arena_identity_columns(conn)?;
     let meta: Option<AbRowMeta> = conn
         .query_row(
             "SELECT ab.id, ab.benchmark_id, b.name, ab.baseline_run_id, ab.optimized_run_id,
@@ -4666,10 +4919,14 @@ mod tests {
     fn experiment_identity_hash_is_deterministic_and_context_labeled() {
         let base = ExperimentIdentity {
             benchmark_id: 7,
+            benchmark_revision_hash: "benchmark-rev".to_string(),
+            task_set_hash: "task-set".to_string(),
             execution_mode: "structured".to_string(),
             max_output_tokens: 2048,
+            max_turns: 8,
             attempts_per_task: 2,
             context_condition: "baseline".to_string(),
+            full_context_hash: "baseline".to_string(),
             verifier_version: VERIFIER_VERSION.to_string(),
         };
         let same = base.clone();

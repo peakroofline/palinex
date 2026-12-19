@@ -1228,14 +1228,38 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
     }
 
     // Completed 3-model Arena run against Benchmark 1
+    crate::benchmarks::runner::ensure_arena_identity_columns(tx)?;
     let models_json = serde_json::to_string(&MODELS_ARENA)?;
+    let bench1_identity = crate::benchmarks::runner::ExperimentIdentity {
+        benchmark_id: bench1_id,
+        benchmark_revision_hash: "demo-bench1".to_string(),
+        task_set_hash: "demo-bench1-tasks".to_string(),
+        execution_mode: "structured".to_string(),
+        max_output_tokens: 512,
+        max_turns: 1,
+        attempts_per_task: 1,
+        context_condition: "baseline".to_string(),
+        full_context_hash: "baseline".to_string(),
+        verifier_version: crate::benchmarks::runner::VERIFIER_VERSION.to_string(),
+    };
+    let bench1_identity_json = serde_json::to_string(&bench1_identity)?;
+    let bench1_identity_hash = bench1_identity.identity_hash();
     tx.execute(
         "INSERT INTO arena_runs (
             benchmark_id, status, models_json, attempts_per_task, concurrency,
             max_output_tokens, spend_limit_usd, total_requests, completed_requests,
-            estimated_cost_usd, started_at, finished_at, created_at
-         ) VALUES (?1, 'completed', ?2, 1, 3, 512, 1.0, 9, 9, 0.0, ?3, ?3, ?3)",
-        params![bench1_id, models_json, now],
+            estimated_cost_usd, started_at, finished_at, created_at,
+            execution_mode, context_hash, verifier_version, identity_json, identity_hash
+         ) VALUES (?1, 'completed', ?2, 1, 3, 512, 1.0, 9, 9, 0.0, ?3, ?3, ?3,
+                   'structured', 'baseline', ?4, ?5, ?6)",
+        params![
+            bench1_id,
+            models_json,
+            now,
+            crate::benchmarks::runner::VERIFIER_VERSION,
+            bench1_identity_json,
+            bench1_identity_hash
+        ],
     )?;
     let run_id = tx.last_insert_rowid();
 
@@ -1547,14 +1571,38 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     // - llama-v3p3-70b: 2/6 passed, mid cost.
     // The daily driver fails only tasks the frontier passes, so escalating the
     // 2 failed tasks recovers a 6/6 simulated pass rate at a real cost saving.
+    crate::benchmarks::runner::ensure_arena_identity_columns(tx)?;
     let models_json = serde_json::to_string(&MODELS_ARENA)?;
+    let pers_identity = crate::benchmarks::runner::ExperimentIdentity {
+        benchmark_id,
+        benchmark_revision_hash: "demo-personalized".to_string(),
+        task_set_hash: "demo-personalized-tasks".to_string(),
+        execution_mode: "structured".to_string(),
+        max_output_tokens: 512,
+        max_turns: 1,
+        attempts_per_task: 1,
+        context_condition: "baseline".to_string(),
+        full_context_hash: "baseline".to_string(),
+        verifier_version: crate::benchmarks::runner::VERIFIER_VERSION.to_string(),
+    };
+    let pers_identity_json = serde_json::to_string(&pers_identity)?;
+    let pers_identity_hash = pers_identity.identity_hash();
     tx.execute(
         "INSERT INTO arena_runs (
             benchmark_id, status, models_json, attempts_per_task, concurrency,
             max_output_tokens, spend_limit_usd, total_requests, completed_requests,
-            estimated_cost_usd, started_at, finished_at, created_at
-         ) VALUES (?1, 'completed', ?2, 1, 3, 512, 1.0, 18, 18, 0.0, ?3, ?3, ?3)",
-        params![benchmark_id, models_json, now],
+            estimated_cost_usd, started_at, finished_at, created_at,
+            execution_mode, context_hash, verifier_version, identity_json, identity_hash
+         ) VALUES (?1, 'completed', ?2, 1, 3, 512, 1.0, 18, 18, 0.0, ?3, ?3, ?3,
+                   'structured', 'baseline', ?4, ?5, ?6)",
+        params![
+            benchmark_id,
+            models_json,
+            now,
+            crate::benchmarks::runner::VERIFIER_VERSION,
+            pers_identity_json,
+            pers_identity_hash
+        ],
     )?;
     let run_id = tx.last_insert_rowid();
 
@@ -1660,6 +1708,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     // attempts per task make the run replicated, and identical run config
     // keeps it comparable, executed, informative, and valid for quality/cost.
     crate::benchmarks::apply_ab_migration(tx)?;
+    crate::benchmarks::runner::ensure_arena_identity_columns(tx)?;
     const AB_ATTEMPTS: i64 = 2;
     const AB_MODEL: &str = MODELS_ARENA[1];
     let ab_models_json = serde_json::to_string(&[AB_MODEL])?;
@@ -1689,18 +1738,59 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         })
         .unwrap_or(DEMO_TASK_COUNT - 1);
 
+    let ab_context_preview = "Demo seeded — AGENTS.md checklist injected as system context: read src/api/client.rs before edits, run cargo test after retry or header-parsing changes, keep retry helpers pure (Ord::clamp).";
+    let ab_full_context_hash =
+        crate::benchmarks::runner::compute_full_context_hash(Some(ab_context_preview));
+    let ab_opt_condition = format!(
+        "context:{}",
+        &ab_full_context_hash[..ab_full_context_hash.len().min(16)]
+    );
+    let ab_base_identity = crate::benchmarks::runner::ExperimentIdentity {
+        benchmark_id,
+        benchmark_revision_hash: "demo-personalized".to_string(),
+        task_set_hash: "demo-personalized-tasks".to_string(),
+        execution_mode: "structured".to_string(),
+        max_output_tokens: 512,
+        max_turns: 1,
+        attempts_per_task: AB_ATTEMPTS,
+        context_condition: "baseline".to_string(),
+        full_context_hash: "baseline".to_string(),
+        verifier_version: crate::benchmarks::runner::VERIFIER_VERSION.to_string(),
+    };
+    let ab_base_identity_json = serde_json::to_string(&ab_base_identity)?;
+    let ab_base_identity_hash = ab_base_identity.identity_hash();
+    let ab_opt_identity = crate::benchmarks::runner::ExperimentIdentity {
+        benchmark_id,
+        benchmark_revision_hash: "demo-personalized".to_string(),
+        task_set_hash: "demo-personalized-tasks".to_string(),
+        execution_mode: "structured".to_string(),
+        max_output_tokens: 512,
+        max_turns: 1,
+        attempts_per_task: AB_ATTEMPTS,
+        context_condition: ab_opt_condition,
+        full_context_hash: ab_full_context_hash.clone(),
+        verifier_version: crate::benchmarks::runner::VERIFIER_VERSION.to_string(),
+    };
+    let ab_opt_identity_json = serde_json::to_string(&ab_opt_identity)?;
+    let ab_opt_identity_hash = ab_opt_identity.identity_hash();
+
     tx.execute(
         "INSERT INTO arena_runs (
             benchmark_id, status, models_json, attempts_per_task, concurrency,
             max_output_tokens, spend_limit_usd, total_requests, completed_requests,
-            estimated_cost_usd, started_at, finished_at, created_at
-         ) VALUES (?1, 'completed', ?2, ?3, 1, 512, 1.0, ?4, ?4, 0.0, ?5, ?5, ?5)",
+            estimated_cost_usd, started_at, finished_at, created_at,
+            execution_mode, context_hash, verifier_version, identity_json, identity_hash
+         ) VALUES (?1, 'completed', ?2, ?3, 1, 512, 1.0, ?4, ?4, 0.0, ?5, ?5, ?5,
+                   'structured', 'baseline', ?6, ?7, ?8)",
         params![
             benchmark_id,
             ab_models_json,
             AB_ATTEMPTS,
             ab_total_requests,
-            now
+            now,
+            crate::benchmarks::runner::VERIFIER_VERSION,
+            ab_base_identity_json,
+            ab_base_identity_hash
         ],
     )?;
     let baseline_run_id = tx.last_insert_rowid();
@@ -1708,14 +1798,20 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         "INSERT INTO arena_runs (
             benchmark_id, status, models_json, attempts_per_task, concurrency,
             max_output_tokens, spend_limit_usd, total_requests, completed_requests,
-            estimated_cost_usd, started_at, finished_at, created_at
-         ) VALUES (?1, 'completed', ?2, ?3, 1, 512, 1.0, ?4, ?4, 0.0, ?5, ?5, ?5)",
+            estimated_cost_usd, started_at, finished_at, created_at,
+            execution_mode, context_hash, verifier_version, identity_json, identity_hash
+         ) VALUES (?1, 'completed', ?2, ?3, 1, 512, 1.0, ?4, ?4, 0.0, ?5, ?5, ?5,
+                   'structured', ?6, ?7, ?8, ?9)",
         params![
             benchmark_id,
             ab_models_json,
             AB_ATTEMPTS,
             ab_total_requests,
-            now
+            now,
+            ab_full_context_hash,
+            crate::benchmarks::runner::VERIFIER_VERSION,
+            ab_opt_identity_json,
+            ab_opt_identity_hash
         ],
     )?;
     let optimized_run_id = tx.last_insert_rowid();
@@ -1793,12 +1889,11 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    let ab_context_preview = "Demo seeded — AGENTS.md checklist injected as system context: read src/api/client.rs before edits, run cargo test after retry or header-parsing changes, keep retry helpers pure (Ord::clamp).";
     tx.execute(
         "INSERT INTO arena_ab_runs (
             benchmark_id, baseline_run_id, optimized_run_id, artifact_id,
-            artifact_title, context_preview, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            artifact_title, context_preview, full_context_hash, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             benchmark_id,
             baseline_run_id,
@@ -1806,6 +1901,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             artifact_id,
             "Demo seeded · AGENTS.md checklist (acme-api)",
             ab_context_preview,
+            ab_full_context_hash,
             now
         ],
     )?;

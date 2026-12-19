@@ -1,0 +1,12 @@
+{
+  "fixture_version": "1",
+  "experiment": "output-budget-experiment",
+  "benchmark_name": "Structured Output Budget Suite",
+  "provider": "fireworks",
+  "model": "auto",
+  "attempts_per_task": 1,
+  "temperature": 0.0,
+  "budgets": [512, 1024, 2048, 4096],
+  "primary_comparison": [512, 2048],
+  "verifier_version": "v1"
+}
