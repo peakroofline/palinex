@@ -3,7 +3,9 @@ mod adapters;
 mod analytics;
 mod assets;
 mod benchmarks;
+mod cli;
 mod config;
+mod context_retrieval;
 mod database;
 mod date_range;
 mod demo_mode;
@@ -16,17 +18,19 @@ mod opportunities;
 mod optimizer;
 mod pricing;
 mod project_intel;
+mod project_memory;
 mod provenance;
 mod quality;
 mod raven;
 mod redaction;
+mod remediation;
 mod semantic;
 mod semantic_dev;
 mod server;
 mod tasks;
 mod workload;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -43,12 +47,33 @@ fn print_usage() {
 USAGE:\n\
   palinex [serve] [OPTIONS]      Start the local dashboard (127.0.0.1:8472) and open the browser\n\
   palinex scan [OPTIONS]         Run an incremental scan and exit\n\
-  palinex status [--project-id <id>]  Show repository intelligence for the current directory or project\n\
-  palinex resume [--budget compact|standard|detailed] [--project-id <id>]\n\
-                                 Print a coding-agent handoff for the current directory or project\n\
-  palinex doctor [--project-id <id>] [--all]\n\
-                                 Check configuration and diagnostics for a project or globally\n\n\
-OPTIONS:\n\
+  palinex status [--project-id <id>] [--json]\n\
+                                  Show repository intelligence for the current directory or project\n\
+  palinex resume [OPTIONS]       Print a task-aware coding-agent handoff for the current directory or project\n\
+  palinex recall \"<query>\" [OPTIONS]\n\
+                                  Unified offline recall across projects (memory, recipes, transcripts)\n\
+  palinex doctor [OPTIONS]       Check configuration, diagnostics, and actionable remediation findings\n\n\
+RESUME OPTIONS:\n\
+  --task \"<description>\"         Focus retrieval on an upcoming task\n\
+  --session <id>                 Weight evidence from one recorded session\n\
+  --budget compact|standard|detailed|<tokens>\n\
+                                  Token budget for the handoff (default: standard)\n\
+  --include-stale                Keep file references that no longer exist on disk\n\
+  --copy                         Copy the handoff markdown to the OS clipboard (piped, no shell)\n\
+  --json                         Print structured JSON instead of markdown\n\
+  --project-id <id>              Use an explicit project (never the current directory)\n\n\
+RECALL OPTIONS:\n\
+  --project-id <id>              Scope recall to one project (default: project containing cwd)\n\
+  --all                          Search across all indexed projects\n\
+  --limit <n>                    Maximum results (default: 5)\n\
+  --json                         Print structured JSON\n\n\
+DOCTOR OPTIONS:\n\
+  --dismiss <recommendation_id>  Dismiss one remediation recommendation\n\
+  --reactivate <recommendation_id>\n\
+                                  Reactivate a dismissed recommendation\n\
+  --project-id <id>              Scope to one project; --all checks every project\n\
+  --json                         Print structured JSON\n\n\
+OTHER OPTIONS:\n\
   --demo                         Seed a synthetic demo workspace in an isolated temp DB (skips local scan)\n\
   --port <PORT>                  Bind a specific loopback port (falls back to an OS-assigned port if busy)\n\
   --no-open                      Start the server without opening the browser\n\
@@ -62,49 +87,6 @@ ENVIRONMENT:\n\
   FIREWORKS_BASE_URL             Override the Fireworks AI API base URL",
         env!("CARGO_PKG_VERSION")
     );
-}
-
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == name {
-            return iter.next().cloned();
-        }
-        if let Some(rest) = arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
-            return Some(rest.to_string());
-        }
-    }
-    None
-}
-
-fn subcommand_of(args: &[String]) -> Option<&str> {
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(arg.as_str(), "--port" | "--project-id" | "--budget") {
-            skip_next = true;
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        return Some(arg.as_str());
-    }
-    None
-}
-
-fn parse_project_id(args: &[String]) -> Result<Option<i64>> {
-    match flag_value(args, "--project-id") {
-        Some(raw) => raw
-            .trim()
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| anyhow!("Invalid --project-id value: {raw}")),
-        None => Ok(None),
-    }
 }
 
 fn print_scan_summary(summary: &ScanSummary) {
@@ -122,110 +104,6 @@ fn print_scan_summary(summary: &ScanSummary) {
             summary.errors.len()
         );
     }
-}
-
-fn print_recent_projects(conn: &rusqlite::Connection) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, root_path FROM projects ORDER BY updated_at DESC, id DESC LIMIT 10",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    let projects = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    if projects.is_empty() {
-        println!("No projects have been indexed yet. Run `palinex scan` first.");
-    } else {
-        println!("Recent indexed projects:");
-        for (id, name, root_path) in projects {
-            println!("  #{id}  {name}  {root_path}");
-        }
-    }
-    Ok(())
-}
-
-fn run_status(args: &[String]) -> Result<()> {
-    let explicit = parse_project_id(args)?;
-    let db = Database::open_default()?;
-    let conn = db.conn.lock().unwrap();
-    let cwd = std::env::current_dir()?;
-    let project_id = match explicit {
-        Some(id) => Some(id),
-        None => project_intel::resolve_project_for_cwd(&conn, &cwd)?,
-    };
-    let Some(project_id) = project_id else {
-        println!(
-            "No indexed project matches current directory: {}",
-            cwd.display()
-        );
-        print_recent_projects(&conn)?;
-        return Ok(());
-    };
-    match project_intel::get_project_intelligence(&conn, project_id)? {
-        Some(intel) => {
-            println!("{}", intel.format_cli_summary().trim_end());
-        }
-        None => {
-            if explicit.is_some() {
-                bail!(
-                    "Project #{project_id} was not found in {}.",
-                    db.path.display()
-                );
-            }
-            println!(
-                "No indexed project matches current directory: {}",
-                cwd.display()
-            );
-            print_recent_projects(&conn)?;
-        }
-    }
-    Ok(())
-}
-
-fn run_resume(args: &[String]) -> Result<()> {
-    let explicit = parse_project_id(args)?;
-    let budget_raw = flag_value(args, "--budget").unwrap_or_else(|| "standard".to_string());
-    let budget = project_intel::HandoffBudget::from_str_lossy(&budget_raw);
-    let db = Database::open_default()?;
-    let conn = db.conn.lock().unwrap();
-    let cwd = std::env::current_dir()?;
-    let project_id = match explicit {
-        Some(id) => id,
-        None => project_intel::resolve_project_for_cwd(&conn, &cwd)?.ok_or_else(|| {
-            anyhow!(
-                "No indexed project matches {}. Run `palinex scan` or pass --project-id.",
-                cwd.display()
-            )
-        })?,
-    };
-    let handoff = project_intel::generate_project_handoff(&conn, project_id, budget, Some(&cwd))?;
-    if handoff.markdown.ends_with('\n') {
-        print!("{}", handoff.markdown);
-    } else {
-        println!("{}", handoff.markdown);
-    }
-    Ok(())
-}
-
-fn run_doctor(args: &[String]) -> Result<()> {
-    let explicit = parse_project_id(args)?;
-    let all = args.iter().any(|a| a == "--all");
-    let db = Database::open_default()?;
-    let conn = db.conn.lock().unwrap();
-    let project_id = if all {
-        None
-    } else if let Some(id) = explicit {
-        Some(id)
-    } else {
-        let cwd = std::env::current_dir()?;
-        project_intel::resolve_project_for_cwd(&conn, &cwd).unwrap_or(None)
-    };
-    let report = project_intel::compute_config_diagnostics(&conn, project_id)?;
-    println!("{}", report.format_cli_report().trim_end());
-    Ok(())
 }
 
 fn spawn_background_scan(
@@ -300,15 +178,16 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    match subcommand_of(&args) {
-        Some("status") => return run_status(&args),
-        Some("resume") => return run_resume(&args),
-        Some("doctor") => return run_doctor(&args),
+    match cli::subcommand_of(&args) {
+        Some("status") => return cli::run_status(&args),
+        Some("resume") => return cli::run_resume(&args),
+        Some("doctor") => return cli::run_doctor(&args),
+        Some("recall") => return cli::run_recall_cli(&args),
         _ => {}
     }
 
     let scan_only =
-        matches!(subcommand_of(&args), Some("scan")) || args.iter().any(|a| a == "scan");
+        matches!(cli::subcommand_of(&args), Some("scan")) || args.iter().any(|a| a == "scan");
     let demo_flag = args.iter().any(|a| a == "--demo");
     let no_open = args.iter().any(|a| a == "--no-open");
     let no_scan = args.iter().any(|a| a == "--no-scan");

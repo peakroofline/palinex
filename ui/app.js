@@ -480,6 +480,16 @@ function palinexApp() {
     projectHandoffError: "",
     handoffBudget: "standard",
     handoffCopied: false,
+    handoffTask: "",
+    projectMemory: [],
+    projectMemoryLoading: false,
+    projectMemoryError: "",
+    homeRemediation: [],
+    homeRemediationLoading: false,
+    homeRemediationBusy: false,
+    recallResults: [],
+    memoryDraftBusy: false,
+    memoryMachineLocal: "",
     homeIntel: null,
     homeIntelLoading: false,
     homeIntelError: "",
@@ -2481,7 +2491,10 @@ function palinexApp() {
         this.loadProjectAbandoned(id),
         this.loadProjectSessions(id),
       ];
-      if (this.projectTab === "handoff") tasks.push(this.loadProjectHandoff(id, this.handoffBudget));
+      if (this.projectTab === "handoff") {
+        tasks.push(this.loadProjectHandoff(id, this.handoffBudget));
+        tasks.push(this.loadProjectMemory(id));
+      }
       if (this.projectTab === "optimizer") tasks.push(this.loadOptimizer());
       await Promise.all(tasks);
     },
@@ -2548,14 +2561,21 @@ function palinexApp() {
       if (!id) return;
       this.projectHandoffLoading = true;
       this.projectHandoffError = "";
+      this.handoffCopied = false;
       if (this.projectHandoff && Number(this.projectHandoff.project_id) !== id) {
         this.projectHandoff = null;
       }
+      const task = String(this.handoffTask || "").trim();
+      const endpoint = task
+        ? "/api/projects/" + id + "/context-handoff"
+        : "/api/projects/" + id + "/handoff";
+      const payload = { budget: budget || "standard" };
+      if (task) payload.task = task;
       try {
-        const data = await fetchJson("/api/projects/" + id + "/handoff", {
+        const data = await fetchJson(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ budget: budget || "standard" }),
+          body: JSON.stringify(payload),
         });
         if (Number(this.selectedProjectId) !== id) return;
         this.projectHandoff = data;
@@ -2569,6 +2589,57 @@ function palinexApp() {
       } finally {
         if (Number(this.selectedProjectId) === id) this.projectHandoffLoading = false;
       }
+    },
+
+    async loadProjectMemory(projectId) {
+      const id = Number(projectId);
+      if (!id) return;
+      this.projectMemoryLoading = true;
+      this.projectMemoryError = "";
+      try {
+        const data = await fetchJson("/api/projects/" + id + "/memory");
+        if (Number(this.selectedProjectId) !== id) return;
+        this.projectMemory = Array.isArray(data?.records) ? data.records : [];
+      } catch (err) {
+        if (Number(this.selectedProjectId) !== id) return;
+        this.projectMemory = [];
+        this.projectMemoryError = "Could not load project memory: " + err.message;
+      } finally {
+        if (Number(this.selectedProjectId) === id) this.projectMemoryLoading = false;
+      }
+    },
+
+    async confirmProjectMemory(memoryId, state) {
+      const id = Number(this.selectedProjectId);
+      if (!id || !memoryId) return;
+      try {
+        await fetchJson(
+          "/api/projects/" + id + "/memory/" + encodeURIComponent(memoryId) + "/confirm",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ state }),
+          }
+        );
+        await this.loadProjectMemory(id);
+        this.setToast(
+          state === "confirmed"
+            ? "Project memory confirmed."
+            : state === "rejected"
+              ? "Project memory rejected."
+              : "Project memory reset."
+        );
+      } catch (err) {
+        this.setToast("Could not update project memory: " + err.message, true);
+      }
+    },
+
+    memoryFreshnessClass(state) {
+      const s = String(state || "").toLowerCase();
+      if (s === "confirmed") return "status-passed";
+      if (s === "rejected" || s === "superseded") return "status-failed";
+      if (s === "stale" || s === "uncertain") return "status-draft";
+      return "status-candidate";
     },
 
     setHandoffBudget(budget) {
@@ -2691,7 +2762,56 @@ function palinexApp() {
       if (!this.diagnosticsLoading) {
         await this.loadDiagnostics("");
       }
-      await Promise.allSettled([this.loadArenaRuns(), this.loadAbRuns()]);
+      await Promise.allSettled([
+        this.loadHomeRemediation(),
+        this.loadArenaRuns(),
+        this.loadAbRuns(),
+      ]);
+    },
+
+    remediationStateClass(state) {
+      const s = String(state || "").toLowerCase();
+      if (s === "actionable" || s === "regressed") return "status-draft";
+      if (s === "accepted" || s === "resolved") return "status-passed";
+      if (s === "dismissed") return "status-reverted";
+      return "status-candidate";
+    },
+
+    async loadHomeRemediation() {
+      this.homeRemediationLoading = true;
+      try {
+        const project = this.homeProject();
+        const params = new URLSearchParams({ limit: "5" });
+        if (project?.id) params.set("project_id", String(project.id));
+        const data = await fetchJson("/api/remediation?" + params.toString());
+        const rows = Array.isArray(data?.recommendations) ? data.recommendations : [];
+        this.homeRemediation = rows.filter((r) => r && r.state !== "dismissed").slice(0, 5);
+      } catch {
+        this.homeRemediation = [];
+      } finally {
+        this.homeRemediationLoading = false;
+      }
+    },
+
+    async dismissHomeRemediation(rec) {
+      if (!rec?.recommendation_id || this.homeRemediationBusy) return;
+      this.homeRemediationBusy = true;
+      try {
+        await fetchJson(
+          "/api/remediation/" + encodeURIComponent(rec.recommendation_id) + "/state",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ state: "dismissed" }),
+          }
+        );
+        this.setToast("Recommendation dismissed.");
+        await this.loadHomeRemediation();
+      } catch (err) {
+        this.setToast("Could not dismiss recommendation: " + err.message, true);
+      } finally {
+        this.homeRemediationBusy = false;
+      }
     },
 
     async loadHomeIntelligence(projectId) {
@@ -2717,7 +2837,7 @@ function palinexApp() {
       if (!project || this.homeHandoffBusy) return;
       this.homeHandoffBusy = true;
       try {
-        const handoff = await fetchJson("/api/projects/" + project.id + "/handoff", {
+        const handoff = await fetchJson("/api/projects/" + project.id + "/context-handoff", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ budget: "standard" }),
@@ -3630,6 +3750,7 @@ function palinexApp() {
       if (!q) {
         searchReq++;
         this.searchResults = [];
+        this.recallResults = [];
         this.searchState = "initial";
         this.searchError = "";
         this.lastSearchQuery = "";
@@ -3644,6 +3765,7 @@ function palinexApp() {
       const q = this.searchQuery.trim();
       if (!q) {
         this.searchResults = [];
+        this.recallResults = [];
         this.searchState = "initial";
         return;
       }
@@ -3651,14 +3773,19 @@ function palinexApp() {
       this.searchState = "searching";
       this.searchError = "";
       try {
-        const data = await fetchJson("/api/search?q=" + encodeURIComponent(q));
+        const [data, recallData] = await Promise.all([
+          fetchJson("/api/search?q=" + encodeURIComponent(q)),
+          fetchJson("/api/recall?q=" + encodeURIComponent(q) + "&all=true&limit=5").catch(() => null),
+        ]);
         if (token !== searchReq) return;
         this.searchResults = Array.isArray(data) ? data : [];
+        this.recallResults = Array.isArray(recallData?.items) ? recallData.items : [];
         this.lastSearchQuery = q;
         this.searchState = this.searchResults.length ? "results" : "empty";
         this.searchSelectedIndex = 0;
       } catch (err) {
         if (token !== searchReq) return;
+        this.recallResults = [];
         this.searchError = "Search failed: " + err.message;
         this.searchState = "error";
       }
@@ -3669,6 +3796,7 @@ function palinexApp() {
       searchReq++;
       this.searchQuery = "";
       this.searchResults = [];
+      this.recallResults = [];
       this.searchState = "initial";
       this.searchError = "";
       this.lastSearchQuery = "";
@@ -5069,6 +5197,42 @@ function palinexApp() {
         this.optimizerArtifactsError = "Could not load artifacts: " + err.message;
       } finally {
         this.optimizerArtifactsLoading = false;
+      }
+    },
+
+    async draftFromProjectMemory() {
+      if (!this.optimizerProjectId || this.memoryDraftBusy) return;
+      this.memoryDraftBusy = true;
+      this.optimizerNotice = "";
+      this.optimizerNoticeError = false;
+      this.memoryMachineLocal = "";
+      try {
+        const block = await fetchJson(
+          "/api/projects/" + this.optimizerProjectId + "/memory/proposed-instructions"
+        );
+        this.memoryMachineLocal = block?.machine_local_prerequisites || "";
+        if (!String(block?.persistent_project_markdown || "").trim()) {
+          this.optimizerNotice =
+            "No confirmed project memory is available to draft shared instructions yet. Confirm memory records in the project Handoff tab first.";
+          this.optimizerNoticeError = true;
+          return;
+        }
+        const detail = await fetchJson(
+          "/api/projects/" + this.optimizerProjectId + "/memory/draft-instructions",
+          { method: "POST" }
+        );
+        this.optimizerDetail = detail;
+        this.optimizerArtifactType = "agents_md";
+        this.optimizerTab = "instructions";
+        this.optimizerNotice =
+          "Drafted AGENTS.md from confirmed project memory (offline). Review the diff before applying.";
+        await Promise.all([this.loadOptimizerArtifacts(), this.loadOptimizerAnalysis()]);
+        this.navigate(this.optimizerHash({ tab: "instructions", artifact: "agents_md" }));
+      } catch (err) {
+        this.optimizerNotice = "Project memory draft failed: " + err.message;
+        this.optimizerNoticeError = true;
+      } finally {
+        this.memoryDraftBusy = false;
       }
     },
 

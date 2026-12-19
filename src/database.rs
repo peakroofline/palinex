@@ -16,6 +16,8 @@ const CONTEXT_AB_MIGRATION: &str = include_str!("../migrations/009_context_ab.sq
 const EXECUTABLE_BENCHMARKS_MIGRATION: &str =
     include_str!("../migrations/010_executable_benchmarks.sql");
 const PERF_INDEXES_MIGRATION: &str = include_str!("../migrations/011_perf_indexes.sql");
+const PROJECT_MEMORY_MIGRATION: &str = include_str!("../migrations/012_project_memory.sql");
+const REMEDIATION_MIGRATION: &str = include_str!("../migrations/013_remediation.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -113,7 +115,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to create schema_migrations table")?;
 
-    let migrations: [(&str, &str); 11] = [
+    let migrations: [(&str, &str); 13] = [
         ("001_initial", INITIAL_MIGRATION),
         ("002_analytics", ANALYTICS_MIGRATION),
         ("003_analytics_indexes", ANALYTICS_INDEX_MIGRATION),
@@ -125,6 +127,8 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         ("009_context_ab", CONTEXT_AB_MIGRATION),
         ("010_executable_benchmarks", EXECUTABLE_BENCHMARKS_MIGRATION),
         ("011_perf_indexes", PERF_INDEXES_MIGRATION),
+        ("012_project_memory", PROJECT_MEMORY_MIGRATION),
+        ("013_remediation", REMEDIATION_MIGRATION),
     ];
     for (version, sql) in migrations {
         let applied: Option<i64> = conn
@@ -274,7 +278,11 @@ mod tests {
             let applied: i64 = conn
                 .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(applied, 11);
+            assert_eq!(applied, 13);
+            assert!(crate::adapters::table_exists(&conn, "project_memory").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "project_memory_evidence").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "project_memory_watermarks").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "remediation_recommendations").unwrap());
             let plan: Vec<String> = conn
                 .prepare(
                     "EXPLAIN QUERY PLAN SELECT session_id, SUM(CASE WHEN event_type = 'tool_use' THEN 1 ELSE 0 END), SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END) FROM events GROUP BY session_id",

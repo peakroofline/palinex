@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,9 @@ use crate::adapters::{recompute_project_attributions, run_full_scan};
 use crate::analytics;
 use crate::assets::serve_static;
 use crate::benchmarks;
+use crate::cli::recall::run_recall;
 use crate::config::AppConfig;
+use crate::context_retrieval;
 use crate::database::Database;
 use crate::date_range::DateRange;
 use crate::discovery;
@@ -26,8 +29,10 @@ use crate::opportunities;
 use crate::optimizer;
 use crate::pricing;
 use crate::project_intel;
+use crate::project_memory;
 use crate::provenance;
 use crate::quality;
+use crate::remediation;
 use crate::semantic;
 use crate::semantic_dev;
 use crate::workload;
@@ -230,6 +235,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/workload/fingerprint", get(api_workload_fingerprint))
         .route("/api/workload/refine", post(api_workload_refine))
         .route("/api/analytics/activity", get(api_analytics_activity))
+        .route("/api/recall", get(api_recall))
+        .route("/api/remediation", get(api_remediation))
+        .route("/api/remediation/{id}/state", post(api_remediation_state))
+        .route(
+            "/api/remediation/{id}/followup",
+            get(api_remediation_followup),
+        )
+        .route(
+            "/api/projects/{id}/context-handoff",
+            post(api_context_handoff),
+        )
+        .route("/api/projects/{id}/memory", get(api_project_memory))
+        .route(
+            "/api/projects/{id}/memory/proposed-instructions",
+            get(api_project_memory_proposed_instructions),
+        )
+        .route(
+            "/api/projects/{id}/memory/draft-instructions",
+            post(api_project_memory_draft_instructions),
+        )
+        .route(
+            "/api/projects/{id}/memory/{memory_id}/confirm",
+            post(api_project_memory_confirm),
+        )
         .merge(optimizer::api::routes())
         .merge(benchmarks::api::routes())
         .merge(environments::api::routes())
@@ -792,6 +821,424 @@ async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             }
             (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
         }
+    }
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
+}
+
+fn error_status_for(message: &str) -> StatusCode {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else if lower.contains("invalid")
+        || lower.contains("must not")
+        || lower.contains("no confirmed")
+        || lower.contains("unsupported")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ContextHandoffRequest {
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub relevant_paths: Vec<String>,
+    #[serde(default)]
+    pub budget: Option<String>,
+    #[serde(default)]
+    pub include_stale: bool,
+}
+
+async fn api_context_handoff(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req: ContextHandoffRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ContextHandoffRequest::default()
+    } else {
+        match serde_json::from_slice::<ContextHandoffRequest>(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {e}"),
+                );
+            }
+        }
+    };
+    let budget_raw = req.budget.clone().unwrap_or_else(|| "standard".to_string());
+    let task = req
+        .task
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let source_session_id = req
+        .source_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let relevant_paths = req.relevant_paths.clone();
+    let include_stale = req.include_stale;
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        let root = project_intel::project_root_path(conn, id)?;
+        // Watermark-based incremental project memory refresh (fast when unchanged).
+        let _ = project_memory::refresh_project_memory(conn, id, root.as_deref());
+        let query = context_retrieval_query(
+            id,
+            task,
+            source_session_id,
+            relevant_paths,
+            &budget_raw,
+            include_stale,
+            root,
+        );
+        context_retrieval::assemble_task_handoff(conn, &query)
+    })
+    .await
+    {
+        Ok(handoff) => (StatusCode::OK, Json(handoff)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn context_retrieval_query(
+    project_id: i64,
+    task: Option<String>,
+    source_session_id: Option<String>,
+    relevant_paths: Vec<String>,
+    budget_raw: &str,
+    include_stale: bool,
+    project_root: Option<std::path::PathBuf>,
+) -> context_retrieval::ContextQuery {
+    context_retrieval::ContextQuery {
+        project_id,
+        task,
+        source_session_id,
+        relevant_paths,
+        branch: None,
+        budget: context_retrieval::ContextBudget::from_str_lossy(budget_raw),
+        include_stale,
+        project_root,
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ProjectMemoryQuery {
+    #[serde(default)]
+    pub include_stale: Option<bool>,
+}
+
+async fn api_project_memory(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(q): Query<ProjectMemoryQuery>,
+) -> impl IntoResponse {
+    let include_stale = q.include_stale.unwrap_or(false);
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        let root = project_intel::project_root_path(conn, id)?;
+        let summary = project_memory::refresh_project_memory(conn, id, root.as_deref())?;
+        let records = project_memory::list_project_memory(conn, id, include_stale)?;
+        Ok(serde_json::json!({
+            "project_id": id,
+            "canonical_project_id": summary.canonical_project_id,
+            "summary": summary,
+            "records": records,
+        }))
+    })
+    .await
+    {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemoryConfirmRequest {
+    pub state: String,
+}
+
+async fn api_project_memory_confirm(
+    State(state): State<Arc<AppState>>,
+    Path((id, memory_id)): Path<(i64, i64)>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req: MemoryConfirmRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {e}"),
+            );
+        }
+    };
+    let Some(new_state) = project_memory::UserConfirmationState::parse(&req.state) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid state '{}'; expected confirmed, rejected, or none",
+                req.state
+            ),
+        );
+    };
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        let canonical = project_memory::canonical_project_id(conn, id)?;
+        let owner: Option<i64> = conn
+            .query_row(
+                "SELECT canonical_project_id FROM project_memory WHERE id = ?1",
+                rusqlite::params![memory_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match owner {
+            Some(owner_id) if owner_id == canonical => {}
+            _ => anyhow::bail!("memory record {memory_id} not found for project {id}"),
+        }
+        project_memory::set_memory_confirmation(conn, memory_id, new_state)?
+            .ok_or_else(|| anyhow::anyhow!("memory record {memory_id} not found"))
+    })
+    .await
+    {
+        Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+async fn api_project_memory_proposed_instructions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        let root = project_intel::project_root_path(conn, id)?;
+        project_memory::propose_project_instructions(conn, id, root.as_deref())
+    })
+    .await
+    {
+        Ok(block) => (StatusCode::OK, Json(block)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+/// Create a reviewable draft `AGENTS.md` artifact from confirmed project memory
+/// using the existing optimizer preview/apply/revert flow. Machine-local
+/// prerequisites are never included in the shared markdown.
+async fn api_project_memory_draft_instructions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        let project = optimizer::resolve_project(conn, id)?;
+        let root = std::path::PathBuf::from(&project.root_path);
+        let block = project_memory::propose_project_instructions(conn, id, Some(root.as_path()))?;
+        let markdown = block.persistent_project_markdown.trim();
+        if markdown.is_empty() {
+            anyhow::bail!(
+                "no confirmed project memory available to draft AGENTS.md for project {id}"
+            );
+        }
+        let prepared = optimizer::apply::prepare_target_for_generation(
+            &project.root_path,
+            "AGENTS.md",
+            markdown,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let doc = optimizer::ArtifactEvidenceDocument {
+            evidence: optimizer::EvidenceBundle::default(),
+            redaction: optimizer::empty_redaction_report(),
+            generation: optimizer::GenerationInfo {
+                mode: "project_memory_offline".to_string(),
+                model: "offline".to_string(),
+                cache_hit: false,
+                token_budget: "standard".to_string(),
+                max_tokens: 1000,
+                prompt_version: "project_memory_instructions_v1".to_string(),
+                schema_version: "1".to_string(),
+                cache_key: String::new(),
+                fallback_reason: None,
+            },
+        };
+        let evidence_json = serde_json::to_string(&doc)?;
+        let now = optimizer::now_rfc3339();
+        let token_estimate =
+            optimizer::estimate_tokens(prepared.proposed_content.chars().count()) as i64;
+        conn.execute(
+            "INSERT INTO generated_artifacts (
+                project_id, artifact_type, target_path, title, content, previous_content,
+                diff_text, token_estimate, evidence_json, status, created_at, applied_at
+             ) VALUES (?1, 'agents_md', 'AGENTS.md', ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, NULL)",
+            rusqlite::params![
+                project.id,
+                "AGENTS.md (from project memory)",
+                prepared.proposed_content,
+                prepared.previous_content,
+                prepared.diff_text,
+                token_estimate,
+                evidence_json,
+                now
+            ],
+        )?;
+        let artifact_id = conn.last_insert_rowid();
+        let record = optimizer::generator::load_artifact(conn, artifact_id)?
+            .ok_or_else(|| anyhow::anyhow!("draft artifact {artifact_id} not found"))?;
+        let links = optimizer::generator::get_artifact_links(conn, artifact_id)?;
+        let evidence_document = record.evidence_document;
+        Ok(optimizer::api::ArtifactDetailResponse {
+            id: record.id,
+            project_id: record.project_id,
+            artifact_type: record.artifact_type,
+            target_path: record.target_path,
+            title: record.title,
+            content: record.content,
+            previous_content: record.previous_content,
+            diff_text: record.diff_text,
+            token_estimate: record.token_estimate,
+            status: record.status,
+            created_at: record.created_at,
+            applied_at: record.applied_at,
+            evidence: evidence_document.evidence,
+            redaction: evidence_document.redaction,
+            generation: evidence_document.generation,
+            links,
+        })
+    })
+    .await
+    {
+        Ok(detail) => (StatusCode::CREATED, Json(detail)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecallQuery {
+    pub q: String,
+    pub project_id: Option<i64>,
+    pub all: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+async fn api_recall(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RecallQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(5).clamp(1, 50) as usize;
+    let project_id = if q.all.unwrap_or(false) {
+        None
+    } else {
+        q.project_id
+    };
+    let query = q.q;
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        run_recall(conn, project_id, &query, limit)
+    })
+    .await
+    {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RemediationQuery {
+    #[serde(default)]
+    pub project_id: Option<i64>,
+    #[serde(default)]
+    pub include_dismissed: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+async fn api_remediation(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RemediationQuery>,
+) -> impl IntoResponse {
+    let project_id = q.project_id;
+    let include_dismissed = q.include_dismissed.unwrap_or(false);
+    let limit = q.limit.unwrap_or(5).clamp(1, 100) as usize;
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        let refreshed = remediation::refresh_recommendations(conn, project_id)?;
+        let recommendations =
+            remediation::list_recommendations(conn, project_id, include_dismissed, limit)?;
+        Ok(serde_json::json!({
+            "generated_at": refreshed.generated_at,
+            "project_id": project_id,
+            "summary": refreshed.summary,
+            "recommendations": recommendations,
+        }))
+    })
+    .await
+    {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemediationStateRequest {
+    pub state: String,
+}
+
+async fn api_remediation_state(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req: RemediationStateRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {e}"),
+            );
+        }
+    };
+    let Some(new_state) = remediation::RecommendationState::parse(&req.state) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid state '{}'; expected dismissed, accepted, actionable, or resolved",
+                req.state
+            ),
+        );
+    };
+    match run_concurrent_rw(state.db.clone(), move |conn| {
+        match remediation::set_recommendation_state(conn, &id, new_state)? {
+            Some(rec) => Ok(rec),
+            None => anyhow::bail!("recommendation {id} not found"),
+        }
+    })
+    .await
+    {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
+    }
+}
+
+async fn api_remediation_followup(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match run_concurrent_rw(
+        state.db.clone(),
+        move |conn| match remediation::evaluate_followup(conn, &id)? {
+            Some(assessment) => Ok(assessment),
+            None => anyhow::bail!("recommendation {id} not found"),
+        },
+    )
+    .await
+    {
+        Ok(assessment) => (StatusCode::OK, Json(assessment)).into_response(),
+        Err(e) => json_error(error_status_for(&e), e),
     }
 }
 

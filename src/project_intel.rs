@@ -2484,6 +2484,30 @@ pub fn resolve_project_for_cwd(conn: &Connection, cwd: &std::path::Path) -> Resu
     Ok(None)
 }
 
+/// Resolve the recorded root path for a project (canonical alias aware).
+/// Freshness checks must always use this root rather than the process cwd.
+pub fn project_root_path(conn: &Connection, project_id: i64) -> Result<Option<PathBuf>> {
+    let canonical = canonical_project_id(conn, project_id)?;
+    let load = |pid: i64| -> Result<Option<String>> {
+        let root: Option<String> = conn
+            .query_row(
+                "SELECT root_path FROM projects WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(root)
+    };
+    let mut root = load(canonical)?;
+    if root.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) && canonical != project_id {
+        root = load(project_id)?;
+    }
+    Ok(root
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from))
+}
+
 // ---------------------------------------------------------------------------
 // Unified project intelligence analysis
 // ---------------------------------------------------------------------------
@@ -4850,6 +4874,14 @@ pub fn list_abandoned_work(
 struct HandoffRequest {
     #[serde(default)]
     budget: Option<String>,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    source_session_id: Option<String>,
+    #[serde(default)]
+    relevant_paths: Vec<String>,
+    #[serde(default)]
+    include_stale: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4906,15 +4938,11 @@ async fn api_project_handoff(
     AxumPath(id): AxumPath<i64>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let budget = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        HandoffBudget::Standard
+    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        HandoffRequest::default()
     } else {
         match serde_json::from_slice::<HandoffRequest>(&body) {
-            Ok(req) => req
-                .budget
-                .as_deref()
-                .map(HandoffBudget::from_str_lossy)
-                .unwrap_or(HandoffBudget::Standard),
+            Ok(req) => req,
             Err(e) => {
                 return api_error_response(
                     StatusCode::BAD_REQUEST,
@@ -4923,13 +4951,52 @@ async fn api_project_handoff(
             }
         }
     };
-    match crate::server::run_read_only(state.db.clone(), move |conn| {
-        generate_project_handoff(conn, id, budget, None)
-    })
-    .await
-    {
-        Ok(handoff) => (StatusCode::OK, Json(handoff)).into_response(),
-        Err(e) => api_error_response(anyhow_status(&e), e),
+    let budget_raw = req.budget.clone().unwrap_or_else(|| "standard".to_string());
+    let task = req
+        .task
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let source_session_id = req
+        .source_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let task_aware = task.is_some()
+        || source_session_id.is_some()
+        || req.include_stale
+        || !req.relevant_paths.is_empty();
+    if task_aware {
+        let query = crate::context_retrieval::ContextQuery {
+            project_id: id,
+            task,
+            source_session_id,
+            relevant_paths: req.relevant_paths.clone(),
+            branch: None,
+            budget: crate::context_retrieval::ContextBudget::from_str_lossy(&budget_raw),
+            include_stale: req.include_stale,
+            project_root: None,
+        };
+        match crate::server::run_read_only(state.db.clone(), move |conn| {
+            crate::context_retrieval::assemble_task_handoff(conn, &query)
+        })
+        .await
+        {
+            Ok(handoff) => (StatusCode::OK, Json(handoff)).into_response(),
+            Err(e) => api_error_response(anyhow_status(&e), e),
+        }
+    } else {
+        let budget = HandoffBudget::from_str_lossy(&budget_raw);
+        match crate::server::run_read_only(state.db.clone(), move |conn| {
+            generate_project_handoff(conn, id, budget, None)
+        })
+        .await
+        {
+            Ok(handoff) => (StatusCode::OK, Json(handoff)).into_response(),
+            Err(e) => api_error_response(anyhow_status(&e), e),
+        }
     }
 }
 

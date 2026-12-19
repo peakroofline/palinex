@@ -1,0 +1,11 @@
+{
+  "compound_windows_command": "cmd /c 'call \"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && cargo test --release'",
+  "synthetic_secret": "sk-1234567890abcdefghij",
+  "synthetic_env_secret": "supersecret123",
+  "failure_outputs": {
+    "linker": "error: linker `link.exe` not found",
+    "sqlite": "Error: SQLITE_OPEN_READ_ONLY",
+    "module": "ModuleNotFoundError: No module named 'synthetic_pkg'",
+    "eperm": "Error: EPERM: operation not permitted"
+  }
+}

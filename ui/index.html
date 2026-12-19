@@ -462,16 +462,36 @@
                   <h2 class="subsection-title">Worth investigating</h2>
                   <button class="link-btn" type="button" @click="openDiagnosticsTab()">All diagnostics</button>
                 </div>
-                <template x-if="diagnosticsLoading && !diagnosticsReport">
+                <template x-if="homeRemediationLoading && !homeRemediation.length && !diagnosticsReport">
+                  <div class="state state-sm">Checking actionable findings…</div>
+                </template>
+                <div class="remediation-mini-list" x-show="(homeRemediation || []).length > 0">
+                    <template x-for="rec in homeRemediation" :key="rec.recommendation_id">
+                      <div class="remediation-mini-row">
+                        <div class="diagnostic-mini-head">
+                          <span class="status-pill" :class="remediationStateClass(rec.state)" x-text="rec.state"></span>
+                          <span class="family-tag" x-text="rec.category"></span>
+                          <strong x-text="rec.problem_description"></strong>
+                        </div>
+                        <p class="diagnostic-mini-summary"><span class="metric-label">Intervention</span> <span x-text="rec.proposed_intervention"></span></p>
+                        <p class="diagnostic-mini-summary"><span class="metric-label">Verify</span> <span x-text="rec.verification_method"></span></p>
+                        <div class="remediation-row-meta">
+                          <span class="scope-note" x-show="(rec.evidence_refs || []).length" x-text="'evidence: ' + (rec.evidence_refs || []).slice(0, 4).join(', ')"></span>
+                          <button class="btn btn-secondary btn-sm" type="button" :disabled="homeRemediationBusy" @click="dismissHomeRemediation(rec)" x-text="homeRemediationBusy ? 'Working…' : 'Dismiss'"></button>
+                        </div>
+                      </div>
+                    </template>
+                </div>
+                <template x-if="diagnosticsLoading && !diagnosticsReport && (homeRemediation || []).length === 0">
                   <div class="state state-sm">Loading diagnostics…</div>
                 </template>
                 <template x-if="diagnosticsError">
                   <div class="state state-error state-sm" role="alert" x-text="diagnosticsError"></div>
                 </template>
-                <template x-if="diagnosticsReport && homeDiagnostics().length === 0">
+                <template x-if="diagnosticsReport && homeDiagnostics().length === 0 && (homeRemediation || []).length === 0">
                   <div class="state state-sm">No configuration issues detected.</div>
                 </template>
-                <div class="diagnostic-mini-list" x-show="homeDiagnostics().length > 0">
+                <div class="diagnostic-mini-list" x-show="homeDiagnostics().length > 0 && (homeRemediation || []).length === 0">
                   <template x-for="diag in homeDiagnostics()" :key="diagnosticKey(diag)">
                     <div class="diagnostic-mini-row">
                       <div class="diagnostic-mini-head">
@@ -1233,6 +1253,20 @@
         <!-- Project Handoff -->
         <section class="view view-project-handoff" x-show="view === 'projects' && selectedProjectId && projectTab === 'handoff'" x-cloak>
           <div class="view-inner">
+            <div class="handoff-task-row">
+              <label class="inline-field handoff-task-field">
+                <span>Task focus (optional)</span>
+                <input
+                  class="input"
+                  type="text"
+                  placeholder="Describe the upcoming task to focus retrieval"
+                  aria-label="Task focus (optional)"
+                  x-model="handoffTask"
+                  @keydown.enter="loadProjectHandoff(selectedProjectId, handoffBudget)"
+                />
+              </label>
+              <span class="scope-note">Leave empty for a project-level handoff</span>
+            </div>
             <div class="handoff-toolbar">
               <div class="generator-group">
                 <span class="inline-label">Budget</span>
@@ -1243,10 +1277,47 @@
                 </div>
               </div>
               <div class="handoff-actions">
-                <span class="scope-note" x-show="projectHandoff" x-text="'~' + fmtNum(projectHandoff?.estimated_tokens || 0) + ' tokens'"></span>
+                <span class="scope-badge" x-show="projectHandoff && projectHandoff.fallback_used !== undefined" x-text="projectHandoff?.fallback_used ? 'project-level fallback' : 'task-aware retrieval'"></span>
+                <span class="scope-note" x-show="projectHandoff" x-text="'~' + fmtNum(projectHandoff?.estimated_tokens || projectHandoff?.stats?.estimated_tokens || 0) + ' tokens'"></span>
+                <button class="btn btn-secondary btn-sm" type="button" :disabled="projectHandoffLoading || !selectedProjectId" @click="loadProjectHandoff(selectedProjectId, handoffBudget)" x-text="projectHandoffLoading ? 'Generating…' : 'Regenerate'"></button>
                 <button class="btn btn-primary btn-sm" type="button" :disabled="!projectHandoff?.markdown" @click="copyHandoffMarkdown()" x-text="handoffCopied ? 'Copied!' : 'Copy Handoff Markdown'"></button>
               </div>
             </div>
+
+            <section class="memory-card" aria-label="Project memory">
+              <div class="memory-card-head">
+                <h2 class="subsection-title">Project Memory</h2>
+                <span class="scope-note" x-text="pluralize((projectMemory || []).length, 'record')"></span>
+              </div>
+              <template x-if="projectMemoryLoading">
+                <div class="state state-sm">Refreshing project memory…</div>
+              </template>
+              <template x-if="projectMemoryError">
+                <div class="state state-error state-sm" role="alert" x-text="projectMemoryError"></div>
+              </template>
+              <template x-if="!projectMemoryLoading && !projectMemoryError && (projectMemory || []).length === 0">
+                <div class="state state-sm">No durable project memory recorded yet. It builds from confirmed commands, constraints, and resolutions.</div>
+              </template>
+              <div class="memory-list" x-show="(projectMemory || []).length > 0">
+                <template x-for="m in (projectMemory || []).slice(0, 8)" :key="'pm-' + m.id">
+                    <div class="memory-row">
+                      <div class="memory-row-head">
+                        <span class="status-pill" :class="memoryFreshnessClass(m.freshness_state)" x-text="m.freshness_state"></span>
+                        <span class="family-tag" x-text="m.kind"></span>
+                        <span class="scope-note" x-text="'confidence: ' + (m.confidence || 'low')"></span>
+                      </div>
+                      <div class="memory-content mono" x-text="m.display_content"></div>
+                      <div class="memory-row-meta">
+                        <span class="scope-note" x-text="pluralize(m.evidence_count, 'observation') + ' · ' + pluralize(m.distinct_session_count, 'session')"></span>
+                        <div class="memory-actions">
+                          <button class="btn btn-secondary btn-sm" type="button" :disabled="m.user_confirmation_state === 'confirmed'" @click="confirmProjectMemory(m.id, 'confirmed')" x-text="m.user_confirmation_state === 'confirmed' ? 'Confirmed' : 'Confirm'"></button>
+                          <button class="btn btn-secondary btn-sm" type="button" :disabled="m.user_confirmation_state === 'rejected'" @click="confirmProjectMemory(m.id, 'rejected')" x-text="m.user_confirmation_state === 'rejected' ? 'Rejected' : 'Reject'"></button>
+                        </div>
+                      </div>
+                    </div>
+                </template>
+              </div>
+            </section>
 
             <template x-if="projectHandoff && (projectHandoff?.stale_warnings || []).length > 0">
               <div class="caveat-banner handoff-stale" role="status">
@@ -1686,6 +1757,22 @@
             <template x-if="searchState === 'empty'">
               <div class="state">No results for “<span x-text="lastSearchQuery"></span>”.</div>
             </template>
+            <section class="recall-block" aria-label="Recalled knowledge" x-show="(searchState === 'results' || searchState === 'empty') && (recallResults || []).length > 0">
+                <h3 class="subsection-title">Recalled knowledge (offline)</h3>
+                <template x-for="(item, rIdx) in (recallResults || [])" :key="'recall-' + rIdx + '-' + item.classification">
+                  <div class="recall-item">
+                    <div class="recall-item-head">
+                      <span class="family-tag" x-text="item.classification"></span>
+                      <span class="scope-note" x-text="item.project_name ? (item.project_name + ' (#' + item.project_id + ')') : 'all projects'"></span>
+                      <span class="scope-note" x-show="item.session_id" x-text="'session ' + (item.session_id || '')"></span>
+                      <span class="scope-note" x-show="item.timestamp" x-text="formatShortDate(item.timestamp)"></span>
+                    </div>
+                    <div class="recall-item-snippet" x-text="item.snippet"></div>
+                    <div class="recall-item-command mono" x-show="item.command" x-text="item.command || ''"></div>
+                    <div class="scope-note recall-item-evidence" x-show="(item.evidence_refs || []).length" x-text="'evidence: ' + (item.evidence_refs || []).slice(0, 4).join(', ')"></div>
+                  </div>
+                </template>
+            </section>
             <template x-if="searchState === 'results'">
               <div class="search-results" role="list">
                 <template x-for="(hit, idx) in searchResults" :key="hit.session_id + '-' + hit.seq">
@@ -2814,8 +2901,16 @@
                   <div class="generator-group">
                     <span class="scope-note" x-show="optimizerAnalysis" x-text="'Generating ' + optimizerArtifactType + ' from ' + pluralize(optimizerAnalysis?.evidence?.items?.length || 0, 'evidence item')"></span>
                     <button class="btn btn-primary btn-sm" type="button" :disabled="optimizerGenerating || !optimizerProjectId" @click="generateOptimizerArtifact()" x-text="optimizerGenerating ? 'Generating…' : 'Generate'"></button>
+                    <button class="btn btn-secondary btn-sm" type="button" :disabled="memoryDraftBusy || !optimizerProjectId" @click="draftFromProjectMemory()" x-text="memoryDraftBusy ? 'Drafting…' : 'Draft from Project Memory (Offline)'"></button>
                   </div>
                 </div>
+
+                <template x-if="memoryMachineLocal">
+                  <div class="caveat-banner machine-local-note" role="status">
+                    <span class="status-pill status-draft">machine-local (not shared)</span>
+                    <span x-text="memoryMachineLocal"></span>
+                  </div>
+                </template>
 
                 <section class="detail-section" x-show="optimizerTab === 'history'">
                   <h3 class="subsection-title">Artifact history</h3>
