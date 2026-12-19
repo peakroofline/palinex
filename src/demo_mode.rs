@@ -16,14 +16,20 @@
 //! - 2 completed 3-model `arena_runs` + 27 `arena_results` rows; the
 //!   personalized run uses complementary pass/fail patterns so the Matched
 //!   Leaderboard and Escalation Policy Simulator show real positive savings
-//! - 2 `environments` rows (`ready` and `candidate`)
+//! - 1 completed Context A/B run (2 linked `arena_runs` + 24 `arena_results`)
+//!   on the personalized suite: baseline passes 5/6 tasks and the optimized
+//!   `AGENTS.md` checklist run passes 6/6 tasks, with 2 attempts per task so
+//!   all four evaluation-integrity pills are green immediately in `--demo`
+//! - 2 `environments` rows (reconstruction-ready synthetic demo candidate and
+//!   derived candidate; both clearly marked demo/synthetic because no local
+//!   checkout exists on disk)
 //!
 //! Integration note: add `mod demo_mode;` in `src/main.rs` and call
 //! `crate::demo_mode::seed_demo_database(&mut conn)?` when demo mode is enabled.
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, NaiveDate, Utc};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
 
 use crate::adapters::ParsedEvent;
@@ -682,6 +688,22 @@ fn project_paths(project: ProjectKind) -> (&'static str, &'static str, &'static 
     }
 }
 
+/// Language-appropriate failing test output for the `FailToPassTest` scenario.
+/// The Rust `acme-api` fixture must not report a Python `AssertionError`.
+fn test_failure_output(project: ProjectKind) -> String {
+    match project {
+        ProjectKind::AcmeApi => "test_failure: thread 'client::tests::test_retry_delay_clamp' panicked at src/api/client.rs:88:5:\nassertion failed: `(left == right)`\n  left: `1500`\n right: `100`\n  expected clamped retry delay, test failed".to_string(),
+        ProjectKind::PyBilling => {
+            "test_failure: AssertionError in src/auth/jwt.py — expected valid leeway window, test failed"
+                .to_string()
+        }
+        ProjectKind::WebConsole => {
+            "test_failure: Jest test failed in src/components/ArenaTable.tsx — expected sorted arena rows"
+                .to_string()
+        }
+    }
+}
+
 type GeneratedSessionEvents = (Vec<ParsedEvent>, Vec<(i64, String, bool, String)>, i64, i64);
 
 fn generate_events_for_session(spec: &SessionSpec, today: NaiveDate) -> GeneratedSessionEvents {
@@ -748,9 +770,7 @@ fn generate_events_for_session(spec: &SessionSpec, today: NaiveDate) -> Generate
                         "Bash",
                         json!({ "command": test_cmd }).to_string(),
                         true,
-                        format!(
-                            "test_failure: AssertionError in {primary_file} — expected clamped delay, test failed"
-                        ),
+                        test_failure_output(spec.project),
                     )
                 } else if idx == 2 {
                     (
@@ -1462,6 +1482,28 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             .category
             .clone()
             .unwrap_or_else(|| instance.capability.clone());
+        // Demo task evidence is explicitly synthetic and makes no session-level
+        // prevalence claims, so it never reports "100% of sessions hit every
+        // friction category" with identical evidence refs.
+        let mut spec_value: serde_json::Value = serde_json::from_str(&task.verification_spec_json)?;
+        if let Some(spec_obj) = spec_value.as_object_mut() {
+            spec_obj.insert(
+                "why_generated".to_string(),
+                json!({
+                    "fingerprint_method": "deterministic",
+                    "suite_type": "daily_driver",
+                    "slot": idx,
+                    "seed": seed,
+                    "template_id": template_id,
+                    "capability": instance.capability,
+                    "evidence_summary": [
+                        "Seeded demo simulation data — not live inference; synthetic evidence sample."
+                    ],
+                    "demo_seeded": true
+                }),
+            );
+        }
+        let verification_spec_json = serde_json::to_string(&spec_value)?;
         tx.execute(
             "INSERT INTO benchmark_tasks (
                 benchmark_id, title, category, difficulty, origin, source_session_id,
@@ -1479,7 +1521,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
                 task.starter_code,
                 task.constraints_json,
                 task.verification_type,
-                task.verification_spec_json,
+                verification_spec_json,
                 task.reference_solution,
                 report_json.to_string(),
                 now
@@ -1493,7 +1535,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         task_rows.push(PersonalizedTaskRow {
             task_id: tx.last_insert_rowid(),
             verification_type: task.verification_type.clone(),
-            verification_spec_json: task.verification_spec_json.clone(),
+            verification_spec_json,
             reference_solution: task.reference_solution.clone(),
             mutant_output,
         });
@@ -1611,6 +1653,163 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         params![total_cost, run_id],
     )?;
 
+    // Completed Context A/B run on the personalized suite (demo seeded).
+    // Baseline (no injected context) fails one hard task on both attempts
+    // (5/6 tasks passed). The optimized run injects the AGENTS.md checklist
+    // as system context and passes all 6/6 tasks on both attempts. Two
+    // attempts per task make the run replicated, and identical run config
+    // keeps it comparable, executed, informative, and valid for quality/cost.
+    crate::benchmarks::apply_ab_migration(tx)?;
+    const AB_ATTEMPTS: i64 = 2;
+    const AB_MODEL: &str = MODELS_ARENA[1];
+    let ab_models_json = serde_json::to_string(&[AB_MODEL])?;
+    let ab_total_requests = (DEMO_TASK_COUNT as i64) * AB_ATTEMPTS;
+
+    // Pick a task whose mutant output actually fails verification while the
+    // reference solution passes, so the seeded failure is a real verifier
+    // failure and not a hard-coded status.
+    let failing_task_idx = task_rows
+        .iter()
+        .position(|row| {
+            let Ok(vspec) = serde_json::from_str::<serde_json::Value>(&row.verification_spec_json)
+            else {
+                return false;
+            };
+            let reference = row.reference_solution.as_deref().unwrap_or("");
+            let reference_passes =
+                verify(&row.verification_type, &vspec, Some(reference), reference).passed;
+            let mutant_fails = !verify(
+                &row.verification_type,
+                &vspec,
+                Some(reference),
+                &row.mutant_output,
+            )
+            .passed;
+            reference_passes && mutant_fails
+        })
+        .unwrap_or(DEMO_TASK_COUNT - 1);
+
+    tx.execute(
+        "INSERT INTO arena_runs (
+            benchmark_id, status, models_json, attempts_per_task, concurrency,
+            max_output_tokens, spend_limit_usd, total_requests, completed_requests,
+            estimated_cost_usd, started_at, finished_at, created_at
+         ) VALUES (?1, 'completed', ?2, ?3, 1, 512, 1.0, ?4, ?4, 0.0, ?5, ?5, ?5)",
+        params![
+            benchmark_id,
+            ab_models_json,
+            AB_ATTEMPTS,
+            ab_total_requests,
+            now
+        ],
+    )?;
+    let baseline_run_id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO arena_runs (
+            benchmark_id, status, models_json, attempts_per_task, concurrency,
+            max_output_tokens, spend_limit_usd, total_requests, completed_requests,
+            estimated_cost_usd, started_at, finished_at, created_at
+         ) VALUES (?1, 'completed', ?2, ?3, 1, 512, 1.0, ?4, ?4, 0.0, ?5, ?5, ?5)",
+        params![
+            benchmark_id,
+            ab_models_json,
+            AB_ATTEMPTS,
+            ab_total_requests,
+            now
+        ],
+    )?;
+    let optimized_run_id = tx.last_insert_rowid();
+
+    let mut ab_baseline_cost = 0.0f64;
+    let mut ab_optimized_cost = 0.0f64;
+    for (optimized, run_id) in [(false, baseline_run_id), (true, optimized_run_id)] {
+        for (task_idx, row) in task_rows.iter().enumerate() {
+            let passed = optimized || task_idx != failing_task_idx;
+            for attempt in 1..=AB_ATTEMPTS {
+                let response_text = if passed {
+                    row.reference_solution.clone().unwrap_or_default()
+                } else {
+                    row.mutant_output.clone()
+                };
+                let vspec: serde_json::Value = serde_json::from_str(&row.verification_spec_json)?;
+                let outcome = verify(
+                    &row.verification_type,
+                    &vspec,
+                    row.reference_solution.as_deref(),
+                    &response_text,
+                );
+                let status = if outcome.passed { "passed" } else { "failed" };
+                let verifier_output_json = serde_json::to_string(&outcome)?;
+                // The optimized run pays a small context-overhead token cost
+                // for the injected AGENTS.md checklist.
+                let input_tokens = if optimized { 1480 } else { 1210 };
+                let output_tokens = if passed { 96 } else { 74 };
+                let latency_ms = if optimized { 690 } else { 620 };
+                let cost = pricing::estimate_cost_usd(AB_MODEL, input_tokens, output_tokens, 0, 0)
+                    .cost_usd
+                    .unwrap_or(0.0);
+                if optimized {
+                    ab_optimized_cost += cost;
+                } else {
+                    ab_baseline_cost += cost;
+                }
+                tx.execute(
+                    "INSERT INTO arena_results (
+                        run_id, task_id, model, attempt, status, response_text,
+                        verifier_output_json, input_tokens, output_tokens, latency_ms,
+                        cost_usd, error_message, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
+                    params![
+                        run_id,
+                        row.task_id,
+                        AB_MODEL,
+                        attempt,
+                        status,
+                        response_text,
+                        verifier_output_json,
+                        input_tokens,
+                        output_tokens,
+                        latency_ms,
+                        cost,
+                        now
+                    ],
+                )?;
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE arena_runs SET estimated_cost_usd = ?1 WHERE id = ?2",
+        params![ab_baseline_cost, baseline_run_id],
+    )?;
+    tx.execute(
+        "UPDATE arena_runs SET estimated_cost_usd = ?1 WHERE id = ?2",
+        params![ab_optimized_cost, optimized_run_id],
+    )?;
+
+    let artifact_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM generated_artifacts WHERE artifact_type = 'agents_md' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let ab_context_preview = "Demo seeded — AGENTS.md checklist injected as system context: read src/api/client.rs before edits, run cargo test after retry or header-parsing changes, keep retry helpers pure (Ord::clamp).";
+    tx.execute(
+        "INSERT INTO arena_ab_runs (
+            benchmark_id, baseline_run_id, optimized_run_id, artifact_id,
+            artifact_title, context_preview, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            benchmark_id,
+            baseline_run_id,
+            optimized_run_id,
+            artifact_id,
+            "Demo seeded · AGENTS.md checklist (acme-api)",
+            ab_context_preview,
+            now
+        ],
+    )?;
+
     Ok(())
 }
 
@@ -1628,7 +1827,11 @@ fn seed_environments(
         .map(|s| (*s).to_string())
         .collect();
 
-    // Environment 1: `ready` (reconstructed Rust environment for acme-api)
+    // Environment 1: reconstruction-ready synthetic demo candidate for
+    // acme-api. Its checklist is complete at the metadata level, but the
+    // synthetic `/demo/acme-api` checkout does not exist on disk, so it must
+    // not claim `ready` status: pre-flight execution fails with a missing
+    // repository path in demo mode.
     let acme_started = ts_at(today, 2, 9, 0, 0);
     let acme_ended = ts_at(today, 2, 9, 38, 0);
     let acme_checklist =
@@ -1644,7 +1847,7 @@ fn seed_environments(
             "repository_available",
             "Repository available",
             ChecklistStatus::Available,
-            "Synthetic git repository metadata registered at /demo/acme-api.",
+            "Synthetic demo metadata only: no local git checkout exists at /demo/acme-api, so pre-flight execution is unavailable in demo mode.",
             vec!["/demo/acme-api".to_string()],
         ),
         ChecklistItem::new(
@@ -1679,7 +1882,7 @@ fn seed_environments(
             "independent_verifier",
             "Independent verifier",
             ChecklistStatus::Partial,
-            "Verification command is configured (cargo test); ready for isolated runner execution.",
+            "Verification command is configured (cargo test); synthetic demo workspace has no local checkout, so isolated execution is unavailable in demo mode.",
             vec!["cargo test".to_string()],
         ),
     ];
@@ -1724,7 +1927,7 @@ fn seed_environments(
             language, verify_cmd, base_commit, readiness_json, spec_json,
             verifier_path, checklist_json, status, docker_available,
             created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Rust', 'cargo test', ?7, ?8, ?9, NULL, ?10, 'ready', 0, ?11, ?11)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Rust', 'cargo test', ?7, ?8, ?9, NULL, ?10, 'candidate', 0, ?11, ?11)",
         params![
             acme_task_id,
             acme_id,
@@ -2154,7 +2357,7 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
     // 7. Personalized parametric benchmark + matched 3-model Arena run
     seed_personalized_benchmark(&tx, &now)?;
 
-    // 8. 2 environments (`ready` and `candidate`)
+    // 8. 2 environments (reconstruction-ready synthetic candidate and derived candidate)
     seed_environments(&tx, acme_id, py_id, acme_task_id, py_task_id, today, &now)?;
 
     tx.commit()?;
@@ -2167,6 +2370,7 @@ mod tests {
     use crate::benchmarks::leaderboard::{
         get_leaderboard_with_mode, LEADERBOARD_MODE_EXPLORATORY, LEADERBOARD_MODE_MATCHED,
     };
+    use crate::benchmarks::runner::{get_ab_run_detail, list_ab_runs};
     use crate::date_range::DateRange;
     use crate::environments::discovery::{list_environments, summarize_inventory};
     use crate::insights::{get_insights, InsightFilter};
@@ -2211,9 +2415,41 @@ mod tests {
         assert_eq!(count_rows(&conn, "generated_artifacts"), 1);
         assert_eq!(count_rows(&conn, "benchmarks"), 3);
         assert_eq!(count_rows(&conn, "benchmark_tasks"), 11);
-        assert_eq!(count_rows(&conn, "arena_runs"), 2);
-        assert_eq!(count_rows(&conn, "arena_results"), 27);
+        assert_eq!(count_rows(&conn, "arena_runs"), 4);
+        assert_eq!(count_rows(&conn, "arena_results"), 51);
+        assert_eq!(count_rows(&conn, "arena_ab_runs"), 1);
         assert_eq!(count_rows(&conn, "environments"), 2);
+
+        // The seeded Context A/B run must be listed, completed, and show a
+        // positive optimized-vs-baseline pass-rate delta with every
+        // evaluation-integrity pill green.
+        let ab_summaries = list_ab_runs(&conn).expect("list_ab_runs");
+        assert!(
+            !ab_summaries.is_empty(),
+            "demo mode must seed at least 1 Context A/B run"
+        );
+        let ab = &ab_summaries[0];
+        assert_eq!(ab.status, "completed");
+        assert!(ab.optimized_pass_rate > ab.baseline_pass_rate);
+        assert!(
+            ab.context_preview
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Demo seeded"),
+            "context preview must be clearly labeled as demo seeded"
+        );
+        let ab_detail = get_ab_run_detail(&conn, ab.id)
+            .expect("ab run detail")
+            .expect("seeded ab run must have a detail row");
+        assert!(ab_detail.integrity.executed);
+        assert!(ab_detail.integrity.comparable);
+        assert!(ab_detail.integrity.informative);
+        assert!(ab_detail.integrity.replicated);
+        assert!(ab_detail.integrity.quality_comparison_valid);
+        assert!(ab_detail.integrity.cost_comparison_valid);
+        assert_eq!(ab_detail.matched_evaluated_tasks, 6);
+        assert_eq!(ab_detail.baseline_run.attempts_per_task, 2);
+        assert_eq!(ab_detail.optimized_run.attempts_per_task, 2);
 
         // Verify idempotency on second call.
         let events_before = count_rows(&conn, "events");
@@ -2225,8 +2461,9 @@ mod tests {
         assert_eq!(count_rows(&conn, "generated_artifacts"), 1);
         assert_eq!(count_rows(&conn, "benchmarks"), 3);
         assert_eq!(count_rows(&conn, "benchmark_tasks"), 11);
-        assert_eq!(count_rows(&conn, "arena_runs"), 2);
-        assert_eq!(count_rows(&conn, "arena_results"), 27);
+        assert_eq!(count_rows(&conn, "arena_runs"), 4);
+        assert_eq!(count_rows(&conn, "arena_results"), 51);
+        assert_eq!(count_rows(&conn, "arena_ab_runs"), 1);
         assert_eq!(count_rows(&conn, "environments"), 2);
 
         // Verify Simpson's paradox is surfaced in insights.

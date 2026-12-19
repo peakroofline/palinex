@@ -199,13 +199,163 @@ fn display_command(cmd: &str) -> String {
 }
 
 fn strip_shell_redirect_tail(segment: &str) -> &str {
-    let mut best = segment.trim();
-    for marker in [" 2>&1", " | ", " > ", " >> "] {
-        if let Some(idx) = best.find(marker) {
-            best = best[..idx].trim();
+    let bytes = segment.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
         }
+        if b == b'\\' && quote == Some(b'"') {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'|' || b == b'>' || b == b'<' {
+            let mut cut = i;
+            if (b == b'>' || b == b'<')
+                && i > 0
+                && matches!(bytes[i - 1], b'0' | b'1' | b'2' | b'*')
+            {
+                let before = i - 1;
+                if before == 0 || bytes[before - 1].is_ascii_whitespace() {
+                    cut = before;
+                }
+            }
+            return segment[..cut].trim_end();
+        }
+        i += 1;
     }
-    best
+    segment.trim()
+}
+
+fn is_env_assignment_token(token: &str) -> bool {
+    let Some((key, _value)) = token.split_once('=') else {
+        return false;
+    };
+    let key = key.strip_prefix("$env:").unwrap_or(key);
+    if key.is_empty() || key.starts_with('-') || key.contains('/') || key.contains('\\') {
+        return false;
+    }
+    key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn strip_leading_shell_wrappers(mut segment: &str) -> &str {
+    loop {
+        let trimmed = segment.trim_start();
+        if trimmed.is_empty() {
+            return trimmed;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("").trim_start();
+        let first_lower = first.to_ascii_lowercase();
+        if first_lower == "time" {
+            if rest.is_empty() {
+                return "";
+            }
+            segment = rest;
+            continue;
+        }
+        if first_lower == "timeout" {
+            if rest.is_empty() {
+                return "";
+            }
+            let mut duration_parts = rest.splitn(2, char::is_whitespace);
+            let _duration = duration_parts.next().unwrap_or("");
+            let after = duration_parts.next().unwrap_or("").trim_start();
+            if after.is_empty() {
+                return "";
+            }
+            segment = after;
+            continue;
+        }
+        if is_env_assignment_token(first) {
+            if rest.is_empty() {
+                return "";
+            }
+            segment = rest;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn has_unclosed_subshell(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth: i32 = 0;
+    let mut backticks: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && quote == Some(b'"') {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if quote == Some(b'\'') {
+            if b == b'\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if quote == Some(b'"') && b == b'"' {
+            quote = None;
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && (b == b'\'' || b == b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            backticks += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if b == b'(' && depth > 0 {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' && depth > 0 {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    depth > 0 || backticks % 2 != 0
 }
 
 fn looks_like_test_invocation(seg: &str) -> bool {
@@ -216,10 +366,23 @@ fn looks_like_test_invocation(seg: &str) -> bool {
         || lower.starts_with("wc ")
         || lower.starts_with("echo ")
         || lower.starts_with("git ")
+        || lower.starts_with("mkdir ")
+        || lower.starts_with("sed ")
+        || lower.starts_with("grep ")
+        || lower.starts_with("cat ")
+        || lower.starts_with("ls ")
+        || lower.starts_with("robocopy ")
+        || lower.starts_with("taskkill ")
         || lower.starts_with("ruff format")
         || lower.contains(".pytest_cache")
+        || has_unclosed_subshell(&lower)
     {
         return false;
+    }
+    if let Some(first) = lower.split_whitespace().next() {
+        if is_env_assignment_token(first) || first.starts_with("s=") {
+            return false;
+        }
     }
     [
         "pytest",
@@ -258,13 +421,22 @@ pub(crate) fn extract_clean_test_command(cmd: &str) -> Option<String> {
     let mut candidate: Option<String> = None;
     for part in cmd
         .split("&&")
+        .flat_map(|p| p.split("||"))
         .flat_map(|p| p.split(';'))
         .flat_map(|p| p.lines())
     {
-        let cleaned = strip_shell_redirect_tail(part);
+        let trimmed = part.trim();
+        if trimmed.is_empty() || has_unclosed_subshell(trimmed) {
+            continue;
+        }
+        let without_tail = strip_shell_redirect_tail(trimmed);
+        let cleaned = strip_leading_shell_wrappers(without_tail).trim();
+        if cleaned.is_empty() || has_unclosed_subshell(cleaned) {
+            continue;
+        }
         if looks_like_test_invocation(cleaned) {
             let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.chars().count() <= 180 {
+            if collapsed.chars().count() <= 180 && !collapsed.contains('\0') {
                 candidate = Some(collapsed);
                 break;
             }
@@ -328,6 +500,82 @@ fn looks_like_human_objective(content: &str) -> bool {
     }
     let alnum = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
     alnum >= 6
+}
+
+fn detect_language_for_candidate(
+    repo_path: Option<&Path>,
+    project_language: Option<&str>,
+    project_manifests: &[String],
+    edited_files: &[String],
+    test_commands: &[String],
+) -> Option<String> {
+    let repo_exists = repo_path.filter(|p| p.exists());
+    if let Some(repo) = repo_exists {
+        if repo.join("Cargo.toml").is_file() {
+            return Some("Rust".to_string());
+        }
+    }
+    let manifest_matches = |names: &[&str]| {
+        names.iter().any(|name| {
+            project_manifests
+                .iter()
+                .any(|m| m.trim().eq_ignore_ascii_case(name))
+        })
+    };
+    let edited_has_cargo = edited_files.iter().any(|f| {
+        f.replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .map(|name| name.eq_ignore_ascii_case("Cargo.toml"))
+            .unwrap_or(false)
+    });
+    let cargo_test_command = test_commands.iter().any(|cmd| {
+        let lower = cmd.to_ascii_lowercase();
+        lower.contains("cargo test") || lower.contains("cargo nextest")
+    });
+    if manifest_matches(&["Cargo.toml"]) || edited_has_cargo || cargo_test_command {
+        return Some("Rust".to_string());
+    }
+    if let Some(repo) = repo_exists {
+        let checks = [
+            ("tsconfig.json", "TypeScript/JavaScript"),
+            ("package.json", "TypeScript/JavaScript"),
+            ("pyproject.toml", "Python"),
+            ("requirements.txt", "Python"),
+            ("setup.py", "Python"),
+            ("setup.cfg", "Python"),
+            ("go.mod", "Go"),
+        ];
+        for (file, lang) in checks {
+            if repo.join(file).is_file() {
+                return Some(lang.to_string());
+            }
+        }
+    }
+    if manifest_matches(&["tsconfig.json", "package.json"]) {
+        return Some("TypeScript/JavaScript".to_string());
+    }
+    if manifest_matches(&[
+        "pyproject.toml",
+        "requirements.txt",
+        "setup.py",
+        "setup.cfg",
+    ]) {
+        return Some("Python".to_string());
+    }
+    if manifest_matches(&["go.mod"]) {
+        return Some("Go".to_string());
+    }
+    if project_language
+        .map(|l| l.trim().eq_ignore_ascii_case("python"))
+        .unwrap_or(false)
+        && edited_files
+            .iter()
+            .any(|f| f.to_ascii_lowercase().ends_with(".rs"))
+    {
+        return Some("Rust".to_string());
+    }
+    detect_language(repo_path, project_language, edited_files)
 }
 
 fn short_session_id(session_id: &str) -> String {
@@ -622,12 +870,14 @@ pub fn discover_candidates_from_snapshot(
             .map(|p| p.join(".git").exists())
             .unwrap_or(false);
         let repo_exists = repo_path_ref.map(|p| p.exists()).unwrap_or(false);
-        let language = detect_language(
+        let project_manifests = project.map(|p| p.manifests.clone()).unwrap_or_default();
+        let language = detect_language_for_candidate(
             repo_path_ref,
             project.and_then(|p| p.primary_language.as_deref()),
+            &project_manifests,
             &activity.edited_files,
+            &activity.test_commands,
         );
-        let project_manifests = project.map(|p| p.manifests.clone()).unwrap_or_default();
         let verify_cmd = activity
             .test_command_counts
             .values()
@@ -1353,5 +1603,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(verify.as_deref(), Some("cargo test --all-features"));
+    }
+
+    #[test]
+    fn sanitizes_test_commands_and_prefers_rust_manifests() {
+        assert_eq!(
+            extract_clean_test_command("time cargo test 2>$null").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            extract_clean_test_command("timeout 30 cargo test 2>&1 | Select-Object -Last 20")
+                .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            extract_clean_test_command("ENV=val pytest -q | tail -5").as_deref(),
+            Some("pytest -q")
+        );
+        assert!(extract_clean_test_command("pytest $(cat /tmp/fail_files.txt").is_none());
+        assert!(extract_clean_test_command("S=/c/Users/me/project").is_none());
+
+        let dir = temp_dir("lang");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("pyproject.toml"), "[project]\nname=\"fixture\"\n").unwrap();
+        let lang = detect_language_for_candidate(
+            Some(&dir),
+            Some("Python"),
+            &["pyproject.toml".to_string()],
+            &[],
+            &[],
+        );
+        assert_eq!(lang.as_deref(), Some("Rust"));
+        let lang2 = detect_language_for_candidate(
+            None,
+            Some("Python"),
+            &[],
+            &[],
+            &["cargo test".to_string()],
+        );
+        assert_eq!(lang2.as_deref(), Some("Rust"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

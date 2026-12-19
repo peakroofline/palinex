@@ -502,11 +502,11 @@ fn caps_for(budget: HandoffBudget) -> BudgetCaps {
         HandoffBudget::Compact => BudgetCaps {
             max_tokens: budget.max_tokens(),
             max_chars: budget.max_chars(),
-            objective_chars: 90,
-            state_chars: 70,
-            item_chars: 60,
-            command_chars: 50,
-            path_chars: 60,
+            objective_chars: 160,
+            state_chars: 150,
+            item_chars: 140,
+            command_chars: 140,
+            path_chars: 140,
             changes: 2,
             files: 2,
             decisions: 1,
@@ -514,7 +514,7 @@ fn caps_for(budget: HandoffBudget) -> BudgetCaps {
             verification: 1,
             failures: 1,
             outstanding: 1,
-            suggested_chars: 70,
+            suggested_chars: 150,
             evidence_refs: 6,
             stale_warnings: 1,
             recent_changes: 0,
@@ -522,11 +522,11 @@ fn caps_for(budget: HandoffBudget) -> BudgetCaps {
         HandoffBudget::Standard => BudgetCaps {
             max_tokens: budget.max_tokens(),
             max_chars: budget.max_chars(),
-            objective_chars: 220,
-            state_chars: 160,
-            item_chars: 90,
-            command_chars: 75,
-            path_chars: 75,
+            objective_chars: 280,
+            state_chars: 260,
+            item_chars: 240,
+            command_chars: 240,
+            path_chars: 240,
             changes: 4,
             files: 4,
             decisions: 3,
@@ -534,7 +534,7 @@ fn caps_for(budget: HandoffBudget) -> BudgetCaps {
             verification: 2,
             failures: 2,
             outstanding: 2,
-            suggested_chars: 160,
+            suggested_chars: 260,
             evidence_refs: 8,
             stale_warnings: 2,
             recent_changes: 0,
@@ -542,11 +542,11 @@ fn caps_for(budget: HandoffBudget) -> BudgetCaps {
         HandoffBudget::Detailed => BudgetCaps {
             max_tokens: budget.max_tokens(),
             max_chars: budget.max_chars(),
-            objective_chars: 420,
-            state_chars: 320,
-            item_chars: 130,
-            command_chars: 110,
-            path_chars: 110,
+            objective_chars: 480,
+            state_chars: 420,
+            item_chars: 340,
+            command_chars: 320,
+            path_chars: 320,
             changes: 6,
             files: 6,
             decisions: 5,
@@ -554,7 +554,7 @@ fn caps_for(budget: HandoffBudget) -> BudgetCaps {
             verification: 4,
             failures: 4,
             outstanding: 4,
-            suggested_chars: 260,
+            suggested_chars: 420,
             evidence_refs: 20,
             stale_warnings: 4,
             recent_changes: 5,
@@ -616,15 +616,446 @@ fn update_max_ts(target: &mut Option<String>, candidate: Option<&str>) {
     }
 }
 
+/// Truncate a prose string to `max_chars` characters. When truncation is
+/// needed the cut always lands on the last whitespace boundary before the
+/// limit (never inside a word) and `...` is appended. Text without any
+/// whitespace before the limit (a single long token) is cut at the limit.
 fn truncate_chars(text: &str, max_chars: usize) -> String {
+    const ELLIPSIS: &str = "...";
+    let ellipsis_len = ELLIPSIS.chars().count();
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
-    text.chars().take(max_chars).collect()
+    if max_chars <= ellipsis_len {
+        return text.chars().take(max_chars).collect();
+    }
+    let head: String = text.chars().take(max_chars - ellipsis_len).collect();
+    let head = match head.rfind(char::is_whitespace) {
+        Some(idx) => {
+            let candidate = head[..idx].trim_end();
+            if candidate.is_empty() {
+                head
+            } else {
+                candidate.to_string()
+            }
+        }
+        None => head,
+    };
+    let mut out = head;
+    out.push_str(ELLIPSIS);
+    out
+}
+
+/// Truncate a file path to `max_chars` characters, cutting at the last path
+/// component boundary so a file name is never chopped mid-name. `...` is
+/// appended after the cut.
+fn truncate_path(path: &str, max_chars: usize) -> String {
+    const ELLIPSIS: &str = "...";
+    let ellipsis_len = ELLIPSIS.chars().count();
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    if max_chars <= ellipsis_len {
+        return path.chars().take(max_chars).collect();
+    }
+    let head: String = path.chars().take(max_chars - ellipsis_len).collect();
+    let cut = match head.rfind(['/', '\\']) {
+        Some(idx) if idx > 0 => idx,
+        _ => head.chars().count(),
+    };
+    let mut out: String = head.chars().take(cut).collect();
+    out.push_str(ELLIPSIS);
+    out
 }
 
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_html_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Remove a paired wrapper block such as `<system-reminder>...</system-reminder>`
+/// case-insensitively. An unclosed block is dropped through its opening tag.
+fn strip_tag_block_ci(input: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find(open_prefix) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let lower_after = &lower[start..];
+        let Some(gt_rel) = lower_after.find('>') else {
+            break;
+        };
+        let content_start = start + gt_rel + 1;
+        let search_lower = rest[content_start..].to_ascii_lowercase();
+        if let Some(close_rel) = search_lower.find(close_tag) {
+            let end = content_start + close_rel + close_tag.len();
+            rest = &rest[end..];
+        } else {
+            rest = &rest[content_start..];
+        }
+    }
+    out
+}
+
+fn strip_prompt_file_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        if text.as_bytes()[i] == b'<' {
+            let rest_lower = text[i..].to_ascii_lowercase();
+            let is_close = rest_lower.starts_with("</file>") || rest_lower.starts_with("</file ");
+            let is_open = rest_lower.starts_with("<file ")
+                || rest_lower.starts_with("<file>")
+                || rest_lower.starts_with("<file\t")
+                || rest_lower.starts_with("<file\n");
+            if is_close || is_open {
+                if let Some(rel_end) = rest_lower.find('>') {
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or_default();
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strip prompt wrapper markup and decode common HTML entities from
+/// user-derived objective text before it is displayed or redacted.
+fn clean_user_text(raw: &str) -> String {
+    let without_reminders = strip_tag_block_ci(raw, "<system-reminder", "</system-reminder>");
+    let without_env = strip_tag_block_ci(
+        &without_reminders,
+        "<environment_context",
+        "</environment_context>",
+    );
+    let without_file_tags = strip_prompt_file_tags(&without_env);
+    collapse_whitespace(&decode_html_entities(&without_file_tags))
+}
+
+fn is_trivial_meta_directive(text: &str) -> bool {
+    let normalized = collapse_whitespace(text)
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ':' | ';'))
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized.starts_with("reply with exactly")
+        || normalized.starts_with("respond with exactly")
+        || normalized.starts_with("answer with exactly")
+        || normalized.starts_with("output with exactly")
+    {
+        return true;
+    }
+    if normalized.starts_with("okay do the checks")
+        || normalized.starts_with("ok do the checks")
+        || normalized == "do the checks"
+    {
+        return true;
+    }
+    if matches!(
+        normalized.as_str(),
+        "do not commit"
+            | "don't commit"
+            | "do not commit or push"
+            | "don't commit or push"
+            | "do not push"
+            | "don't push"
+            | "just analyze"
+            | "just analyse"
+            | "just analyze this"
+            | "just analyze the code"
+            | "only analyze"
+            | "only analyse"
+    ) {
+        return true;
+    }
+    (normalized.starts_with("just analyze") || normalized.starts_with("just analyse"))
+        && normalized.chars().count() <= 40
+}
+
+/// Tool errors sometimes arrive as JSON envelopes such as
+/// `{"message":"Could not find oldString","type":"tool.execution"}`. Show
+/// only the human-readable `message` field.
+fn clean_tool_error_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(message) = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return message.to_string();
+            }
+            if let Some(message) = value
+                .get("error")
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return message.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
+    let mut normalized = raw.trim().replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+    }
+    let root_norm = root_path.trim().replace('\\', "/");
+    let root_norm = root_norm.strip_prefix("//?/").unwrap_or(&root_norm);
+    let root_trim = root_norm.trim_end_matches('/');
+    if root_trim.is_empty() {
+        return normalized.trim_start_matches("./").to_string();
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let root_lower = root_trim.to_ascii_lowercase();
+    if lower == root_lower {
+        return ".".to_string();
+    }
+    let prefix = format!("{root_lower}/");
+    if lower.starts_with(&prefix) {
+        let rel: String = normalized
+            .chars()
+            .skip(root_trim.chars().count() + 1)
+            .collect();
+        return rel.trim_start_matches("./").to_string();
+    }
+    normalized.trim_start_matches("./").to_string()
+}
+
+/// Rewrite absolute paths under `root_path` (either slash style) to readable
+/// repo-relative paths with `/` separators while preserving surrounding text.
+fn normalize_repo_paths_in_text(text: &str, root_path: &str) -> String {
+    let root_norm = root_path.trim().replace('\\', "/");
+    let root_norm = root_norm.strip_prefix("//?/").unwrap_or(&root_norm);
+    let root_trim = root_norm.trim_end_matches('/');
+    if root_trim.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let root_slash = root_trim.to_ascii_lowercase();
+    let root_backslash = root_slash.replace('/', "\\");
+    let lower = text.to_ascii_lowercase();
+    let root_len = root_trim.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest_lower = &lower[i..];
+        let matched = if rest_lower.starts_with(&root_slash) {
+            true
+        } else {
+            rest_lower.starts_with(&root_backslash)
+        };
+        if matched {
+            let after = i + root_len;
+            let prev_ok = i == 0 || {
+                let prev = text[..i].chars().next_back().unwrap_or(' ');
+                !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '.'))
+            };
+            let next_char = text[after..].chars().next();
+            let after_ok = match next_char {
+                None => true,
+                Some(c) => {
+                    c == '/'
+                        || c == '\\'
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | ':' | '.'
+                        )
+                }
+            };
+            if prev_ok && after_ok {
+                let mut cursor = after;
+                if text[cursor..].starts_with('/') || text[cursor..].starts_with('\\') {
+                    cursor += 1;
+                }
+                let token_start = cursor;
+                while cursor < text.len() {
+                    let c = text[cursor..].chars().next().unwrap_or(' ');
+                    if c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | '`' | '<' | '>' | '|' | ';' | ',' | ')' | ']' | '}'
+                        )
+                    {
+                        break;
+                    }
+                    cursor += c.len_utf8();
+                }
+                let token = text[token_start..cursor].replace('\\', "/");
+                if token.is_empty() {
+                    out.push('.');
+                } else {
+                    out.push_str(&token);
+                }
+                i = cursor;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or_default();
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn path_placeholder(index: usize) -> String {
+    format!("\u{E000}PALINEXPATH{index}\u{E001}")
+}
+
+/// Mask local absolute paths and git remotes so the generic redactor does not
+/// rewrite or mangle them. Secrets, emails and credentials are left in place
+/// for the redactor to handle.
+fn mask_local_paths(text: &str) -> (String, Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut originals: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let unix_prefixes = [
+        "/users/",
+        "/home/",
+        "/root/",
+        "/var/",
+        "/tmp/",
+        "/opt/",
+        "/etc/",
+        "/mnt/",
+        "/private/",
+        "/volumes/",
+        "/workspace/",
+        "/srv/",
+    ];
+    let is_delimiter = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '<' | '>' | '|' | ';' | ',' | ')' | ']' | '}'
+            )
+    };
+    while i < text.len() {
+        let b = bytes[i];
+        let prev = text[..i].chars().next_back().unwrap_or(' ');
+        let boundary = i == 0 || !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '.'));
+        let mut_end = |start: usize, include_extra: bool| -> usize {
+            let mut end = start;
+            while end < text.len() {
+                let c = text[end..].chars().next().unwrap_or(' ');
+                if is_delimiter(c) || (include_extra && matches!(c, '(' | '[')) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            end
+        };
+        let mut matched_len: Option<usize> = None;
+        if boundary
+            && b.is_ascii_alphabetic()
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            let end = mut_end(i + 3, false);
+            matched_len = Some(end - i);
+        } else if boundary && b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+            let end = mut_end(i + 2, false);
+            if end > i + 4 {
+                matched_len = Some(end - i);
+            }
+        } else if boundary
+            && b == b'~'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] == b'/' || bytes[i + 1] == b'\\')
+        {
+            let end = mut_end(i + 2, false);
+            matched_len = Some(end - i);
+        } else if boundary && b == b'/' {
+            let rest_lower = &lower[i..];
+            if unix_prefixes.iter().any(|p| rest_lower.starts_with(p)) {
+                let end = mut_end(i + 1, false);
+                matched_len = Some(end - i);
+            }
+        } else if boundary && lower[i..].starts_with("git@") {
+            let end = mut_end(i + 4, true);
+            if end > i + 4 {
+                matched_len = Some(end - i);
+            }
+        }
+        if let Some(len) = matched_len {
+            let original = text[i..i + len].to_string();
+            let index = originals.len();
+            out.push_str(&path_placeholder(index));
+            originals.push(original);
+            i += len;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or_default();
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, originals)
+}
+
+/// Local-safe redaction for offline status, resume, intelligence, diagnostics
+/// and handoff views. Secrets, API keys, tokens, credentials and emails remain
+/// strictly redacted, while local paths under the project root are rewritten
+/// to readable repo-relative paths and other local paths stay readable.
+struct LocalRedactor {
+    inner: Redactor,
+    root_path: String,
+}
+
+impl LocalRedactor {
+    fn new(root_path: &str) -> Self {
+        let policy = RedactionPolicy {
+            sensitive_terms: Vec::new(),
+            redact_all_urls: true,
+            allow_high_risk_submission: false,
+        };
+        Self {
+            inner: Redactor::new(policy),
+            root_path: root_path.to_string(),
+        }
+    }
+
+    fn redact(&mut self, text: &str) -> String {
+        let normalized = normalize_repo_paths_in_text(text, &self.root_path);
+        let (masked, originals) = mask_local_paths(&normalized);
+        let mut redacted = self.inner.redact(&masked);
+        for (index, original) in originals.into_iter().enumerate() {
+            redacted = redacted.replace(&path_placeholder(index), &original);
+        }
+        redacted
+    }
 }
 
 fn push_unique(vec: &mut Vec<String>, value: String) {
@@ -818,25 +1249,7 @@ fn extract_file_path(content: &str, project_root: &str) -> Option<(String, Strin
         }
         first_line.to_string()
     };
-    let normalized = raw.trim().replace('\\', "/");
-    let root_norm = project_root.trim().replace('\\', "/");
-    let root_trim = root_norm.trim_end_matches('/');
-    let display = if !root_trim.is_empty() {
-        let lower = normalized.to_ascii_lowercase();
-        let root_lower = root_trim.to_ascii_lowercase();
-        if lower == root_lower {
-            ".".to_string()
-        } else if lower.starts_with(&(root_lower + "/")) {
-            normalized
-                .chars()
-                .skip(root_trim.chars().count() + 1)
-                .collect()
-        } else {
-            normalized.trim_start_matches("./").to_string()
-        }
-    } else {
-        normalized.trim_start_matches("./").to_string()
-    };
+    let display = to_repo_relative_path(&raw, project_root);
     if display.is_empty() || display == "." {
         return None;
     }
@@ -960,6 +1373,315 @@ fn is_verification_command(cmd: &str) -> bool {
         "just test",
     ];
     needles.iter().any(|n| lower.contains(n))
+}
+
+fn shell_segments(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = cmd.chars().peekable();
+    let flush = |current: &mut String, out: &mut Vec<String>| {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+        current.clear();
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ';' | '\n' => flush(&mut current, &mut out),
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    flush(&mut current, &mut out);
+                } else {
+                    current.push(c);
+                }
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                flush(&mut current, &mut out);
+            }
+            _ => current.push(c),
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+fn strip_shell_wrappers(segment: &str) -> String {
+    let mut s = segment.trim().trim_start_matches('(').trim().to_string();
+    loop {
+        let trimmed = s.trim().to_string();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("").trim_start();
+        let first_lower = first.to_ascii_lowercase();
+        if first_lower == "time" {
+            if rest.is_empty() {
+                return String::new();
+            }
+            s = rest.to_string();
+            continue;
+        }
+        if first_lower == "timeout" {
+            if rest.is_empty() {
+                return String::new();
+            }
+            let mut p2 = rest.splitn(2, char::is_whitespace);
+            let _duration = p2.next().unwrap_or("");
+            let after = p2.next().unwrap_or("").trim_start();
+            if after.is_empty() {
+                return String::new();
+            }
+            s = after.to_string();
+            continue;
+        }
+        if matches!(first_lower.as_str(), "sudo" | "env" | "command") {
+            if rest.is_empty() {
+                return String::new();
+            }
+            s = rest.to_string();
+            continue;
+        }
+        if let Some((key, _)) = first.split_once('=') {
+            let key_clean = key.strip_prefix("$env:").unwrap_or(key);
+            if !key_clean.is_empty()
+                && !key_clean.starts_with('-')
+                && key_clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                if rest.is_empty() {
+                    return String::new();
+                }
+                s = rest.to_string();
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+fn executable_name(cleaned: &str) -> String {
+    let first = cleaned
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == '"' || c == '\'');
+    let lower = first.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    base.trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat")
+        .to_string()
+}
+
+fn is_disallowed_shell_executable(exe: &str) -> bool {
+    matches!(
+        exe,
+        "mkdir"
+            | "md"
+            | "mklink"
+            | "sed"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "ripgrep"
+            | "cat"
+            | "type"
+            | "more"
+            | "less"
+            | "robocopy"
+            | "xcopy"
+            | "copy"
+            | "cp"
+            | "mv"
+            | "move"
+            | "rm"
+            | "del"
+            | "erase"
+            | "rmdir"
+            | "rd"
+            | "taskkill"
+            | "kill"
+            | "pkill"
+            | "echo"
+            | "printf"
+            | "ls"
+            | "dir"
+            | "find"
+            | "findstr"
+            | "touch"
+            | "chmod"
+            | "chown"
+            | "tee"
+            | "out-file"
+            | "set-content"
+            | "add-content"
+            | "clear-content"
+            | "write-output"
+            | "write-host"
+            | "get-childitem"
+            | "gci"
+            | "select-string"
+            | "sls"
+            | "awk"
+            | "curl"
+            | "wget"
+            | "tar"
+            | "unzip"
+            | "zip"
+            | "7z"
+    )
+}
+
+fn is_verification_invocation_segment(cleaned: &str) -> bool {
+    let lower = cleaned.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let exe = executable_name(cleaned);
+    let rest = if tokens.len() > 1 {
+        &tokens[1..]
+    } else {
+        &tokens[0..0]
+    };
+    match exe.as_str() {
+        "cargo" => rest.iter().any(|t| {
+            matches!(
+                *t,
+                "test" | "nextest" | "check" | "clippy" | "build" | "fmt"
+            )
+        }),
+        "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "ctest"
+        | "tox" | "nox" | "mypy" | "eslint" | "tsc" | "unittest" | "ruff" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let cmd = rest
+                .iter()
+                .find(|t| !t.starts_with('-'))
+                .copied()
+                .unwrap_or("");
+            if cmd == "run" || cmd == "exec" {
+                let sub = rest
+                    .iter()
+                    .position(|t| *t == "run" || *t == "exec")
+                    .and_then(|idx| rest.get(idx + 1).copied())
+                    .unwrap_or("");
+                matches!(sub, "test" | "build" | "lint" | "typecheck" | "type-check")
+                    || sub.starts_with("test:")
+                    || sub.starts_with("lint:")
+                    || sub.starts_with("build:")
+            } else {
+                matches!(
+                    cmd,
+                    "test" | "t" | "build" | "lint" | "typecheck" | "type-check"
+                ) || cmd.starts_with("test:")
+                    || cmd.starts_with("lint:")
+                    || cmd.starts_with("build:")
+            }
+        }
+        "npx" | "bunx" => {
+            let cmd = rest
+                .iter()
+                .find(|t| !t.starts_with('-'))
+                .copied()
+                .unwrap_or("");
+            matches!(
+                cmd,
+                "jest"
+                    | "vitest"
+                    | "tsc"
+                    | "eslint"
+                    | "mocha"
+                    | "playwright"
+                    | "cypress"
+                    | "nextest"
+            )
+        }
+        "python" | "python3" | "py" => {
+            rest.windows(2).any(|w| {
+                w[0] == "-m" && matches!(w[1], "pytest" | "unittest" | "mypy" | "ruff" | "py.test")
+            }) || rest
+                .iter()
+                .any(|t| t.ends_with("pytest") || t.ends_with("manage.py"))
+        }
+        "go" => rest
+            .first()
+            .map(|t| matches!(*t, "test" | "build" | "vet"))
+            .unwrap_or(false),
+        "mvn" | "mvnw" => rest
+            .iter()
+            .any(|t| matches!(*t, "test" | "verify" | "package" | "compile")),
+        "gradle" | "gradlew" => rest
+            .iter()
+            .any(|t| matches!(*t, "test" | "build" | "check")),
+        "dotnet" => rest
+            .first()
+            .map(|t| matches!(*t, "test" | "build"))
+            .unwrap_or(false),
+        "make" | "just" => rest
+            .iter()
+            .any(|t| matches!(*t, "test" | "check" | "build" | "verify")),
+        "cmake" => rest
+            .iter()
+            .any(|t| *t == "--build" || matches!(*t, "test" | "build")),
+        "playwright" => rest.first() == Some(&"test"),
+        "cypress" => rest.first() == Some(&"run"),
+        _ => false,
+    }
+}
+
+fn is_verification_friction_command(cmd: &str) -> bool {
+    let mut has_verification = false;
+    for raw_segment in shell_segments(cmd) {
+        let cleaned = strip_shell_wrappers(&raw_segment);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let exe = executable_name(&cleaned);
+        if exe.is_empty() {
+            continue;
+        }
+        if matches!(
+            exe.as_str(),
+            "cd" | "pushd" | "popd" | "set-location" | "chdir"
+        ) {
+            continue;
+        }
+        if is_disallowed_shell_executable(&exe) {
+            return false;
+        }
+        if is_verification_invocation_segment(&cleaned) {
+            has_verification = true;
+            continue;
+        }
+        if has_verification
+            && matches!(
+                exe.as_str(),
+                "tail"
+                    | "head"
+                    | "wc"
+                    | "sort"
+                    | "uniq"
+                    | "cut"
+                    | "tr"
+                    | "select-object"
+                    | "format-table"
+                    | "measure-object"
+            )
+        {
+            continue;
+        }
+        return false;
+    }
+    has_verification
 }
 
 fn classify_error_signature(content: &str) -> String {
@@ -1562,9 +2284,11 @@ fn session_objective_text(
         if ev.role != "user" || ev.event_type != "message" {
             continue;
         }
-        if ev.content.trim().is_empty()
-            || is_control_text(&ev.content)
-            || is_non_human_message(&ev.content)
+        let cleaned = clean_user_text(&ev.content);
+        if cleaned.is_empty()
+            || is_control_text(&cleaned)
+            || is_non_human_message(&cleaned)
+            || is_trivial_meta_directive(&cleaned)
         {
             continue;
         }
@@ -1576,7 +2300,7 @@ fn session_objective_text(
                 continue;
             }
         }
-        let text = collapse_whitespace(&ev.content);
+        let text = collapse_whitespace(&cleaned);
         if text.chars().count() >= 3 {
             objective = Some(truncate_chars(&text, 160));
         }
@@ -1586,7 +2310,8 @@ fn session_objective_text(
             session
                 .title
                 .as_deref()
-                .map(|t| truncate_chars(&collapse_whitespace(t), 160))
+                .map(clean_user_text)
+                .map(|t| truncate_chars(&t, 160))
                 .filter(|t| !t.is_empty())
         })
         .unwrap_or_else(|| "Untitled session".to_string())
@@ -1712,7 +2437,7 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
     };
     let has_identity = crate::adapters::table_exists(conn, "project_identity")?;
     let scope = project_scope_clause("s", has_identity);
-    let mut redactor = Redactor::new(RedactionPolicy::default());
+    let mut redactor = LocalRedactor::new(&project.root_path);
 
     let mut sessions: Vec<SessionMeta> = Vec::new();
     {
@@ -1852,9 +2577,11 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
                 if ev.role != "user" || ev.event_type != "message" {
                     continue;
                 }
-                if ev.content.trim().is_empty()
-                    || is_control_text(&ev.content)
-                    || is_non_human_message(&ev.content)
+                let cleaned = clean_user_text(&ev.content);
+                if cleaned.is_empty()
+                    || is_control_text(&cleaned)
+                    || is_non_human_message(&cleaned)
+                    || is_trivial_meta_directive(&cleaned)
                 {
                     continue;
                 }
@@ -1866,7 +2593,7 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
                         continue;
                     }
                 }
-                let text = truncate_chars(&collapse_whitespace(&ev.content), 1000);
+                let text = truncate_chars(&collapse_whitespace(&cleaned), 1000);
                 if text.chars().count() < 3 {
                     continue;
                 }
@@ -1890,11 +2617,12 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
         .iter()
         .find(|t| !t.objective.trim().is_empty() || !t.title.trim().is_empty())
         .map(|t| {
-            let text = if !t.objective.trim().is_empty() {
-                t.objective.clone()
+            let raw_text = if !t.objective.trim().is_empty() {
+                t.objective.as_str()
             } else {
-                t.title.clone()
+                t.title.as_str()
             };
+            let text = clean_user_text(raw_text);
             let sid = t.session_id.clone().filter(|x| !x.trim().is_empty());
             let ts = if t.updated_at.trim().is_empty() {
                 None
@@ -1926,8 +2654,10 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
             (None, Some((tsid, ttext, _))) => (Some(ttext.clone()), tsid.clone()),
             (None, None) => (None, None),
         };
-    let last_objective =
-        objective_raw.map(|t| redactor.redact(&truncate_chars(&collapse_whitespace(&t), 600)));
+    let last_objective = objective_raw.map(|t| {
+        let cleaned = clean_user_text(&t);
+        redactor.redact(&truncate_chars(&collapse_whitespace(&cleaned), 600))
+    });
     let last_session_id = objective_session
         .filter(|s| !s.trim().is_empty())
         .or_else(|| latest_session.clone());
@@ -2128,7 +2858,8 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
             raw_content
         };
         let signature = classify_error_signature(content);
-        let sample = redactor.redact(&truncate_chars(&collapse_whitespace(content), 200));
+        let clean_content = clean_tool_error_message(content);
+        let sample = redactor.redact(&truncate_chars(&collapse_whitespace(&clean_content), 200));
         let entry = blocker_aggs
             .entry(signature.clone())
             .or_insert_with(|| BlockerAgg {
@@ -2151,8 +2882,9 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
             if ev.event_type == "tool_result" && ev.is_error && !matched_result_ids.contains(&ev.id)
             {
                 let signature = classify_error_signature(&ev.content);
+                let clean_content = clean_tool_error_message(&ev.content);
                 let sample =
-                    redactor.redact(&truncate_chars(&collapse_whitespace(&ev.content), 200));
+                    redactor.redact(&truncate_chars(&collapse_whitespace(&clean_content), 200));
                 let entry = blocker_aggs
                     .entry(signature.clone())
                     .or_insert_with(|| BlockerAgg {
@@ -2237,9 +2969,11 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
             || t.outcome == "verified_pass"
             || t.outcome == "claimed_resolved"
         {
-            let title = redactor.redact(&truncate_chars(&collapse_whitespace(&t.title), 120));
+            let clean_title = clean_user_text(&t.title);
+            let clean_objective = clean_user_text(&t.objective);
+            let title = redactor.redact(&truncate_chars(&collapse_whitespace(&clean_title), 120));
             let objective =
-                redactor.redact(&truncate_chars(&collapse_whitespace(&t.objective), 160));
+                redactor.redact(&truncate_chars(&collapse_whitespace(&clean_objective), 160));
             let status_label = if t.status.trim().is_empty() {
                 "completed"
             } else {
@@ -2361,9 +3095,11 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
                 if ev.role != "user" || ev.event_type != "message" {
                     continue;
                 }
-                if ev.content.trim().is_empty()
-                    || is_control_text(&ev.content)
-                    || is_non_human_message(&ev.content)
+                let cleaned = clean_user_text(&ev.content);
+                if cleaned.is_empty()
+                    || is_control_text(&cleaned)
+                    || is_non_human_message(&cleaned)
+                    || is_trivial_meta_directive(&cleaned)
                 {
                     continue;
                 }
@@ -2375,7 +3111,7 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
                         continue;
                     }
                 }
-                let text = collapse_whitespace(&ev.content);
+                let text = collapse_whitespace(&cleaned);
                 let len = text.chars().count();
                 if !(8..=600).contains(&len) {
                     continue;
@@ -2402,7 +3138,11 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
         .collect();
     for t in &tasks {
         for req in &t.requirements {
-            let text = collapse_whitespace(req);
+            let cleaned = clean_user_text(req);
+            if is_trivial_meta_directive(&cleaned) {
+                continue;
+            }
+            let text = collapse_whitespace(&cleaned);
             if text.chars().count() < 6 {
                 continue;
             }
@@ -2472,8 +3212,9 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
         } else if let Some(last_ev) = last {
             if last_ev.is_error || (last_ev.event_type == "tool_result" && last_ev.is_error) {
                 let sig = classify_error_signature(&last_ev.content);
+                let clean_content = clean_tool_error_message(&last_ev.content);
                 let sample =
-                    redactor.redact(&truncate_chars(&collapse_whitespace(&last_ev.content), 140));
+                    redactor.redact(&truncate_chars(&collapse_whitespace(&clean_content), 140));
                 let line = format!("Trailing error in session {}: {} ({})", s.id, sig, sample);
                 if !unresolved_work.contains(&line) {
                     unresolved_work.push(line);
@@ -2501,9 +3242,11 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
             || t.outcome == "claimed_unresolved"
             || t.outcome == "unresolved"
         {
-            let title = redactor.redact(&truncate_chars(&collapse_whitespace(&t.title), 120));
+            let clean_title = clean_user_text(&t.title);
+            let clean_objective = clean_user_text(&t.objective);
+            let title = redactor.redact(&truncate_chars(&collapse_whitespace(&clean_title), 120));
             let objective =
-                redactor.redact(&truncate_chars(&collapse_whitespace(&t.objective), 160));
+                redactor.redact(&truncate_chars(&collapse_whitespace(&clean_objective), 160));
             let line = if objective.is_empty() {
                 format!("Unresolved task: {}", title)
             } else {
@@ -2578,7 +3321,19 @@ fn truncate_markdown(markdown: String, max_chars: usize) -> String {
     if max_chars <= marker_len {
         return markdown.chars().take(max_chars).collect();
     }
-    let mut out: String = markdown.chars().take(max_chars - marker_len).collect();
+    let head: String = markdown.chars().take(max_chars - marker_len).collect();
+    let head = match head.rfind(char::is_whitespace) {
+        Some(idx) => {
+            let candidate = head[..idx].trim_end();
+            if candidate.is_empty() {
+                head
+            } else {
+                candidate.to_string()
+            }
+        }
+        None => head,
+    };
+    let mut out = head;
     out.push_str(marker);
     out
 }
@@ -2746,11 +3501,10 @@ pub fn generate_project_handoff(
         .ok_or_else(|| anyhow!("project {project_id} not found"))?;
     let generated_at = now_rfc3339();
     let caps = caps_for(budget);
-    let mut redactor = Redactor::new(RedactionPolicy::default());
-
     let repo_path: PathBuf = repo_path_override
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&analysis.project.root_path));
+    let mut redactor = LocalRedactor::new(&repo_path.to_string_lossy());
     let repo_available = repo_path.is_dir();
     let last_active_dt = analysis.last_active_at.as_deref().and_then(parse_ts);
     let mut stale_warnings: Vec<String> = Vec::new();
@@ -2787,9 +3541,9 @@ pub fn generate_project_handoff(
                             let warning = redactor.redact(&truncate_chars(
                                 &format!(
                                     "Referenced file `{}` was modified on disk after the last session.",
-                                    display_path
+                                    truncate_path(&display_path, 80)
                                 ),
-                                140,
+                                160,
                             ));
                             if !stale_warnings.contains(&warning) {
                                 stale_warnings.push(warning);
@@ -2802,9 +3556,9 @@ pub fn generate_project_handoff(
                     let warning = redactor.redact(&truncate_chars(
                         &format!(
                             "Referenced file `{}` no longer exists on disk.",
-                            display_path
+                            truncate_path(&display_path, 80)
                         ),
-                        140,
+                        160,
                     ));
                     if !stale_warnings.contains(&warning) {
                         stale_warnings.push(warning);
@@ -2816,7 +3570,7 @@ pub fn generate_project_handoff(
             (None, None)
         };
         relevant_files.push(HandoffFileRef {
-            path: truncate_chars(&display_path, caps.path_chars),
+            path: truncate_path(&display_path, caps.path_chars),
             exists_on_disk,
             modified_since_last_session,
             read_count: hotspot.read_count,
@@ -2842,9 +3596,9 @@ pub fn generate_project_handoff(
                         let warning = redactor.redact(&truncate_chars(
                             &format!(
                                 "Instruction file `{}` changed on disk after the last session; re-read it.",
-                                instr
+                                truncate_path(instr, 80)
                             ),
-                            140,
+                            160,
                         ));
                         if !stale_warnings.contains(&warning) {
                             stale_warnings.push(warning);
@@ -2891,7 +3645,7 @@ pub fn generate_project_handoff(
             file: item
                 .file
                 .as_deref()
-                .map(|f| truncate_chars(f, caps.path_chars)),
+                .map(|f| truncate_path(f, caps.path_chars)),
             confirmed: item.confirmed,
             evidence_refs: item.evidence_refs.iter().take(4).cloned().collect(),
         })
@@ -2936,13 +3690,13 @@ pub fn generate_project_handoff(
         }
     }
 
-    let current_objective = truncate_chars(
-        analysis
-            .last_objective
-            .as_deref()
-            .unwrap_or("No recent objective recorded."),
-        caps.objective_chars,
-    );
+    let objective_text = analysis
+        .last_objective
+        .as_deref()
+        .map(clean_user_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "No recent objective recorded.".to_string());
+    let current_objective = truncate_chars(&objective_text, caps.objective_chars);
     let confirmed_count = changes_made.iter().filter(|c| c.confirmed).count();
     let proposed_count = changes_made.iter().filter(|c| !c.confirmed).count();
     let passing_commands = analysis
@@ -3277,7 +4031,7 @@ pub fn compute_config_diagnostics(
     let events_by_session = load_scoped_events(conn, scope_pid, has_identity)?;
     let tc_errors = load_scoped_tc_errors(conn, scope_pid, has_identity)?;
     let tool_uses = build_tool_uses(&events_by_session, "", &tc_errors);
-    let mut redactor = Redactor::new(RedactionPolicy::default());
+    let mut redactor = LocalRedactor::new("");
 
     // 2. Repeated unchanged context reads.
     {
@@ -3506,7 +4260,7 @@ pub fn compute_config_diagnostics(
                 continue;
             };
             let normalized = collapse_whitespace(cmd);
-            if !is_verification_command(&normalized) {
+            if !is_verification_friction_command(&normalized) {
                 continue;
             }
             let key = normalized.to_ascii_lowercase();
@@ -3699,7 +4453,6 @@ pub fn list_abandoned_work(
     let event_meta = load_scoped_event_meta(conn, scope_pid, has_identity)?;
     let interruptions_by_session = load_scoped_interruptions(conn, scope_pid, has_identity)?;
     let tool_uses = build_tool_uses(&events_by_session, "", &tc_errors);
-    let mut redactor = Redactor::new(RedactionPolicy::default());
     let mut items: Vec<AbandonedWorkItem> = Vec::new();
 
     for s in &sessions {
@@ -3774,6 +4527,21 @@ pub fn list_abandoned_work(
             continue;
         }
 
+        let (pid, pname, proot) = match s.project_id {
+            Some(raw_pid) => {
+                let canon = identity.get(&raw_pid).copied().unwrap_or(raw_pid);
+                let meta = projects_meta
+                    .get(&canon)
+                    .or_else(|| projects_meta.get(&raw_pid));
+                match meta {
+                    Some((name, root)) => (canon, name.to_string(), Some(root.to_string())),
+                    None => (canon, "Unassigned".to_string(), None),
+                }
+            }
+            None => (0, "Unassigned".to_string(), None),
+        };
+        let mut redactor = LocalRedactor::new(proot.as_deref().unwrap_or(""));
+
         let objective_raw = session_objective_text(s, evs, &event_meta);
         let objective = redactor.redact(&truncate_chars(&objective_raw, 300));
 
@@ -3793,15 +4561,18 @@ pub fn list_abandoned_work(
                 raw_content
             };
             let sig = classify_error_signature(content);
-            let sample = redactor.redact(&truncate_chars(&collapse_whitespace(content), 140));
+            let clean_content = clean_tool_error_message(content);
+            let sample =
+                redactor.redact(&truncate_chars(&collapse_whitespace(&clean_content), 140));
             let entry = blocker_map.entry(sig).or_insert((0, sample));
             entry.0 += 1;
         }
         for ev in evs {
             if ev.event_type == "tool_result" && ev.is_error && !matched_ids.contains(&ev.id) {
                 let sig = classify_error_signature(&ev.content);
+                let clean_content = clean_tool_error_message(&ev.content);
                 let sample =
-                    redactor.redact(&truncate_chars(&collapse_whitespace(&ev.content), 140));
+                    redactor.redact(&truncate_chars(&collapse_whitespace(&clean_content), 140));
                 let entry = blocker_map.entry(sig).or_insert((0, sample));
                 entry.0 += 1;
             }
@@ -3822,19 +4593,6 @@ pub fn list_abandoned_work(
         }
         refs.truncate(10);
 
-        let (pid, pname, proot) = match s.project_id {
-            Some(raw_pid) => {
-                let canon = identity.get(&raw_pid).copied().unwrap_or(raw_pid);
-                let meta = projects_meta
-                    .get(&canon)
-                    .or_else(|| projects_meta.get(&raw_pid));
-                match meta {
-                    Some((name, root)) => (canon, name.to_string(), Some(root.to_string())),
-                    None => (canon, "Unassigned".to_string(), None),
-                }
-            }
-            None => (0, "Unassigned".to_string(), None),
-        };
         let repo_exists_on_disk = proot
             .as_deref()
             .filter(|r| !r.trim().is_empty())
@@ -5249,5 +6007,221 @@ mod tests {
         assert!(filtered.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_redactor_keeps_repo_paths_readable_and_redacts_secrets() {
+        let mut redactor = LocalRedactor::new("C:\\Users\\Admin\\repo");
+        let input = "Edited C:\\Users\\Admin\\repo\\src\\lib.rs and C:/Users/Admin/repo/tests/a.rs with key sk-1234567890abcdefghij, contact dev@example.com and token=supersecret123";
+        let out = redactor.redact(input);
+        assert!(out.contains("src/lib.rs"));
+        assert!(out.contains("tests/a.rs"));
+        assert!(!out.contains("Users\\Admin"));
+        assert!(!out.contains("Users/Admin"));
+        assert!(!out.contains("[REDACTED_PATH"));
+        assert!(!out.contains("sk-1234567890abcdefghij"));
+        assert!(!out.contains("dev@example.com"));
+        assert!(!out.contains("supersecret123"));
+    }
+
+    #[test]
+    fn intelligence_cleans_wrappers_entities_json_errors_and_meta_directives() {
+        let conn = test_db();
+        insert_project(&conn, 1, "clean-project", "/tmp/palinex-clean-project");
+        insert_session(
+            &conn,
+            "s1",
+            Some(1),
+            "claude_code",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:05:00Z",
+            2,
+            3,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            1,
+            "2026-01-01T10:00:06Z",
+            "user",
+            "message",
+            "<file name=\"src/lib.rs\">Fix &lt;parser&gt; &amp; tests</file><system-reminder>hidden</system-reminder>",
+            None,
+            false,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            2,
+            "2026-01-01T10:00:01Z",
+            "user",
+            "message",
+            "Reply with exactly OK",
+            None,
+            false,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            3,
+            "2026-01-01T10:00:02Z",
+            "user",
+            "message",
+            "okay do the checks",
+            None,
+            false,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            4,
+            "2026-01-01T10:00:03Z",
+            "user",
+            "message",
+            "do not commit",
+            None,
+            false,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            5,
+            "2026-01-01T10:00:04Z",
+            "user",
+            "message",
+            "just analyze",
+            None,
+            false,
+        );
+        insert_event(
+            &conn,
+            "s1",
+            6,
+            "2026-01-01T10:00:05Z",
+            "user",
+            "message",
+            "Keep the public API stable and avoid new external dependencies",
+            None,
+            false,
+        );
+        for (use_seq, result_seq) in [(7i64, 8i64), (9, 10)] {
+            insert_event(
+                &conn,
+                "s1",
+                use_seq,
+                "2026-01-01T10:00:10Z",
+                "assistant",
+                "tool_use",
+                r#"{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}"#,
+                Some("Edit"),
+                false,
+            );
+            insert_event(
+                &conn,
+                "s1",
+                result_seq,
+                "2026-01-01T10:00:11Z",
+                "tool",
+                "tool_result",
+                r#"{"message":"Could not find oldString in src/lib.rs","type":"tool.execution"}"#,
+                Some("Edit"),
+                true,
+            );
+        }
+        let intel = get_project_intelligence(&conn, 1).unwrap().unwrap();
+        assert_eq!(
+            intel.last_objective.as_deref(),
+            Some("Fix <parser> & tests")
+        );
+        let handoff = generate_project_handoff(&conn, 1, HandoffBudget::Standard, None).unwrap();
+        assert!(!handoff
+            .decisions_and_constraints
+            .iter()
+            .any(|d| d == "do not commit" || d == "just analyze"));
+        let blocker = intel
+            .known_blockers
+            .iter()
+            .find(|b| b.signature == "Edit mismatch / string not found")
+            .expect("edit mismatch blocker");
+        assert!(blocker.sample.contains("Could not find oldString"));
+        assert!(!blocker.sample.contains("\"message\""));
+        assert!(!blocker.sample.contains("\"type\""));
+    }
+
+    #[test]
+    fn diagnostics_verification_friction_excludes_file_and_shell_commands() {
+        let conn = test_db();
+        insert_project(&conn, 1, "friction-clean", "/tmp/palinex-friction-clean");
+        for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
+            let day = idx + 1;
+            let ts = format!("2026-01-0{day}T10:00:00Z");
+            insert_session(&conn, sid, Some(1), "claude_code", &ts, &ts, 1, 2);
+            let mut seq = 1i64;
+            insert_event(
+                &conn,
+                sid,
+                seq,
+                &ts,
+                "user",
+                "message",
+                "Run the test suite",
+                None,
+                false,
+            );
+            seq += 1;
+            for cmd in [
+                "cargo test",
+                "mkdir -p .pytest_cache",
+                "sed -n '1,5p' src/lib.rs",
+                "grep -n tsc src/lib.rs",
+                "cat tsconfig.json",
+                "echo pytest",
+                "ls -la",
+                "cd /repo && sed -n '1p' src/lib.rs",
+                "robocopy a b",
+                "taskkill /F /PID 123",
+            ] {
+                let content = format!(r#"{{"command":"{cmd}"}}"#);
+                insert_event(
+                    &conn,
+                    sid,
+                    seq,
+                    &ts,
+                    "assistant",
+                    "tool_use",
+                    &content,
+                    Some("Bash"),
+                    false,
+                );
+                seq += 1;
+                insert_event(
+                    &conn,
+                    sid,
+                    seq,
+                    &ts,
+                    "tool",
+                    "tool_result",
+                    "failed",
+                    Some("Bash"),
+                    true,
+                );
+                seq += 1;
+            }
+        }
+        let report = compute_config_diagnostics(&conn, Some(1)).unwrap();
+        let friction = report
+            .diagnostics
+            .iter()
+            .find(|d| d.category == "verification_friction")
+            .expect("verification friction diagnostic");
+        assert!(friction.summary.contains("cargo test"));
+        for forbidden in [
+            "mkdir", "sed ", "grep", "cat ", "echo", "ls ", "robocopy", "taskkill", "tsconfig",
+        ] {
+            assert!(
+                !friction.summary.contains(forbidden),
+                "unexpected shell command in friction summary: {forbidden}"
+            );
+        }
     }
 }

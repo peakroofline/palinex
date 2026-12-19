@@ -365,6 +365,11 @@ pub fn compose_prompt(task: &BenchmarkTaskFull) -> String {
             "\n\nReturn ONLY a valid unified diff (git apply compatible) inside a ```diff block or JSON response field.",
         );
     }
+    if task.verification_type == "python_exec" {
+        prompt.push_str(
+            "\n\nReturn ONLY the complete Python source code requested by the task inside a ```python block or JSON response field. Use only the Python standard library.",
+        );
+    }
     if let Some(starter) = &task.starter_code {
         if !starter.trim().is_empty() {
             if task.verification_type == "git_patch_test" {
@@ -420,6 +425,17 @@ fn is_agentic_tool_context(system_context: Option<&str>) -> bool {
     system_context
         .map(|ctx| ctx.contains("\"action\":\"list_files\""))
         .unwrap_or(false)
+}
+
+fn prompt_requests_python_code(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("python")
+        && (lower.contains("```python")
+            || lower.contains("solution.py")
+            || lower.contains("test_solution.py")
+            || lower.contains("python source code")
+            || lower.contains("python standard library")
+            || lower.contains("unittest"))
 }
 
 fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
@@ -480,8 +496,11 @@ impl ArenaProvider for FireworksArenaProvider {
             let started = Instant::now();
             let schema = arena_response_schema();
             let agentic = is_agentic_tool_context(request.system_context.as_deref());
+            let python_code_requested = prompt_requests_python_code(&request.prompt);
             let base_instruction = if agentic {
                 "Return only JSON matching the schema: {\"response\": \"<one JSON tool action object>\"}. Put exactly one tool action object as a string in the response field, for example {\"response\":\"{\\\"action\\\":\\\"list_files\\\",\\\"path\\\":\\\".\\\"}\"}. Do not wrap the JSON in markdown fences."
+            } else if python_code_requested {
+                "Answer the benchmark task. The prompt asks for Python code: return only JSON matching the schema: {\"response\": \"<complete Python source code only>\"}. Put the full Python source code in the response string, using only the Python standard library, with no markdown fences and no extra prose."
             } else {
                 "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences."
             };

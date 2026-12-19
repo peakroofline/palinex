@@ -357,6 +357,7 @@ async fn main() -> Result<()> {
         fireworks: FireworksClient::from_env(),
         config: config.clone(),
         scan_status: scan_status.clone(),
+        demo_mode: demo_flag,
     });
 
     let app = build_router(state);

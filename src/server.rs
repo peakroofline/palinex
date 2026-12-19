@@ -46,6 +46,7 @@ pub struct AppState {
     pub fireworks: FireworksClient,
     pub config: AppConfig,
     pub scan_status: Arc<Mutex<ScanRuntimeStatus>>,
+    pub demo_mode: bool,
 }
 
 /// Run a heavy read-only analytics query on a dedicated read-only WAL
@@ -240,9 +241,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let background_scan = state.scan_status.lock().unwrap().clone();
-    let conn = state.db.conn.lock().unwrap();
     let db_path = state.db.path.to_string_lossy().to_string();
-    match analytics::get_status(&conn, &db_path, state.fireworks.is_configured()) {
+    let fireworks_configured = state.fireworks.is_configured();
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::get_status(conn, &db_path, fireworks_configured)
+    })
+    .await
+    {
         Ok(v) => {
             let mut json = serde_json::to_value(v).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(obj) = json.as_object_mut() {
@@ -253,7 +258,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             }
             (StatusCode::OK, Json(json)).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -261,20 +266,26 @@ async fn api_overview(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OverviewQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
-    let compare = q.compare.as_deref().unwrap_or("none");
-    match analytics::get_overview_with_options(&conn, &range, compare) {
+    let compare = q.compare.as_deref().unwrap_or("none").to_string();
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::get_overview_with_options(conn, &range, &compare)
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
 async fn api_projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
-    match analytics::list_projects(&conn, 100) {
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::list_projects(conn, 100)
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -282,19 +293,27 @@ async fn api_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionsQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
-    match analytics::list_sessions_page_scoped(
-        &conn,
-        q.source.as_deref(),
-        q.project_id,
-        q.quality.as_deref(),
-        q.from.as_deref(),
-        q.to.as_deref(),
-        limit,
-        offset,
-    ) {
+    let source = q.source;
+    let project_id = q.project_id;
+    let quality = q.quality;
+    let from = q.from;
+    let to = q.to;
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::list_sessions_page_scoped(
+            conn,
+            source.as_deref(),
+            project_id,
+            quality.as_deref(),
+            from.as_deref(),
+            to.as_deref(),
+            limit,
+            offset,
+        )
+    })
+    .await
+    {
         Ok((v, has_more)) => {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -303,7 +322,7 @@ async fn api_sessions(
             );
             (StatusCode::OK, headers, Json(v)).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -312,13 +331,16 @@ async fn api_session_detail(
     Path(id): Path<String>,
     Query(q): Query<SessionDetailQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let limit = q.limit.unwrap_or(500).clamp(1, 1000);
     let offset = q.offset.unwrap_or(0).max(0);
-    match analytics::get_session_detail_paginated(&conn, &id, limit, offset) {
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::get_session_detail_paginated(conn, &id, limit, offset)
+    })
+    .await
+    {
         Ok(Some(v)) => (StatusCode::OK, Json(v)).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "Session not found").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -326,19 +348,26 @@ async fn api_search(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
 ) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
     let limit = q.limit.unwrap_or(40).clamp(1, 100);
-    match analytics::search_events(&conn, &q.q, limit) {
+    let query = q.q;
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::search_events(conn, &query, limit)
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
 async fn api_data_quality(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let conn = state.db.conn.lock().unwrap();
-    match quality::get_data_quality(&conn) {
+    match run_read_only(state.db.clone(), move |conn| {
+        quality::get_data_quality(conn)
+    })
+    .await
+    {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -674,16 +703,58 @@ async fn api_analytics_activity(
 }
 
 async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.demo_mode {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Rescan is disabled in demo mode to preserve synthetic isolation."
+            })),
+        )
+            .into_response();
+    }
     {
         let mut status = state.scan_status.lock().unwrap();
+        if status.scanning {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "A scan is already in progress."
+                })),
+            )
+                .into_response();
+        }
         status.scanning = true;
         status.last_started_at = Some(chrono::Utc::now().to_rfc3339());
         status.last_error = None;
     }
-    let mut conn = state.db.conn.lock().unwrap();
-    match run_full_scan(&mut conn, &state.config) {
-        Ok(summary) => {
-            let _ = insights::invalidate_cache(&conn);
+
+    let db = state.db.clone();
+    let config = state.config.clone();
+    let result =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<crate::adapters::ScanSummary> {
+            // Use a dedicated read-write WAL connection for real database files so
+            // HTTP reads stay responsive while the scan runs. Only non-file
+            // databases such as `:memory:` tests fall back to the shared lock.
+            if db.path.as_os_str() != ":memory:" && db.path.is_file() {
+                let mut conn = db.concurrent_rw_conn()?;
+                let result = run_full_scan(&mut conn, &config);
+                if result.is_ok() {
+                    let _ = insights::invalidate_cache(&conn);
+                }
+                result
+            } else {
+                let mut conn = db.conn.lock().unwrap();
+                let result = run_full_scan(&mut conn, &config);
+                if result.is_ok() {
+                    let _ = insights::invalidate_cache(&conn);
+                }
+                result
+            }
+        })
+        .await;
+
+    match result {
+        Ok(Ok(summary)) => {
             {
                 let mut status = state.scan_status.lock().unwrap();
                 status.scanning = false;
@@ -692,8 +763,17 @@ async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             }
             (StatusCode::OK, Json(summary)).into_response()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let message = e.to_string();
+            {
+                let mut status = state.scan_status.lock().unwrap();
+                status.scanning = false;
+                status.last_error = Some(message.clone());
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+        }
+        Err(join_err) => {
+            let message = format!("scan task failed: {join_err}");
             {
                 let mut status = state.scan_status.lock().unwrap();
                 status.scanning = false;

@@ -62,6 +62,23 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+function pluralize(count, singular, plural = null) {
+  const n = Number(count ?? 0);
+  const word = Math.abs(n) === 1 ? singular : (plural || singular + "s");
+  return formatNumber(n) + " " + word;
+}
+
+function decodeHeadingText(value) {
+  return String(value ?? "")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, "&")
+    .replace(/`+/g, "")
+    .trim();
+}
+
 function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
@@ -408,6 +425,9 @@ function palinexApp() {
   let semanticJobTimer = null;
   let arenaPollTimer = null;
   let abPollTimer = null;
+  let backgroundScanTimer = null;
+  let handoffCopiedTimer = null;
+  let toastTimer = null;
   let hashHandler = null;
   let themeMql = null;
   let themeMqlHandler = null;
@@ -438,7 +458,41 @@ function palinexApp() {
     theme: initialTheme,
     sidebarCollapsed: initialCollapsed,
     sidebarMobileOpen: false,
-    view: "overview",
+    view: "home",
+    activityTab: "timeline",
+    experimentsTab: "benchmarks",
+    settingsTab: "sources",
+    insightsSection: "insights",
+    selectedProjectId: null,
+    projectTab: "intelligence",
+    projectIntel: null,
+    projectIntelLoading: false,
+    projectIntelError: "",
+    projectAbandoned: [],
+    projectAbandonedLoading: false,
+    projectAbandonedError: "",
+    projectSessions: [],
+    projectSessionsLoading: false,
+    projectSessionsError: "",
+    projectHandoff: null,
+    projectHandoffLoading: false,
+    projectHandoffError: "",
+    handoffBudget: "standard",
+    handoffCopied: false,
+    homeIntel: null,
+    homeIntelLoading: false,
+    homeIntelError: "",
+    homeIntelProjectId: null,
+    homeHandoffBusy: false,
+    diagnosticsReport: null,
+    diagnosticsLoading: false,
+    diagnosticsError: "",
+    diagnosticsProjectId: "",
+    selectedDiagnosticId: null,
+    pythonExecName: "",
+    pythonExecBusy: false,
+    pythonExecError: "",
+    pythonExecNotice: "",
 
     status: null,
     statusLoading: false,
@@ -869,10 +923,53 @@ function palinexApp() {
       if (semanticJobTimer) clearInterval(semanticJobTimer);
       if (arenaPollTimer) clearInterval(arenaPollTimer);
       if (abPollTimer) clearInterval(abPollTimer);
+      if (backgroundScanTimer) clearInterval(backgroundScanTimer);
+      if (handoffCopiedTimer) clearTimeout(handoffCopiedTimer);
+      if (toastTimer) clearTimeout(toastTimer);
     },
 
     isDemoMode() {
       return Boolean(this.status?.demo_mode) || /(?:^|[\\/])palinex-demo\.db$/i.test(String(this.status?.db_path || ""));
+    },
+
+    setToast(message, isError = false) {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      this.scanNotice = String(message || "");
+      this.scanNoticeIsError = Boolean(isError);
+      if (this.scanNotice && !this.scanNoticeIsError) {
+        toastTimer = setTimeout(() => {
+          this.scanNotice = "";
+          this.scanNoticeIsError = false;
+          toastTimer = null;
+        }, 6000);
+      }
+    },
+
+    dismissToast() {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      this.scanNotice = "";
+      this.scanNoticeIsError = false;
+    },
+
+    headingText(value) {
+      return decodeHeadingText(value);
+    },
+
+    searchSnippetHtml(snippet) {
+      const raw = String(snippet || "");
+      let html = escapeHtml(raw);
+      if (/\[match\]/.test(raw)) {
+        return html
+          .replace(/\[match\]/g, '<mark class="search-match">')
+          .replace(/\[\/match\]/g, "</mark>");
+      }
+      return html.replace(/\[([^\[\]]+)\]/g, '<mark class="search-match">$1</mark>');
     },
 
     isPersonalizedBenchmark(benchmark) {
@@ -924,6 +1021,16 @@ function palinexApp() {
         if (this.searchPaletteOpen) {
           event.preventDefault();
           this.closePalette();
+        } else if (this.rangePopoverOpen) {
+          event.preventDefault();
+          this.rangePopoverOpen = false;
+          this.customRangeOpen = false;
+        } else if (this.envSelectedId) {
+          event.preventDefault();
+          this.closeEnvironmentDrawer();
+        } else if (this.arenaInspect) {
+          event.preventDefault();
+          this.arenaInspect = null;
         } else if (this.sidebarMobileOpen) {
           event.preventDefault();
           this.closeMobileSidebar();
@@ -961,19 +1068,11 @@ function palinexApp() {
 
     pageTitle() {
       const titles = {
-        overview: "Overview",
-        workload: "Workload",
+        home: "Home",
         projects: "Projects",
-        sessions: "Sessions",
-        evolution: "Evolution",
-        insights: "Insights",
-        opportunities: "Opportunities",
-        optimizer: "Optimizer",
-        benchmarks: "Benchmarks",
-        environments: "Environments",
-        leaderboard: "Leaderboard",
+        activity: "Activity",
+        experiments: "Experiments",
         search: "Search",
-        sources: "Sources",
         settings: "Settings",
       };
       return titles[this.view] || "Palinex";
@@ -984,10 +1083,90 @@ function palinexApp() {
       this.statusError = "";
       try {
         this.status = await fetchJson("/api/status");
+        this.syncBackgroundScanPolling();
       } catch (err) {
         this.statusError = "Could not load sources: " + err.message;
       } finally {
         this.statusLoading = false;
+      }
+    },
+
+    backgroundScanning() {
+      return Boolean(this.status?.background_scan?.scanning);
+    },
+
+    syncBackgroundScanPolling() {
+      if (this.backgroundScanning()) {
+        if (!backgroundScanTimer) {
+          backgroundScanTimer = setInterval(() => this.pollBackgroundScan(), 3000);
+        }
+      } else if (backgroundScanTimer) {
+        clearInterval(backgroundScanTimer);
+        backgroundScanTimer = null;
+      }
+    },
+
+    async pollBackgroundScan() {
+      try {
+        const next = await fetchJson("/api/status");
+        const wasScanning = this.backgroundScanning();
+        this.status = next;
+        if (wasScanning && !this.backgroundScanning()) {
+          clearUiApiCache();
+          await this.loadProjects();
+          await this.refreshCurrentViewData();
+          this.setToast("Background indexing finished. Data refreshed.");
+        }
+        this.syncBackgroundScanPolling();
+      } catch {
+        // Keep polling silently; transient status errors should not interrupt work.
+      }
+    },
+
+    async refreshCurrentViewData() {
+      if (this.view === "home") {
+        await this.loadOverview();
+        await this.loadHomeData();
+      } else if (this.view === "activity") {
+        if (this.activityTab === "sessions") {
+          await this.loadSessions(false);
+          if (this.selectedSessionId) await this.loadSessionDetail(this.selectedSessionId);
+        } else if (this.activityTab === "workload") {
+          await this.loadWorkloadView();
+        } else if (this.activityTab === "timeline") {
+          await this.loadEvolution();
+        } else if (this.activityTab === "attribution") {
+          await this.loadHarnessAttribution();
+        } else if (this.activityTab === "insights") {
+          if (this.insightsSection === "opportunities") await this.loadOpportunities();
+          else await this.loadInsights();
+        }
+      } else if (this.view === "projects") {
+        if (this.selectedProjectId) await this.loadProjectDetailData(this.selectedProjectId);
+      } else if (this.view === "experiments") {
+        if (this.experimentsTab === "benchmarks" || this.experimentsTab === "runs") {
+          await this.loadBenchmarks();
+          if (this.experimentsTab === "runs") {
+            await Promise.all([this.loadArenaRuns(), this.loadAbRuns()]);
+          }
+        } else if (this.experimentsTab === "leaderboard") {
+          await this.loadLeaderboard();
+        } else if (this.experimentsTab === "environments") {
+          await this.loadEnvironments();
+        }
+      } else if (this.view === "settings") {
+        if (this.settingsTab === "sources" && this.dataQuality) await this.loadDataQuality();
+        else if (this.settingsTab === "diagnostics") await this.loadDiagnostics();
+      } else if (this.view === "search" && this.searchQuery.trim()) {
+        await this.runSearch();
+      }
+      if (this.view === "home" || (this.view === "activity" && this.activityTab === "timeline")) {
+        await this.$nextTick(() => {
+          this.setupChartObserver();
+          this.renderCharts();
+          this.setupEvolutionChartObserver();
+          this.renderEvolutionChart();
+        });
       }
     },
 
@@ -1058,8 +1237,20 @@ function palinexApp() {
       } catch {}
     },
 
+    viewUsesDateRange() {
+      if (this.view === "home") return true;
+      if (this.view === "activity") {
+        return ["timeline", "workload", "insights"].includes(this.activityTab);
+      }
+      return false;
+    },
+
+    showAnalyticsToolbar() {
+      return this.viewUsesDateRange();
+    },
+
     updateUrlWithDateRange() {
-      if (!["overview", "evolution", "insights", "opportunities"].includes(this.view)) return;
+      if (!this.viewUsesDateRange()) return;
       if (!history.replaceState) return;
       const raw = location.hash.replace(/^#\/?/, "");
       const [pathPart, queryPart = ""] = raw.split("?");
@@ -1079,12 +1270,18 @@ function palinexApp() {
       history.replaceState(null, "", "#/" + pathPart + (q ? "?" + q : ""));
     },
 
-    reloadCurrentAnalyticsView() {
-      if (this.view === "overview") this.loadOverview();
-      else if (this.view === "workload") this.loadWorkloadView();
-      else if (this.view === "evolution") this.loadEvolution();
-      else if (this.view === "insights") this.loadInsights();
-      else if (this.view === "opportunities") this.loadOpportunities();
+    async reloadCurrentAnalyticsView() {
+      if (this.view === "home") {
+        await this.loadOverview();
+        await this.loadHomeData();
+      } else if (this.view === "activity") {
+        if (this.activityTab === "workload") this.loadWorkloadView();
+        else if (this.activityTab === "timeline") this.loadEvolution();
+        else if (this.activityTab === "insights") {
+          if (this.insightsSection === "opportunities") this.loadOpportunities();
+          else this.loadInsights();
+        }
+      }
     },
 
     setDateRange(kind) {
@@ -1338,20 +1535,54 @@ function palinexApp() {
 
     async applyRoute() {
       const { segments, params } = parseHash();
-      let view = "overview";
-      let id = null;
+      const seg0 = segments[0] || "";
       const source = params.get("source") || "";
       const projectRaw = params.get("project");
       const projectId = projectRaw && /^\d+$/.test(projectRaw) ? Number(projectRaw) : null;
+      const idRaw = params.get("id");
+      const idNum = idRaw && /^\d+$/.test(idRaw) ? Number(idRaw) : null;
       const quality = params.get("quality") || "";
       const offset = Math.max(0, parseInt(params.get("offset") || "0", 10) || 0);
 
-      if (segments.length === 0 || segments[0] === "overview") {
-        view = "overview";
-      } else if (segments[0] === "projects") {
+      let view = "home";
+      let activityTab = this.activityTab || "timeline";
+      let experimentsTab = this.experimentsTab || "benchmarks";
+      let settingsTab = this.settingsTab || "sources";
+      let insightsSection = this.insightsSection || "insights";
+      let projectTab = this.projectTab || "intelligence";
+      let selectedProjectId = this.selectedProjectId;
+      let id = null;
+
+      if (seg0 === "" || seg0 === "overview" || seg0 === "home") {
+        view = "home";
+      } else if (seg0 === "projects") {
         view = "projects";
-      } else if (segments[0] === "sessions") {
-        view = "sessions";
+        if (idNum) selectedProjectId = idNum;
+        else if (projectId) selectedProjectId = projectId;
+        else selectedProjectId = null;
+        const tabParam = params.get("tab");
+        projectTab = ["intelligence", "handoff", "optimizer", "sessions"].includes(tabParam)
+          ? tabParam
+          : "intelligence";
+      } else if (seg0 === "activity") {
+        view = "activity";
+        const tabParam = params.get("tab");
+        activityTab = ["timeline", "workload", "sessions", "attribution", "insights"].includes(tabParam)
+          ? tabParam
+          : "timeline";
+        if (activityTab === "insights") {
+          insightsSection = params.get("kind") === "opportunities" ? "opportunities" : "insights";
+        }
+        if (activityTab === "sessions" && segments[1]) {
+          try {
+            id = decodeURIComponent(segments[1]);
+          } catch {
+            id = segments[1];
+          }
+        }
+      } else if (seg0 === "sessions") {
+        view = "activity";
+        activityTab = "sessions";
         if (segments[1]) {
           try {
             id = decodeURIComponent(segments[1]);
@@ -1359,33 +1590,86 @@ function palinexApp() {
             id = segments[1];
           }
         }
-      } else if (segments[0] === "workload") {
-        view = "workload";
-      } else if (segments[0] === "evolution") {
-        view = "evolution";
-      } else if (segments[0] === "insights") {
-        view = "insights";
-      } else if (segments[0] === "opportunities") {
-        view = "opportunities";
-      } else if (segments[0] === "optimizer") {
-        view = "optimizer";
-      } else if (segments[0] === "benchmarks" || segments[0] === "arena") {
-        view = "benchmarks";
-      } else if (segments[0] === "environments") {
-        view = "environments";
-      } else if (segments[0] === "leaderboard") {
-        view = "leaderboard";
-      } else if (segments[0] === "search") {
+      } else if (seg0 === "workload") {
+        view = "activity";
+        activityTab = "workload";
+      } else if (seg0 === "evolution" || seg0 === "timeline") {
+        view = "activity";
+        activityTab = "timeline";
+      } else if (seg0 === "attribution") {
+        view = "activity";
+        activityTab = "attribution";
+      } else if (seg0 === "insights") {
+        view = "activity";
+        activityTab = "insights";
+        insightsSection = "insights";
+      } else if (seg0 === "opportunities") {
+        view = "activity";
+        activityTab = "insights";
+        insightsSection = "opportunities";
+      } else if (seg0 === "experiments") {
+        view = "experiments";
+        const tabParam = params.get("tab");
+        experimentsTab = ["benchmarks", "runs", "leaderboard", "environments"].includes(tabParam)
+          ? tabParam
+          : "benchmarks";
+        const studioParam = params.get("studio");
+        this.benchTab = ["library", "create", "results"].includes(studioParam) ? studioParam : "library";
+      } else if (seg0 === "benchmarks") {
+        view = "experiments";
+        const tabParam = params.get("tab") || "library";
+        if (tabParam === "runs") {
+          experimentsTab = "runs";
+          this.benchTab = "library";
+        } else {
+          experimentsTab = "benchmarks";
+          this.benchTab = ["library", "create", "results"].includes(tabParam) ? tabParam : "library";
+        }
+      } else if (seg0 === "arena") {
+        view = "experiments";
+        experimentsTab = "runs";
+        this.benchTab = "library";
+      } else if (seg0 === "leaderboard") {
+        view = "experiments";
+        experimentsTab = "leaderboard";
+      } else if (seg0 === "environments") {
+        view = "experiments";
+        experimentsTab = "environments";
+      } else if (seg0 === "optimizer") {
+        view = "projects";
+        projectTab = "optimizer";
+        const optTabParam = params.get("tab");
+        this.optimizerTab = ["context", "instructions", "handoffs", "history"].includes(optTabParam)
+          ? optTabParam
+          : "context";
+        if (this.optimizerTab !== "history") {
+          const optArtifactParam = params.get("artifact");
+          this.optimizerArtifactType = this.optimizerArtifactOptions.some((a) => a.key === optArtifactParam)
+            ? optArtifactParam
+            : this.defaultArtifactForTab(this.optimizerTab);
+        }
+        const optProjectRaw = params.get("project_id") || params.get("project");
+        selectedProjectId = optProjectRaw && /^\d+$/.test(optProjectRaw)
+          ? Number(optProjectRaw)
+          : idNum || this.selectedProjectId || null;
+        if (!selectedProjectId && this.projects.length) {
+          selectedProjectId = this.projects[0].id;
+        }
+      } else if (seg0 === "search") {
         view = "search";
-      } else if (segments[0] === "settings") {
+      } else if (seg0 === "settings") {
         view = "settings";
-      } else if (segments[0] === "sources") {
-        view = "sources";
+        const tabParam = params.get("tab");
+        settingsTab = tabParam === "diagnostics" ? "diagnostics" : "sources";
+      } else if (seg0 === "sources") {
+        view = "settings";
+        settingsTab = "sources";
       }
 
-      const analyticsViews = ["overview", "evolution", "insights", "opportunities"];
+      const usesDateRange =
+        view === "home" || (view === "activity" && ["timeline", "workload", "insights"].includes(activityTab));
       // URL date range takes precedence for analytical views; otherwise keep the persisted selection.
-      if (analyticsViews.includes(view) && (params.get("range") || params.get("from") || params.get("to"))) {
+      if (usesDateRange && (params.get("range") || params.get("from") || params.get("to"))) {
         const kind = normalizeDateRangeKind(params.get("range") || "custom");
         this.dateRange = {
           kind,
@@ -1396,9 +1680,15 @@ function palinexApp() {
       }
 
       this.view = view;
+      this.activityTab = activityTab;
+      this.experimentsTab = experimentsTab;
+      this.settingsTab = settingsTab;
+      this.insightsSection = insightsSection;
+      this.projectTab = projectTab;
+      this.selectedProjectId = selectedProjectId;
       this.sidebarMobileOpen = false;
 
-      if (view === "sessions") {
+      if (view === "activity" && activityTab === "sessions") {
         this.sessionReturnHash = params.get("return") || "";
         this.sessionFilter.source = source;
         this.sessionFilter.projectId = projectId;
@@ -1436,8 +1726,9 @@ function palinexApp() {
       this.selectedSession = null;
       detailReq++;
 
-      if (view === "overview") {
+      if (view === "home") {
         this.updateUrlWithDateRange();
+        if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
         if (!this.overview && !this.overviewLoading) {
           await this.loadOverview();
         } else {
@@ -1446,132 +1737,163 @@ function palinexApp() {
             this.renderCharts();
           });
         }
-      } else if (view === "workload") {
-        await this.loadWorkloadView();
-      } else if (view === "evolution") {
-        this.updateUrlWithDateRange();
-        await Promise.all([this.loadEvolution(), this.loadHarnessAttribution()]);
-      } else if (view === "insights") {
-        this.insightCategory = params.get("category") || "all";
-        const insightProjectRaw = params.get("project_id") || params.get("project");
-        this.insightProjectId = insightProjectRaw && /^\d+$/.test(insightProjectRaw) ? Number(insightProjectRaw) : "";
-        this.insightSource = params.get("source") || "";
-        const insightRaw = params.get("insight");
-        const insightId = insightRaw && /^\d+$/.test(insightRaw) ? Number(insightRaw) : null;
-        this.selectedInsightId = insightId;
-        this.updateUrlWithDateRange();
-        await this.loadInsights();
-        if (insightId) {
-          const tabParam = params.get("tab") || "supporting";
-          const evFrom = params.get("ev_from");
-          const evTo = params.get("ev_to");
-          await this.loadInsightDetail(insightId, {
-            tab: tabParam,
-            from: evFrom === null ? undefined : evFrom,
-            to: evTo === null ? undefined : evTo,
-          });
+        await this.loadHomeData();
+        await this.$nextTick(() => {
+          this.setupChartObserver();
+          this.renderCharts();
+        });
+      } else if (view === "projects") {
+        if (this.selectedProjectId) {
+          if (Number(this.optimizerProjectId) !== Number(this.selectedProjectId)) {
+            this.optimizerDetail = null;
+            this.optimizerNotice = "";
+          }
+          this.optimizerProjectId = this.selectedProjectId;
+          await this.loadProjectDetailData(this.selectedProjectId);
         } else {
-          insightDetailReq++;
-          this.insightDetail = null;
-          this.insightDetailError = "";
-          this.insightDetailLoading = false;
-          this.insightSessions = null;
-          this.insightSessionsError = "";
-          this.insightSessionsLoading = false;
+          this.projectIntel = null;
+          this.projectIntelError = "";
+          this.projectAbandoned = [];
+          this.projectAbandonedError = "";
+          this.projectHandoff = null;
+          this.projectHandoffError = "";
+          if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
         }
-      } else if (view === "opportunities") {
-        this.opportunitySection = params.get("section") || "all";
-        const oppProjectRaw = params.get("project_id");
-        this.opportunityProjectId = oppProjectRaw && /^\d+$/.test(oppProjectRaw) ? Number(oppProjectRaw) : "";
-        this.opportunitySource = params.get("source") || "";
-        this.selectedOpportunityId = params.get("id") || null;
-        this.updateUrlWithDateRange();
-        await this.loadOpportunities();
-      } else if (view === "optimizer") {
-        const projectRaw = params.get("project_id") || params.get("project");
-        this.optimizerProjectId = projectRaw && /^\d+$/.test(projectRaw) ? Number(projectRaw) : null;
-        const tabParam = params.get("tab");
-        this.optimizerTab = ["context", "instructions", "handoffs", "history"].includes(tabParam)
-          ? tabParam
-          : "context";
-        const artifactParam = params.get("artifact");
-        this.optimizerArtifactType = this.optimizerArtifactOptions.some((a) => a.key === artifactParam)
-          ? artifactParam
-          : this.defaultArtifactForTab(this.optimizerTab);
-        const detailParam = params.get("detail");
-        this.optimizerRequestedArtifactId = detailParam && /^\d+$/.test(detailParam) ? Number(detailParam) : null;
-        if (!params.get("tab") && !params.get("detail")) this.optimizerDetail = null;
-        this.optimizerNotice = "";
-        await this.loadOptimizer();
-      } else if (view === "benchmarks") {
-        const tabParam = params.get("tab") || (segments[0] === "arena" ? "runs" : "library");
-        this.benchTab = ["library", "create", "runs", "results"].includes(tabParam) ? tabParam : "library";
-        const modeParam = params.get("mode");
-        if (["description", "session", "import"].includes(modeParam)) this.benchCreateMode = modeParam;
-        else this.benchCreateMode = "description";
-        const benchParam = params.get("benchmark");
-        this.benchSelectedId = benchParam && /^\d+$/.test(benchParam) ? Number(benchParam) : null;
-        const sessionParam = params.get("session");
-        if (sessionParam) {
-          this.benchTab = "create";
-          this.benchCreateMode = "session";
-          this.benchCreateSessionId = sessionParam;
-        }
-        await this.loadBenchmarks();
-        const tasks = [this.loadModelAdvisor()];
-        if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
-        if (this.benchTab === "create" && this.benchCreateMode === "session") tasks.push(this.loadBenchSessionOptions());
-        if (this.benchTab === "runs" || this.benchTab === "results") {
-          tasks.push(this.loadArenaRuns());
-          tasks.push(this.loadAbRuns());
-        }
-        if (this.benchTab === "runs") {
-          tasks.push(this.loadArenaModelsPool());
-          tasks.push(this.loadAbArtifacts());
-          if (this.arenaActiveRunId) tasks.push(this.loadArenaRun(this.arenaActiveRunId, true));
-        }
-        const envParam = params.get("env");
-        if (envParam && /^\d+$/.test(envParam)) {
-          this.benchTab = "create";
-          this.benchCreateMode = "description";
-          tasks.push(this.prefillBenchmarkFromEnvironment(Number(envParam)));
-        }
-        await Promise.all(tasks);
-      } else if (view === "leaderboard") {
-        const benchParam = params.get("benchmark");
-        this.leaderboardBenchmarkId = benchParam && /^\d+$/.test(benchParam) ? Number(benchParam) : "";
-        const objParam = params.get("objective");
-        this.leaderboardObjective = this.leaderboardObjectiveOptions.some((o) => o.key === objParam)
-          ? objParam
-          : "best_quality";
-        const modeParam = params.get("mode");
-        this.leaderboardMode = modeParam === "exploratory" ? "exploratory" : "matched";
-        await this.loadBenchmarks();
-        if (!this.leaderboardBenchmarkId) {
-          const selected = this.benchSelectedId
-            ? (this.benchmarks || []).find((b) => Number(b.id) === Number(this.benchSelectedId))
-            : null;
-          if (this.isDemoMode()) {
-            const personalized = this.findPersonalizedBenchmark();
-            const scope = selected && this.isPersonalizedBenchmark(selected) ? selected : personalized || selected;
-            if (scope) this.leaderboardBenchmarkId = String(scope.id);
-          } else if (selected) {
-            this.leaderboardBenchmarkId = String(selected.id);
+      } else if (view === "activity") {
+        if (activityTab === "timeline") {
+          this.updateUrlWithDateRange();
+          await this.loadEvolution();
+          await this.$nextTick(() => {
+            this.setupEvolutionChartObserver();
+            this.renderEvolutionChart();
+          });
+        } else if (activityTab === "workload") {
+          this.updateUrlWithDateRange();
+          await this.loadWorkloadView();
+        } else if (activityTab === "attribution") {
+          this.updateUrlWithDateRange();
+          await this.loadHarnessAttribution();
+        } else if (activityTab === "insights") {
+          if (insightsSection === "opportunities") {
+            this.opportunitySection = params.get("section") || "all";
+            const oppProjectRaw = params.get("project_id");
+            this.opportunityProjectId = oppProjectRaw && /^\d+$/.test(oppProjectRaw) ? Number(oppProjectRaw) : "";
+            this.opportunitySource = params.get("source") || "";
+            this.selectedOpportunityId = params.get("id") || null;
+            this.updateUrlWithDateRange();
+            await this.loadOpportunities();
+          } else {
+            this.insightCategory = params.get("category") || "all";
+            const insightProjectRaw = params.get("project_id") || params.get("project");
+            this.insightProjectId = insightProjectRaw && /^\d+$/.test(insightProjectRaw) ? Number(insightProjectRaw) : "";
+            this.insightSource = params.get("source") || "";
+            const insightRaw = params.get("insight");
+            const insightId = insightRaw && /^\d+$/.test(insightRaw) ? Number(insightRaw) : null;
+            this.selectedInsightId = insightId;
+            this.updateUrlWithDateRange();
+            await this.loadInsights();
+            if (insightId) {
+              const rawTab = params.get("tab");
+              const tabParam = ["supporting", "eligible", "comparison", "examples", "methodology"].includes(rawTab)
+                ? rawTab
+                : "supporting";
+              const evFrom = params.get("ev_from");
+              const evTo = params.get("ev_to");
+              await this.loadInsightDetail(insightId, {
+                tab: tabParam,
+                from: evFrom === null ? undefined : evFrom,
+                to: evTo === null ? undefined : evTo,
+              });
+            } else {
+              insightDetailReq++;
+              this.insightDetail = null;
+              this.insightDetailError = "";
+              this.insightDetailLoading = false;
+              this.insightSessions = null;
+              this.insightSessionsError = "";
+              this.insightSessionsLoading = false;
+            }
           }
         }
-        await this.loadLeaderboard();
-      } else if (view === "environments") {
-        this.environmentsStatusFilter = params.get("status") || "";
-        const projectParam = params.get("project_id") || params.get("project");
-        this.environmentsProjectFilter = projectParam && /^\d+$/.test(projectParam) ? Number(projectParam) : null;
-        const idParam = params.get("id");
-        this.envSelectedId = idParam && /^\d+$/.test(idParam) ? Number(idParam) : null;
-        await Promise.all([this.loadEnvironments(), this.loadEnvironmentBackends()]);
-        if (this.envSelectedId) await this.openEnvironmentDetail(this.envSelectedId);
-      } else if (view === "sources" || view === "settings") {
-        await this.loadDataQuality();
-        if (!this.semanticStatus && !this.semanticLoading) {
-          await this.loadSemanticStatus();
+      } else if (view === "experiments") {
+        if (experimentsTab === "benchmarks") {
+          const modeParam = params.get("mode");
+          if (["description", "session", "import"].includes(modeParam)) this.benchCreateMode = modeParam;
+          else this.benchCreateMode = "description";
+          const benchParam = params.get("benchmark");
+          this.benchSelectedId = benchParam && /^\d+$/.test(benchParam) ? Number(benchParam) : null;
+          const sessionParam = params.get("session");
+          if (sessionParam) {
+            this.benchTab = "create";
+            this.benchCreateMode = "session";
+            this.benchCreateSessionId = sessionParam;
+          }
+          await this.loadBenchmarks();
+          const tasks = [this.loadModelAdvisor()];
+          if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
+          if (this.benchTab === "create" && this.benchCreateMode === "session") tasks.push(this.loadBenchSessionOptions());
+          if (this.benchTab === "results") tasks.push(this.loadArenaRuns());
+          const envParam = params.get("env");
+          if (envParam && /^\d+$/.test(envParam)) {
+            this.benchTab = "create";
+            this.benchCreateMode = "description";
+            tasks.push(this.prefillBenchmarkFromEnvironment(Number(envParam)));
+          }
+          await Promise.all(tasks);
+        } else if (experimentsTab === "runs") {
+          const benchParam = params.get("benchmark");
+          if (benchParam && /^\d+$/.test(benchParam)) this.benchSelectedId = Number(benchParam);
+          await this.loadBenchmarks();
+          const tasks = [this.loadArenaRuns(), this.loadAbRuns(), this.loadArenaModelsPool(), this.loadAbArtifacts()];
+          if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
+          const arenaRunParam = params.get("arena_run");
+          if (arenaRunParam && /^\d+$/.test(arenaRunParam)) tasks.push(this.loadArenaRun(Number(arenaRunParam), true));
+          else if (this.arenaActiveRunId) tasks.push(this.loadArenaRun(this.arenaActiveRunId, true));
+          const abRunParam = params.get("ab_run");
+          if (abRunParam && /^\d+$/.test(abRunParam)) tasks.push(this.loadAbRun(Number(abRunParam), true));
+          await Promise.all(tasks);
+        } else if (experimentsTab === "leaderboard") {
+          const benchParam = params.get("benchmark");
+          this.leaderboardBenchmarkId = benchParam && /^\d+$/.test(benchParam) ? Number(benchParam) : "";
+          const objParam = params.get("objective");
+          this.leaderboardObjective = this.leaderboardObjectiveOptions.some((o) => o.key === objParam)
+            ? objParam
+            : "best_quality";
+          const modeParam = params.get("mode");
+          this.leaderboardMode = modeParam === "exploratory" ? "exploratory" : "matched";
+          await this.loadBenchmarks();
+          if (!this.leaderboardBenchmarkId) {
+            const selected = this.benchSelectedId
+              ? (this.benchmarks || []).find((b) => Number(b.id) === Number(this.benchSelectedId))
+              : null;
+            if (this.isDemoMode()) {
+              const personalized = this.findPersonalizedBenchmark();
+              const scope = selected && this.isPersonalizedBenchmark(selected) ? selected : personalized || selected;
+              if (scope) this.leaderboardBenchmarkId = String(scope.id);
+            } else if (selected) {
+              this.leaderboardBenchmarkId = String(selected.id);
+            }
+          }
+          await this.loadLeaderboard();
+        } else if (experimentsTab === "environments") {
+          this.environmentsStatusFilter = params.get("status") || "";
+          const projectParam = params.get("project_id") || params.get("project");
+          this.environmentsProjectFilter = projectParam && /^\d+$/.test(projectParam) ? Number(projectParam) : null;
+          const idParam = params.get("id");
+          this.envSelectedId = idParam && /^\d+$/.test(idParam) ? Number(idParam) : null;
+          await Promise.all([this.loadEnvironments(), this.loadEnvironmentBackends()]);
+          if (this.envSelectedId) await this.openEnvironmentDetail(this.envSelectedId);
+        }
+      } else if (view === "settings") {
+        if (settingsTab === "sources") {
+          await this.loadDataQuality();
+          if (!this.semanticStatus && !this.semanticLoading) {
+            await this.loadSemanticStatus();
+          }
+        } else {
+          const projectParam = params.get("project_id");
+          this.diagnosticsProjectId = projectParam && /^\d+$/.test(projectParam) ? projectParam : "";
+          await this.loadDiagnostics(this.diagnosticsProjectId);
         }
       } else if (view === "search") {
         const q = params.get("q") || "";
@@ -1587,6 +1909,625 @@ function palinexApp() {
           this.searchSelectedIndex = 0;
         }
       }
+    },
+
+    openProjectDetail(id) {
+      this.closeMobileSidebar();
+      if (!id) {
+        this.navigate("#/projects");
+        return;
+      }
+      this.navigate("#/projects?id=" + encodeURIComponent(id));
+    },
+
+    closeProjectDetail() {
+      this.navigate("#/projects");
+    },
+
+    setProjectTab(tab) {
+      if (!["intelligence", "handoff", "optimizer", "sessions"].includes(tab)) return;
+      if (!this.selectedProjectId) return;
+      this.projectTab = tab;
+      const params = new URLSearchParams();
+      params.set("id", String(this.selectedProjectId));
+      if (tab !== "intelligence") params.set("tab", tab);
+      this.closeMobileSidebar();
+      this.navigate("#/projects?" + params.toString());
+    },
+
+    selectedProject() {
+      return (this.projects || []).find((p) => Number(p.id) === Number(this.selectedProjectId)) || null;
+    },
+
+    selectedProjectIntel() {
+      if (!this.projectIntel) return null;
+      return Number(this.projectIntel.project_id) === Number(this.selectedProjectId) ? this.projectIntel : null;
+    },
+
+    async loadProjectDetailData(projectId) {
+      const id = Number(projectId);
+      if (!id) return;
+      this.optimizerProjectId = id;
+      const tasks = [
+        this.loadProjectIntelligence(id),
+        this.loadProjectAbandoned(id),
+        this.loadProjectSessions(id),
+      ];
+      if (this.projectTab === "handoff") tasks.push(this.loadProjectHandoff(id, this.handoffBudget));
+      if (this.projectTab === "optimizer") tasks.push(this.loadOptimizer());
+      await Promise.all(tasks);
+    },
+
+    async loadProjectIntelligence(id) {
+      const projectId = Number(id);
+      if (!projectId) return;
+      this.projectIntelLoading = true;
+      this.projectIntelError = "";
+      if (!this.projectIntel || Number(this.projectIntel.project_id) !== projectId) this.projectIntel = null;
+      try {
+        const data = await fetchJson("/api/projects/" + projectId + "/intelligence");
+        if (Number(this.selectedProjectId) !== projectId) return;
+        this.projectIntel = data;
+      } catch (err) {
+        if (Number(this.selectedProjectId) !== projectId) return;
+        this.projectIntelError = "Could not load project intelligence: " + err.message;
+      } finally {
+        if (Number(this.selectedProjectId) === projectId) this.projectIntelLoading = false;
+      }
+    },
+
+    async loadProjectAbandoned(id) {
+      const projectId = Number(id);
+      if (!projectId) return;
+      this.projectAbandonedLoading = true;
+      this.projectAbandonedError = "";
+      this.projectAbandoned = [];
+      try {
+        const rows = await fetchJson("/api/abandoned-work?project_id=" + encodeURIComponent(projectId));
+        if (Number(this.selectedProjectId) !== projectId) return;
+        this.projectAbandoned = Array.isArray(rows) ? rows : [];
+      } catch (err) {
+        if (Number(this.selectedProjectId) !== projectId) return;
+        this.projectAbandoned = [];
+        this.projectAbandonedError = "Could not load unresolved work: " + err.message;
+      } finally {
+        if (Number(this.selectedProjectId) === projectId) this.projectAbandonedLoading = false;
+      }
+    },
+
+    async loadProjectSessions(id) {
+      const projectId = Number(id);
+      if (!projectId) return;
+      this.projectSessionsLoading = true;
+      this.projectSessionsError = "";
+      this.projectSessions = [];
+      try {
+        const rows = await fetchJson("/api/sessions?project_id=" + encodeURIComponent(projectId) + "&limit=50");
+        if (Number(this.selectedProjectId) !== projectId) return;
+        this.projectSessions = Array.isArray(rows) ? rows : [];
+        this.registerModelNames(this.projectSessions.map((s) => s.primary_model).filter(Boolean));
+      } catch (err) {
+        if (Number(this.selectedProjectId) !== projectId) return;
+        this.projectSessions = [];
+        this.projectSessionsError = "Could not load project sessions: " + err.message;
+      } finally {
+        if (Number(this.selectedProjectId) === projectId) this.projectSessionsLoading = false;
+      }
+    },
+
+    async loadProjectHandoff(projectId, budget = this.handoffBudget) {
+      const id = Number(projectId);
+      if (!id) return;
+      this.projectHandoffLoading = true;
+      this.projectHandoffError = "";
+      if (this.projectHandoff && Number(this.projectHandoff.project_id) !== id) {
+        this.projectHandoff = null;
+      }
+      try {
+        const data = await fetchJson("/api/projects/" + id + "/handoff", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ budget: budget || "standard" }),
+        });
+        if (Number(this.selectedProjectId) !== id) return;
+        this.projectHandoff = data;
+        if (data?.budget && ["compact", "standard", "detailed"].includes(data.budget)) {
+          this.handoffBudget = data.budget;
+        }
+      } catch (err) {
+        if (Number(this.selectedProjectId) !== id) return;
+        this.projectHandoff = null;
+        this.projectHandoffError = "Could not generate handoff: " + err.message;
+      } finally {
+        if (Number(this.selectedProjectId) === id) this.projectHandoffLoading = false;
+      }
+    },
+
+    setHandoffBudget(budget) {
+      if (!["compact", "standard", "detailed"].includes(budget)) return;
+      this.handoffBudget = budget;
+      this.handoffCopied = false;
+      if (this.selectedProjectId) this.loadProjectHandoff(this.selectedProjectId, budget);
+    },
+
+    async copyHandoffMarkdown() {
+      const text = this.projectHandoff?.markdown || "";
+      if (!text) return;
+      const ok = await this.copyText(text);
+      if (ok) {
+        this.handoffCopied = true;
+        if (handoffCopiedTimer) clearTimeout(handoffCopiedTimer);
+        handoffCopiedTimer = setTimeout(() => {
+          this.handoffCopied = false;
+        }, 2000);
+      } else {
+        this.setToast("Clipboard unavailable. Select and copy the handoff preview text.", true);
+      }
+    },
+
+    copyText(text) {
+      if (!text) return Promise.resolve(false);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          return navigator.clipboard.writeText(text).then(
+            () => true,
+            () => this.fallbackCopyText(text)
+          );
+        }
+      } catch {}
+      return Promise.resolve(this.fallbackCopyText(text));
+    },
+
+    fallbackCopyText(text) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-1000px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    },
+
+    openProjectSession(sessionId) {
+      if (!sessionId) return;
+      const params = new URLSearchParams();
+      if (this.selectedProjectId) {
+        params.set("return", "#/projects?id=" + encodeURIComponent(this.selectedProjectId) + "&tab=sessions");
+      }
+      this.closeMobileSidebar();
+      this.navigate("#/sessions/" + encodeURIComponent(sessionId) + (params.toString() ? "?" + params.toString() : ""));
+    },
+
+    projectLastActive(project) {
+      return project?.last_active || project?.last_session_at || project?.last_active_at || project?.last_activity || "";
+    },
+
+    projectActivityMs(project) {
+      const parsed = parseDate(this.projectLastActive(project));
+      return parsed ? parsed.getTime() : 0;
+    },
+
+    homeProject() {
+      const kind = normalizeDateRangeKind(this.dateRange?.kind);
+      const filtered = kind !== "all";
+      let candidates = this.projects || [];
+      if (filtered && this.overview && Array.isArray(this.overview.top_projects)) {
+        const byId = new Map(candidates.map((p) => [String(p.id), p]));
+        candidates = this.overview.top_projects.map((tp) => {
+          const existing = byId.get(String(tp.id)) || {};
+          return {
+            ...existing,
+            ...tp,
+            last_active: tp.last_active || existing.last_active || "",
+          };
+        });
+      }
+      if (!candidates.length) return null;
+      return candidates.slice().sort((a, b) => {
+        const diff = this.projectActivityMs(b) - this.projectActivityMs(a);
+        if (diff !== 0) return diff;
+        return String(a.name || "").localeCompare(String(b.name || ""));
+      })[0] || null;
+    },
+
+    homeDiagnostics() {
+      const items = Array.isArray(this.diagnosticsReport?.diagnostics) ? this.diagnosticsReport.diagnostics.slice() : [];
+      const rank = (sev) => {
+        const s = String(sev || "").toLowerCase();
+        if (s === "critical" || s === "high" || s === "error") return 0;
+        if (s === "warning" || s === "medium" || s === "warn") return 1;
+        return 2;
+      };
+      items.sort((a, b) => rank(a.severity) - rank(b.severity));
+      return items.slice(0, 4);
+    },
+
+    async loadHomeData() {
+      if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
+      const project = this.homeProject();
+      if (project) {
+        await this.loadHomeIntelligence(project.id);
+      } else {
+        this.homeIntel = null;
+        this.homeIntelProjectId = null;
+        this.homeIntelError = "";
+      }
+      if (!this.diagnosticsLoading) {
+        await this.loadDiagnostics("");
+      }
+      await Promise.allSettled([this.loadArenaRuns(), this.loadAbRuns()]);
+    },
+
+    async loadHomeIntelligence(projectId) {
+      const id = Number(projectId);
+      if (!id) return;
+      this.homeIntelLoading = true;
+      this.homeIntelError = "";
+      if (this.homeIntelProjectId !== id) this.homeIntel = null;
+      try {
+        const data = await fetchJson("/api/projects/" + id + "/intelligence");
+        this.homeIntel = data;
+        this.homeIntelProjectId = id;
+      } catch (err) {
+        this.homeIntel = null;
+        this.homeIntelError = "Could not load project intelligence: " + err.message;
+      } finally {
+        this.homeIntelLoading = false;
+      }
+    },
+
+    async resumeHomeProject() {
+      const project = this.homeProject();
+      if (!project || this.homeHandoffBusy) return;
+      this.homeHandoffBusy = true;
+      try {
+        const handoff = await fetchJson("/api/projects/" + project.id + "/handoff", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ budget: "standard" }),
+        });
+        this.projectHandoff = handoff;
+        this.handoffBudget = handoff?.budget || "standard";
+        const ok = await this.copyText(handoff?.markdown || "");
+        this.handoffCopied = ok;
+        if (ok) {
+          this.setToast("Handoff copied to clipboard.");
+          if (handoffCopiedTimer) clearTimeout(handoffCopiedTimer);
+          handoffCopiedTimer = setTimeout(() => {
+            this.handoffCopied = false;
+          }, 2000);
+        } else {
+          this.setToast("Clipboard unavailable. Opening the handoff so you can copy it.", true);
+          this.navigate("#/projects?id=" + encodeURIComponent(project.id) + "&tab=handoff");
+        }
+      } catch (err) {
+        this.setToast("Could not generate handoff: " + err.message, true);
+      } finally {
+        this.homeHandoffBusy = false;
+      }
+    },
+
+    openHomeHandoff() {
+      const project = this.homeProject();
+      if (!project) return;
+      this.closeMobileSidebar();
+      this.navigate("#/projects?id=" + encodeURIComponent(project.id) + "&tab=handoff");
+    },
+
+    openHomeLastSession() {
+      const id = this.homeIntel?.last_session_id;
+      if (id) this.jumpToSession(id);
+    },
+
+    async loadDiagnostics(projectId = this.diagnosticsProjectId) {
+      this.diagnosticsLoading = true;
+      this.diagnosticsError = "";
+      const pid = projectId && /^\d+$/.test(String(projectId)) ? String(projectId) : "";
+      this.diagnosticsProjectId = pid;
+      const params = new URLSearchParams();
+      if (pid) params.set("project_id", pid);
+      const q = params.toString();
+      try {
+        this.diagnosticsReport = await fetchJson("/api/diagnostics" + (q ? "?" + q : ""));
+      } catch (err) {
+        this.diagnosticsReport = null;
+        this.diagnosticsError = "Could not load diagnostics: " + err.message;
+      } finally {
+        this.diagnosticsLoading = false;
+      }
+    },
+
+    diagnosticKey(diag) {
+      if (!diag) return "";
+      return String(diag.id || diag.category + ":" + diag.title);
+    },
+
+    diagnosticSeverityClass(severity) {
+      const s = String(severity || "").toLowerCase();
+      if (s === "critical" || s === "high" || s === "error") return "status-failed";
+      if (s === "warning" || s === "medium" || s === "warn") return "status-draft";
+      return "status-candidate";
+    },
+
+    inspectDiagnostic(diag) {
+      this.selectedDiagnosticId = this.diagnosticKey(diag);
+      this.navigate("#/settings?tab=diagnostics");
+    },
+
+    openDiagnosticsTab() {
+      this.navigate("#/settings?tab=diagnostics");
+    },
+
+    setDiagnosticsProjectFilter() {
+      const params = new URLSearchParams();
+      params.set("tab", "diagnostics");
+      if (this.diagnosticsProjectId) params.set("project_id", String(this.diagnosticsProjectId));
+      this.navigate("#/settings?" + params.toString());
+    },
+
+    displayModel(model) {
+      const value = String(model || "");
+      const prefix = "accounts/fireworks/models/";
+      return value.startsWith(prefix) ? value.slice(prefix.length) : value;
+    },
+
+    recentExperimentRows() {
+      const rows = [];
+      for (const r of this.arenaRuns || []) {
+        rows.push({
+          key: "arena-" + r.id,
+          kind: "arena",
+          id: r.id,
+          kindLabel: "Arena",
+          title: "Run #" + r.id + (r.benchmark_id ? " · benchmark #" + r.benchmark_id : ""),
+          status: r.status || "unknown",
+          statusLabel: r.status || "unknown",
+          evaluatedLabel: this.fmtNum(r.completed_requests || 0) + "/" + this.fmtNum(r.total_requests || 0) + " evaluated",
+          models: r.models || [],
+          cost: Number(r.estimated_cost_usd || 0),
+          created_at: r.created_at || "",
+        });
+      }
+      for (const r of this.abRuns || []) {
+        let evaluatedLabel = Math.round(Number(r.baseline_evaluation_coverage || 0) * 100) + "% evaluated";
+        if (this.abDetail && Number(this.abDetail.id) === Number(r.id)) {
+          const totalTasks = (this.abDetail.tasks || []).length;
+          evaluatedLabel = this.fmtNum(this.abDetail.matched_evaluated_tasks || 0) + "/" + this.fmtNum(totalTasks) + " evaluated";
+        }
+        rows.push({
+          key: "ab-" + r.id,
+          kind: "ab",
+          id: r.id,
+          kindLabel: "Context A/B",
+          title: "A/B #" + r.id + (r.artifact_title ? " · " + r.artifact_title : ""),
+          status: r.status || "unknown",
+          statusLabel: r.status || "unknown",
+          evaluatedLabel,
+          models: r.models || [],
+          cost: Number(r.baseline_cost_usd || 0) + Number(r.optimized_cost_usd || 0),
+          created_at: r.created_at || "",
+        });
+      }
+      rows.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+      return rows.slice(0, 6);
+    },
+
+    openExperimentRow(row) {
+      if (!row) return;
+      this.openExperimentRun(row.kind, row.id);
+    },
+
+    openExperimentRun(kind, id) {
+      if (!id) return;
+      this.closeMobileSidebar();
+      const params = new URLSearchParams({ tab: "runs" });
+      if (kind === "arena") params.set("arena_run", String(id));
+      else params.set("ab_run", String(id));
+      this.navigate("#/experiments?" + params.toString());
+    },
+
+    abIntegrity(detail) {
+      const i = detail?.integrity || {};
+      const quality =
+        i.quality_comparison_valid !== undefined
+          ? Boolean(i.quality_comparison_valid)
+          : Boolean(detail?.quality_comparison_valid);
+      return {
+        executed: Boolean(i.executed),
+        comparable: Boolean(i.comparable),
+        informative: Boolean(i.informative),
+        replicated: Boolean(i.replicated),
+        quality_comparison_valid: quality,
+        cost_comparison_valid: Boolean(i.cost_comparison_valid ?? detail?.cost_comparison_valid),
+      };
+    },
+
+    abIsInconclusive(detail) {
+      if (!detail) return false;
+      const integrity = this.abIntegrity(detail);
+      return detail.comparison_conclusive === false || integrity.quality_comparison_valid === false;
+    },
+
+    abCaveats(detail) {
+      return Array.isArray(detail?.evaluation_caveats) ? detail.evaluation_caveats : [];
+    },
+
+    abTruncationCount(detail, side = "baseline") {
+      const models = Array.isArray(detail?.models) ? detail.models : [];
+      const key = side === "optimized" ? "optimized_truncation_count" : "baseline_truncation_count";
+      return models.reduce((sum, m) => sum + Number(m?.[key] || 0), 0);
+    },
+
+    abContextOverhead(detail) {
+      const models = Array.isArray(detail?.models) ? detail.models : [];
+      return models.reduce((sum, m) => sum + Number(m?.context_overhead_input_tokens || 0), 0);
+    },
+
+    benchmarksStudioTabs() {
+      return [
+        { key: "library", label: "Library" },
+        { key: "create", label: "Create" },
+        { key: "results", label: "Results" },
+      ];
+    },
+
+    benchmarkCapabilityInfo(item) {
+      const benchmark = item?.benchmark ? item.benchmark : item;
+      const hidden = item?.hidden_tests || [];
+      const verificationTypes = hidden.map((h) => String(h.verification_type || ""));
+      const split = splitBenchmarkDescription(benchmark?.description);
+      const manifest = split?.manifest || {};
+      const metaText = [
+        benchmark?.name,
+        benchmark?.description,
+        benchmark?.origin,
+        benchmark?.language,
+        benchmark?.capability_kind,
+        benchmark?.capability_type,
+        benchmark?.suite_kind,
+        manifest?.capability_kind,
+        manifest?.capability_type,
+        manifest?.suite_kind,
+        manifest?.kind,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      const hasPythonExecTask = verificationTypes.some((t) => /python|py_exec|exec_python/i.test(t));
+      const hasPatchTask =
+        verificationTypes.some((t) => /git_patch_test/i.test(t)) || Boolean(benchmark?.has_executable_tasks);
+      if (/capability_executable|python_exec|executable python|python executable/.test(metaText) || hasPythonExecTask) {
+        return {
+          label: "Executable Python · capability_executable",
+          shortLabel: "Executable Python",
+          code: "capability_executable",
+          cls: "capability-executable",
+        };
+      }
+      if (hasPatchTask || /git_patch_test|executable patch/.test(metaText)) {
+        return {
+          label: "Executable Patch · capability_executable",
+          shortLabel: "Executable Patch",
+          code: "capability_executable",
+          cls: "capability-executable",
+        };
+      }
+      return {
+        label: "Structured JSON · capability_structured",
+        shortLabel: "Structured JSON",
+        code: "capability_structured",
+        cls: "capability-structured",
+      };
+    },
+
+    taskCapabilityInfo(task) {
+      const hidden = this.taskHiddenTest(task);
+      const type = String(hidden?.verification_type || "").toLowerCase();
+      if (/python|py_exec|exec_python/.test(type)) {
+        return { label: "Executable Python", code: "capability_executable", cls: "capability-executable" };
+      }
+      if (type === "git_patch_test") {
+        return { label: "Executable Patch", code: "capability_executable", cls: "capability-executable" };
+      }
+      return { label: "Structured JSON", code: "capability_structured", cls: "capability-structured" };
+    },
+
+    async generatePythonExecSuite() {
+      if (this.pythonExecBusy) return;
+      this.pythonExecBusy = true;
+      this.pythonExecError = "";
+      this.pythonExecNotice = "";
+      try {
+        const body = { verify_now: true };
+        if (String(this.pythonExecName || "").trim()) body.name = this.pythonExecName.trim();
+        const detail = await fetchJson("/api/benchmarks/generate-python-exec", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const newId = detail?.benchmark?.id;
+        const notice = "Generated executable Python suite with " + pluralize((detail?.tasks || []).length, "task") + ".";
+        await this.loadBenchmarks();
+        if (newId) {
+          this.experimentsTab = "benchmarks";
+          this.benchTab = "library";
+          await this.loadBenchmarkDetail(newId);
+          if (history.replaceState) {
+            history.replaceState(null, "", this.benchHash({ tab: "library", benchmark: newId }));
+          }
+        }
+        this.pythonExecNotice = notice;
+        this.pythonExecName = "";
+      } catch (err) {
+        this.pythonExecError = "Could not generate executable Python suite: " + err.message;
+      } finally {
+        this.pythonExecBusy = false;
+      }
+    },
+
+    setActivityTab(tab) {
+      if (!["timeline", "workload", "sessions", "attribution", "insights"].includes(tab)) return;
+      this.activityTab = tab;
+      const params = new URLSearchParams();
+      if (tab !== "timeline") params.set("tab", tab);
+      if (tab === "insights" && this.insightsSection === "opportunities") params.set("kind", "opportunities");
+      const q = params.toString();
+      this.closeMobileSidebar();
+      this.navigate("#/activity" + (q ? "?" + q : ""));
+    },
+
+    setInsightsSection(section) {
+      if (!["insights", "opportunities"].includes(section)) return;
+      this.insightsSection = section;
+      const params = new URLSearchParams();
+      params.set("tab", "insights");
+      const range = dateRangeParamsFromState(this.dateRange);
+      for (const [k, v] of range.entries()) params.set(k, v);
+      if (section === "opportunities") {
+        params.set("kind", "opportunities");
+        if (this.opportunityProjectId) params.set("project_id", String(this.opportunityProjectId));
+        if (this.opportunitySource) params.set("source", this.opportunitySource);
+        if (this.opportunitySection && this.opportunitySection !== "all") params.set("section", this.opportunitySection);
+        if (this.selectedOpportunityId) params.set("id", this.selectedOpportunityId);
+      } else {
+        if (this.insightCategory && this.insightCategory !== "all") params.set("category", this.insightCategory);
+        if (this.insightProjectId) params.set("project_id", String(this.insightProjectId));
+        if (this.insightSource) params.set("source", this.insightSource);
+        if (this.selectedInsightId) params.set("insight", String(this.selectedInsightId));
+      }
+      this.navigate("#/activity?" + params.toString());
+    },
+
+    setExperimentsTab(tab) {
+      if (!["benchmarks", "runs", "leaderboard", "environments"].includes(tab)) return;
+      this.experimentsTab = tab;
+      if (tab === "benchmarks" && !["library", "create", "results"].includes(this.benchTab)) {
+        this.benchTab = "library";
+      }
+      const params = new URLSearchParams();
+      if (tab !== "benchmarks") params.set("tab", tab);
+      else if (this.benchTab && this.benchTab !== "library") params.set("studio", this.benchTab);
+      if ((tab === "runs" || tab === "benchmarks") && this.benchSelectedId) {
+        params.set("benchmark", String(this.benchSelectedId));
+      }
+      const q = params.toString();
+      this.closeMobileSidebar();
+      this.navigate("#/experiments" + (q ? "?" + q : ""));
+    },
+
+    setSettingsTab(tab) {
+      if (!["sources", "diagnostics"].includes(tab)) return;
+      this.settingsTab = tab;
+      this.closeMobileSidebar();
+      this.navigate(tab === "diagnostics" ? "#/settings?tab=diagnostics" : "#/settings");
     },
 
     selectSession(id) {
@@ -1649,7 +2590,10 @@ function palinexApp() {
 
     returnLabel() {
       if (!this.sessionReturnHash) return "";
-      return String(this.sessionReturnHash).startsWith("#/opportunities") ? "Back to opportunity" : "Back to insight";
+      const hash = String(this.sessionReturnHash);
+      if (hash.startsWith("#/opportunities") || hash.includes("kind=opportunities")) return "Back to opportunity";
+      if (hash.startsWith("#/projects")) return "Back to project";
+      return "Back to insight";
     },
 
     activeProjectName() {
@@ -1677,7 +2621,11 @@ function palinexApp() {
     },
 
     sidebarProjects() {
-      const sorted = this.projects.slice().sort((a, b) => a.name.localeCompare(b.name));
+      const sorted = this.projects.slice().sort((a, b) => {
+        const diff = this.projectActivityMs(b) - this.projectActivityMs(a);
+        if (diff !== 0) return diff;
+        return String(a.name || "").localeCompare(String(b.name || ""));
+      });
       if (this.projectsExpanded) return sorted;
       return sorted.slice(0, this.sidebarProjectLimit);
     },
@@ -2324,36 +3272,24 @@ function palinexApp() {
     },
 
     async rescan() {
-      if (this.scanning) return;
+      if (this.scanning || this.isDemoMode()) return;
       this.scanning = true;
-      this.scanNotice = "";
-      this.scanNoticeIsError = false;
+      this.dismissToast();
       clearUiApiCache();
       try {
         const s = await fetchJson("/api/scan", { method: "POST" });
-        let msg = `Scanned ${formatNumber(s.files_scanned)} updated file(s), ${formatNumber(s.files_skipped)} unchanged; indexed ${formatNumber(s.sessions_indexed)} session(s), ${formatNumber(s.events_indexed)} event(s).`;
+        let msg = `Scanned ${pluralize(s.files_scanned, "updated file")}, ${formatNumber(s.files_skipped)} unchanged; indexed ${pluralize(s.sessions_indexed, "session")}, ${pluralize(s.events_indexed, "event")}.`;
         const errors = Array.isArray(s.errors) ? s.errors : [];
         if (errors.length) {
-          this.scanNoticeIsError = true;
-          msg += ` ${errors.length} source issue(s): ${errors.slice(0, 2).join("; ")}${errors.length > 2 ? "…" : ""}`;
+          msg += ` ${pluralize(errors.length, "source issue")}: ${errors.slice(0, 2).join("; ")}${errors.length > 2 ? "…" : ""}`;
         }
-        this.scanNotice = msg;
+        this.setToast(msg, errors.length > 0);
         clearUiApiCache();
         await Promise.all([this.loadStatus(), this.loadProjects()]);
-        if (this.view === "overview" || this.overview) await this.loadOverview();
-        if (this.view === "workload") await this.loadWorkloadView();
-        if (this.view === "sessions") {
-          await this.loadSessions(false);
-          if (this.selectedSessionId) await this.loadSessionDetail(this.selectedSessionId);
-        }
-        if (this.view === "evolution") await this.loadEvolution();
-        if (this.view === "insights") await this.loadInsights();
-        if (this.view === "opportunities") await this.loadOpportunities();
-        if (this.view === "sources" || this.dataQuality) await this.loadDataQuality();
-        if (this.view === "search" && this.searchQuery.trim()) await this.runSearch();
+        if (this.view === "home" || this.overview) await this.loadOverview();
+        await this.refreshCurrentViewData();
       } catch (err) {
-        this.scanNoticeIsError = true;
-        this.scanNotice = "Scan failed: " + err.message;
+        this.setToast("Scan failed: " + err.message, true);
       } finally {
         this.scanning = false;
       }
@@ -2378,19 +3314,14 @@ function palinexApp() {
     async recomputeAttributions() {
       if (this.recomputing) return;
       this.recomputing = true;
-      this.scanNotice = "";
-      this.scanNoticeIsError = false;
+      this.dismissToast();
       try {
         const s = await fetchJson("/api/projects/recompute", { method: "POST" });
-        this.scanNotice = `Re-evaluated ${formatNumber(s.scanned_sessions)} sessions: ${formatNumber(s.explicit)} explicit, ${formatNumber(s.inferred)} inferred, ${formatNumber(s.unresolved)} unresolved, ${formatNumber(s.changed)} changed.`;
+        this.setToast(`Re-evaluated ${pluralize(s.scanned_sessions, "session")}: ${formatNumber(s.explicit)} explicit, ${formatNumber(s.inferred)} inferred, ${formatNumber(s.unresolved)} unresolved, ${formatNumber(s.changed)} changed.`);
         await Promise.all([this.loadDataQuality(), this.loadStatus(), this.loadProjects()]);
-        if (this.view === "sessions") await this.loadSessions(false);
-        if (this.view === "overview" || this.overview) await this.loadOverview();
-        if (this.view === "insights") await this.loadInsights();
-        if (this.view === "opportunities") await this.loadOpportunities();
+        await this.refreshCurrentViewData();
       } catch (err) {
-        this.scanNoticeIsError = true;
-        this.scanNotice = "Project link re-evaluation failed: " + err.message;
+        this.setToast("Project link re-evaluation failed: " + err.message, true);
       } finally {
         this.recomputing = false;
       }
@@ -3065,9 +3996,11 @@ function palinexApp() {
     },
 
     openEvidenceRef(ref, finding = null) {
+      const inOpportunities =
+        this.view === "activity" && this.activityTab === "insights" && this.insightsSection === "opportunities";
       const returnHash = finding
         ? this.insightsHash({ insightId: this.selectedInsightId })
-        : this.view === "opportunities"
+        : inOpportunities
           ? this.opportunitiesHash()
           : "";
       const params = new URLSearchParams();
@@ -3285,7 +4218,7 @@ function palinexApp() {
         const data = await fetchJson("/api/semantic/tasks/rebuild", { method: "POST" });
         await Promise.all([this.loadSemanticTasks(), this.loadSemanticStatus()]);
         this.semanticError = "";
-        this.semanticNotice = "Rebuilt task inventory: " + (data.extracted_tasks ?? 0) + " task(s) extracted.";
+        this.semanticNotice = "Rebuilt task inventory: " + pluralize(data.extracted_tasks ?? 0, "task") + " extracted.";
       } catch (err) {
         this.semanticError = "Rebuild failed: " + err.message;
       } finally {
@@ -3474,7 +4407,11 @@ function palinexApp() {
       this.closeMobileSidebar();
       const params = new URLSearchParams();
       if (projectId) params.set("project_id", String(projectId));
-      if (artifact) params.set("artifact", artifact);
+      if (artifact) {
+        const tab = this.optimizerTabForArtifact(artifact);
+        if (tab !== "context") params.set("tab", tab);
+        params.set("artifact", artifact);
+      }
       const q = params.toString();
       this.navigate("#/optimizer" + (q ? "?" + q : ""));
     },
@@ -3498,8 +4435,14 @@ function palinexApp() {
 
     optimizerTabForArtifact(type) {
       if (type === "handoff_md") return "handoffs";
-      if (type === "repo_map") return "context";
       return "instructions";
+    },
+
+    clearOptimizerRecommendationNotice() {
+      if (String(this.optimizerNotice || "").startsWith("Selected recommendation:")) {
+        this.optimizerNotice = "";
+        this.optimizerNoticeError = false;
+      }
     },
 
     defaultArtifactForTab(tab) {
@@ -3526,28 +4469,33 @@ function palinexApp() {
 
     setOptimizerTab(tab) {
       if (!["context", "instructions", "handoffs", "history"].includes(tab)) return;
+      this.clearOptimizerRecommendationNotice();
       this.optimizerTab = tab;
       if (tab !== "history") this.optimizerArtifactType = this.defaultArtifactForTab(tab);
-      this.navigate(this.optimizerHash());
+      this.navigate(this.optimizerHash({ tab, artifact: this.optimizerArtifactType }));
     },
 
     setOptimizerArtifactType(type) {
+      this.clearOptimizerRecommendationNotice();
       this.optimizerArtifactType = type;
       if (this.optimizerTab !== "history") {
         this.optimizerTab = this.optimizerTabForArtifact(type);
       }
-      this.navigate(this.optimizerHash());
+      this.navigate(this.optimizerHash({ tab: this.optimizerTab, artifact: type }));
     },
 
     applyOptimizerRecommendation(rec) {
       if (!rec) return;
-      this.optimizerArtifactType = rec.artifact_type;
+      const type = rec.artifact_type || this.optimizerArtifactType;
+      this.optimizerArtifactType = type;
       if (rec.recommended_token_budget && ["compact", "standard", "detailed"].includes(rec.recommended_token_budget)) {
         this.optimizerBudget = rec.recommended_token_budget;
       }
-      this.optimizerTab = this.optimizerTabForArtifact(rec.artifact_type);
-      this.optimizerNotice = "Selected recommendation: " + rec.title + ".";
+      this.optimizerTab = this.optimizerTabForArtifact(type);
+      if (this.optimizerTab === "history" || this.optimizerTab === "context") this.optimizerTab = "instructions";
+      this.optimizerNotice = "Selected recommendation: " + rec.title + ". Review the budget and select Generate.";
       this.optimizerNoticeError = false;
+      this.navigate(this.optimizerHash({ tab: this.optimizerTab, artifact: this.optimizerArtifactType }));
     },
 
     async loadOptimizer() {
@@ -3670,29 +4618,47 @@ function palinexApp() {
         else if (line.startsWith("@@")) type = "hunk";
         else if (line.startsWith("+")) type = "add";
         else if (line.startsWith("-")) type = "del";
-        return { type, text: line };
+        let content = line;
+        if (type === "add" || type === "del") content = line.slice(1);
+        else if (type === "hunk") content = line.slice(1);
+        else if (type === "ctx" && line.startsWith(" ")) content = line.slice(1);
+        return { type, text: line, content };
       });
     },
 
     optimizerSplitRows() {
       const rows = [];
-      let pendingDel = null;
+      let dels = [];
+      let adds = [];
       const flush = () => {
-        if (pendingDel !== null) {
-          rows.push({ left: pendingDel, right: "" });
-          pendingDel = null;
+        const count = Math.max(dels.length, adds.length);
+        for (let i = 0; i < count; i += 1) {
+          rows.push({
+            kind: "row",
+            left: i < dels.length ? { type: "del", text: dels[i].content } : null,
+            right: i < adds.length ? { type: "add", text: adds[i].content } : null,
+          });
         }
+        dels = [];
+        adds = [];
       };
       for (const line of this.optimizerDiffLines()) {
-        if (line.type === "del") {
+        if (line.type === "meta") continue;
+        if (line.type === "hunk") {
           flush();
-          pendingDel = line.text;
+          rows.push({ kind: "hunk", text: line.text });
+        } else if (line.type === "del") {
+          if (adds.length) flush();
+          dels.push(line);
         } else if (line.type === "add") {
-          rows.push({ left: pendingDel === null ? "" : pendingDel, right: line.text });
-          pendingDel = null;
+          adds.push(line);
         } else {
           flush();
-          rows.push({ left: line.text, right: line.type === "ctx" ? line.text : "" });
+          rows.push({
+            kind: "row",
+            left: { type: "ctx", text: line.content },
+            right: { type: "ctx", text: line.content },
+          });
         }
       }
       flush();
@@ -3711,16 +4677,27 @@ function palinexApp() {
 
     benchHash({ tab = this.benchTab, benchmark = this.benchSelectedId, mode = this.benchCreateMode } = {}) {
       const params = new URLSearchParams();
-      if (tab && tab !== "library") params.set("tab", tab);
+      if (tab === "runs") {
+        params.set("tab", "runs");
+      } else {
+        params.set("tab", "benchmarks");
+        if (tab && tab !== "library") params.set("studio", tab);
+      }
       if (benchmark) params.set("benchmark", String(benchmark));
       if (tab === "create" && mode && mode !== "description") params.set("mode", mode);
       const q = params.toString();
-      return "#/benchmarks" + (q ? "?" + q : "");
+      return "#/experiments" + (q ? "?" + q : "");
     },
 
     setBenchTab(tab) {
       if (!["library", "create", "runs", "results"].includes(tab)) return;
-      this.benchTab = tab;
+      if (tab === "runs") {
+        this.experimentsTab = "runs";
+        this.benchTab = "library";
+      } else {
+        this.experimentsTab = "benchmarks";
+        this.benchTab = tab;
+      }
       this.navigate(this.benchHash({ tab }));
     },
 
@@ -3744,16 +4721,25 @@ function palinexApp() {
       }
     },
 
+    clearBenchmarkNotices() {
+      this.benchValidateNotice = "";
+      this.benchAuditNotice = "";
+      this.benchAuditError = "";
+      this.benchCreateNotice = "";
+      this.pythonExecNotice = "";
+      this.personalNotice = "";
+    },
+
     async loadBenchmarkDetail(id) {
       if (!id) return;
+      const previousId = this.benchSelectedId;
+      const switching = previousId === null || previousId === undefined || String(previousId) !== String(id);
+      if (switching) this.clearBenchmarkNotices();
       this.benchSelectedId = id;
       this.benchDetailLoading = true;
       this.benchDetailError = "";
       this.benchEditingTasks = false;
       this.benchTaskDrafts = {};
-      this.benchValidateNotice = "";
-      this.benchAuditNotice = "";
-      this.benchAuditError = "";
       try {
         this.benchDetail = await fetchJson("/api/benchmarks/" + encodeURIComponent(id));
         await this.loadBenchAudits(id);
@@ -3794,7 +4780,7 @@ function palinexApp() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        this.benchAuditNotice = "Audit complete: " + this.fmtNum(data.audited_tasks) + " task(s), " + this.fmtNum(data.downgraded_tasks) + " downgraded to draft.";
+        this.benchAuditNotice = "Audit complete: " + pluralize(data.audited_tasks, "task") + ", " + this.fmtNum(data.downgraded_tasks) + " downgraded to draft.";
         await this.loadBenchmarkDetail(this.benchSelectedId);
         await this.loadBenchmarks();
       } catch (err) {
@@ -3848,7 +4834,7 @@ function palinexApp() {
       this.advisorSyncError = "";
       try {
         const data = await fetchJson("/api/benchmarks/model-advisor/sync-aa", { method: "POST" });
-        this.advisorSyncNotice = "Synced " + this.fmtNum(data.models_count) + " model(s) from Artificial Analysis API v2.";
+        this.advisorSyncNotice = "Synced " + pluralize(data.models_count, "model") + " from Artificial Analysis API v2.";
         await this.loadModelAdvisor();
       } catch (err) {
         this.advisorSyncError = "AA sync unavailable: " + err.message;
@@ -3893,7 +4879,9 @@ function palinexApp() {
     },
 
     benchmarkHasExecutableTasks() {
-      return (this.benchDetail?.hidden_tests || []).some((h) => h.verification_type === "git_patch_test");
+      return (this.benchDetail?.hidden_tests || []).some((h) =>
+        ["git_patch_test", "python_exec"].includes(h.verification_type)
+      );
     },
 
     taskHiddenTest(task) {
@@ -3951,6 +4939,7 @@ function palinexApp() {
 
     async selectBenchmark(id, tab = null) {
       this.closeMobileSidebar();
+      if (id && String(id) !== String(this.benchSelectedId)) this.clearBenchmarkNotices();
       if (id) this.leaderboardBenchmarkId = String(id);
       const nextTab = tab || (this.benchTab === "create" ? "library" : this.benchTab);
       this.navigate(this.benchHash({ tab: nextTab, benchmark: id }));
@@ -4054,9 +5043,66 @@ function palinexApp() {
       if (!report) return "";
       const parts = [];
       if (report.passed !== undefined) parts.push(report.passed ? "checks passed" : "checks failed");
-      if (Array.isArray(report.leakage_findings) && report.leakage_findings.length) parts.push(report.leakage_findings.length + " leakage finding(s)");
-      if (Array.isArray(report.errors) && report.errors.length) parts.push(report.errors.length + " error(s)");
+      if (Array.isArray(report.leakage_findings) && report.leakage_findings.length) parts.push(pluralize(report.leakage_findings.length, "leakage finding"));
+      if (Array.isArray(report.errors) && report.errors.length) parts.push(pluralize(report.errors.length, "error"));
       return parts.join(" · ");
+    },
+
+    taskValidationIssues(task) {
+      const report = this.safeJsonParse(task?.validation_report_json);
+      if (!report || typeof report !== "object") return [];
+      const issues = [];
+      const seen = new Set();
+      const add = (text) => {
+        const value = String(text || "").trim();
+        if (!value || seen.has(value)) return;
+        seen.add(value);
+        issues.push(value);
+      };
+      if (Array.isArray(report.errors)) {
+        for (const err of report.errors) add(err);
+      }
+      if (Array.isArray(report.checks)) {
+        for (const check of report.checks) {
+          if (!check || check.passed !== false) continue;
+          const name = String(check.name || "check");
+          const details = String(check.details || "").trim();
+          add(details ? name + ": " + details : name + " failed");
+        }
+      }
+      if (Array.isArray(report.leakage_findings)) {
+        for (const finding of report.leakage_findings) add("Leakage: " + finding);
+      }
+      return issues;
+    },
+
+    benchmarkNeedsExecutionCheck() {
+      const detail = this.benchDetail;
+      if (detail && Number(detail.benchmark?.id) === Number(this.benchSelectedId)) {
+        if (
+          detail.benchmark?.is_executable ||
+          String(detail.benchmark?.verification_type || "").toLowerCase() === "python_exec"
+        ) {
+          return true;
+        }
+        const hidden = detail.hidden_tests || [];
+        if (hidden.some((h) => String(h?.verification_type || "").toLowerCase() === "python_exec")) return true;
+        const tasks = detail.tasks || [];
+        if (
+          tasks.some((t) =>
+            t?.is_executable === true ||
+            String(t?.verification_type || "").toLowerCase() === "python_exec" ||
+            String(this.taskVerificationType(t) || "").toLowerCase() === "python_exec"
+          )
+        ) {
+          return true;
+        }
+      }
+      const summary = (this.benchmarks || []).find((b) => Number(b.id) === Number(this.benchSelectedId));
+      return Boolean(
+        summary?.is_executable ||
+        String(summary?.verification_type || "").toLowerCase() === "python_exec"
+      );
     },
 
     validationBadgeClass(status) {
@@ -4162,7 +5208,12 @@ function palinexApp() {
       this.benchValidateBusy = true;
       this.benchValidateNotice = "";
       try {
-        const data = await fetchJson("/api/benchmarks/" + this.benchSelectedId + "/validate", { method: "POST" });
+        const options = { method: "POST" };
+        if (this.benchmarkNeedsExecutionCheck()) {
+          options.headers = { "Content-Type": "application/json" };
+          options.body = JSON.stringify({ run_execution_check: true });
+        }
+        const data = await fetchJson("/api/benchmarks/" + encodeURIComponent(this.benchSelectedId) + "/validate", options);
         this.benchValidateNotice = "Validation complete: " + data.validated + " validated, " + data.failed_validation + " failed.";
         await this.loadBenchmarkDetail(this.benchSelectedId);
         await this.loadBenchmarks();
@@ -4270,9 +5321,17 @@ function palinexApp() {
       await this.loadBenchmarks();
       await this.loadBenchmarkDetail(newId);
       const taskCount = importedTasks !== null ? importedTasks : (detail.tasks || []).length;
-      this.benchCreateNotice = "Created benchmark \"" + detail.benchmark.name + "\" with " + taskCount + " task(s).";
+      this.benchCreateNotice = "Created benchmark \"" + detail.benchmark.name + "\" with " + pluralize(taskCount, "task") + ".";
+      this.experimentsTab = "benchmarks";
       this.benchTab = "library";
       if (history.replaceState) history.replaceState(null, "", this.benchHash({ tab: "library", benchmark: newId }));
+    },
+
+    sanitizeEnvironmentPrefillText(value) {
+      return String(value || "")
+        .replace(/\[REDACTED_REPO_ID_[^\]]*\]/gi, "repository")
+        .replace(/\s+/g, " ")
+        .trim();
     },
 
     async prefillBenchmarkFromEnvironment(envId) {
@@ -4281,16 +5340,18 @@ function palinexApp() {
       try {
         const manifest = await fetchJson("/api/environments/" + encodeURIComponent(envId) + "/export");
         const draft = manifest?.benchmark_task_draft || {};
-        this.benchCreateName = (manifest?.name || "Environment benchmark").trim();
-        const objective = (draft.objective || "").trim();
-        const verify = (draft.verify_command || manifest?.verify_cmd || "").trim();
-        const language = (draft.language || manifest?.language || "").trim();
+        const cleanName = this.sanitizeEnvironmentPrefillText(manifest?.name || draft?.title || "Environment benchmark");
+        this.benchCreateName = cleanName || "Environment benchmark";
+        const objective = this.sanitizeEnvironmentPrefillText(draft.objective || manifest?.objective || "");
+        const verify = this.sanitizeEnvironmentPrefillText(draft.verify_command || manifest?.verify_cmd || "");
+        const language = this.sanitizeEnvironmentPrefillText(draft.language || manifest?.language || "");
+        const baseCommit = this.sanitizeEnvironmentPrefillText(draft.base_commit || manifest?.base_commit || "");
         this.benchCreateLanguage = language;
         this.benchCreateDescription = [
           objective ? "Objective: " + objective : "",
           language ? "Language: " + language : "",
           verify ? "Verify command: " + verify : "",
-          draft.base_commit || manifest?.base_commit ? "Base commit: " + (draft.base_commit || manifest?.base_commit) : "",
+          baseCommit ? "Base commit: " + baseCommit : "",
         ].filter(Boolean).join("\n");
         this.benchCreateNotice = "Prefilled from environment #" + envId + " (" + (manifest?.origin_label || "reconstructed") + "). Review and generate.";
       } catch (err) {
@@ -4311,28 +5372,68 @@ function palinexApp() {
       }
     },
 
+    isBlockedArenaModelToken(model) {
+      const lower = String(model || "").trim().toLowerCase();
+      if (!lower) return true;
+      if (["auto", "unknown", "default", "<synthetic>", "none", "null", "n/a", "unconfigured"].includes(lower)) return true;
+      if (/^gemini-4-hydrogen(?:-|$)/i.test(lower)) return true;
+      if (lower.includes("space-bunny-free")) return true;
+      return false;
+    },
+
+    isRunnableFireworksModel(model) {
+      const raw = String(model || "").trim();
+      if (this.isBlockedArenaModelToken(raw)) return false;
+      const lower = raw.toLowerCase();
+      if (lower.startsWith("accounts/fireworks/models/")) return true;
+      if (lower.includes("fireworks")) return true;
+      const catalogIds = [
+        "qwen4-max",
+        "kimi-k3.1-pro",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "qwen3.8-max",
+        "deepseek-v4p1-flash-1214",
+      ];
+      if (catalogIds.includes(lower)) return true;
+      if (/^(deepseek|qwen|llama|kimi|moonshot|glm|zhipu|minimax|mistral|mixtral)[-_a-z0-9.]*$/i.test(lower)) return true;
+      return false;
+    },
+
     async loadArenaModelsPool() {
-      const pool = new Set(this.arenaAddedModels || []);
+      const pool = new Set();
+      for (const model of this.arenaAddedModels || []) {
+        const raw = String(model || "").trim();
+        if (
+          raw &&
+          !this.isBlockedArenaModelToken(raw) &&
+          (this.isRunnableFireworksModel(raw) || /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(raw))
+        ) {
+          pool.add(raw);
+        }
+      }
       const configuredModel = String(this.semanticStatus?.model || "").trim();
-      if (configuredModel && configuredModel !== "unconfigured") {
+      if (configuredModel && configuredModel !== "unconfigured" && this.isRunnableFireworksModel(configuredModel)) {
         pool.add(configuredModel);
       }
-      if (this.overview) {
-        for (const m of (this.overview.top_models || [])) {
-          if (m.model && !pool.has(m.model)) pool.add(m.model);
+      const addCatalogModels = (data) => {
+        for (const m of (data?.top_models || [])) {
+          const raw = String(m?.model || "").trim();
+          if (raw && this.isRunnableFireworksModel(raw)) pool.add(raw);
         }
+      };
+      if (this.overview) {
+        addCatalogModels(this.overview);
       } else {
         try {
           const data = await this.cachedApiJson("/api/overview", new URLSearchParams({ range: "all" }));
-          for (const m of (data.top_models || [])) {
-            if (m.model) pool.add(m.model);
-          }
+          addCatalogModels(data);
         } catch {}
       }
       this.arenaModelsPool = Array.from(pool);
-      const selected = { ...this.arenaSelectedModels };
+      const selected = {};
       for (const model of this.arenaModelsPool) {
-        if (selected[model] === undefined) selected[model] = this.arenaSelectedModels[model] || false;
+        selected[model] = Boolean(this.arenaSelectedModels?.[model]);
       }
       this.arenaSelectedModels = selected;
     },
@@ -4341,7 +5442,17 @@ function palinexApp() {
       const raw = String(this.arenaCustomModel || "").trim();
       if (!raw) return;
       const models = raw.split(",").map((s) => s.trim()).filter(Boolean);
-      this.arenaAddedModels = Array.from(new Set([...(this.arenaAddedModels || []), ...models]));
+      const valid = models.filter(
+        (m) =>
+          !this.isBlockedArenaModelToken(m) &&
+          (this.isRunnableFireworksModel(m) || /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(m))
+      );
+      if (!valid.length) {
+        this.arenaStartError = "Enter a Fireworks model slug such as accounts/fireworks/models/...";
+        return;
+      }
+      this.arenaStartError = "";
+      this.arenaAddedModels = Array.from(new Set([...(this.arenaAddedModels || []), ...valid]));
       this.arenaCustomModel = "";
       this.loadArenaModelsPool();
     },
@@ -4619,6 +5730,13 @@ function palinexApp() {
       return sign + this.fmtUsd(Math.abs(val));
     },
 
+    fmtCostPerPass(value) {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
+      const n = Number(value);
+      if (Math.abs(n) < 0.10) return "$" + n.toFixed(4);
+      return formatUsd(n);
+    },
+
     arenaMatrixCell(taskId, model) {
       return (this.arenaDetail?.matrix || []).find((c) => c.task_id === taskId && c.model === model) || null;
     },
@@ -4642,7 +5760,7 @@ function palinexApp() {
       const cell = this.arenaMatrixCell(task.id, model);
       if (!cell) return model + ": not started";
       const parts = [model + ": " + this.arenaCellState(cell)];
-      parts.push(cell.attempts + " attempt(s), " + cell.passed + " passed");
+      parts.push(pluralize(cell.attempts, "attempt") + ", " + cell.passed + " passed");
       if (cell.median_latency_ms !== null && cell.median_latency_ms !== undefined) parts.push("median " + Math.round(cell.median_latency_ms) + " ms");
       if (Number(cell.cost_usd) > 0) parts.push(this.fmtUsd(cell.cost_usd));
       return parts.join(" · ");
@@ -4733,11 +5851,12 @@ function palinexApp() {
 
     leaderboardHash() {
       const params = new URLSearchParams();
+      params.set("tab", "leaderboard");
       if (this.leaderboardBenchmarkId) params.set("benchmark", String(this.leaderboardBenchmarkId));
       if (this.leaderboardObjective && this.leaderboardObjective !== "best_quality") params.set("objective", this.leaderboardObjective);
       if (this.leaderboardMode === "exploratory") params.set("mode", "exploratory");
       const q = params.toString();
-      return "#/leaderboard" + (q ? "?" + q : "");
+      return "#/experiments" + (q ? "?" + q : "");
     },
 
     leaderboardModels() {
@@ -4877,12 +5996,13 @@ function palinexApp() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        this.personalNotice = "Generated verified suite with " + this.fmtNum((detail.tasks || []).length) + " task(s).";
+        this.personalNotice = "Generated verified suite with " + pluralize((detail.tasks || []).length, "task") + ".";
         const benchmarkId = detail.benchmark?.id;
         if (benchmarkId) this.leaderboardBenchmarkId = String(benchmarkId);
         await this.loadBenchmarks();
         if (benchmarkId) {
-          this.view = "benchmarks";
+          this.view = "experiments";
+          this.experimentsTab = "benchmarks";
           this.benchTab = "library";
           this.benchSelectedId = Number(benchmarkId) || benchmarkId;
           this.sidebarMobileOpen = false;
@@ -4925,10 +6045,46 @@ function palinexApp() {
             templateId: String(report.template_id),
             mutantsRejected: Number(report.mutants_rejected),
             mutantsChecked: Number.isFinite(Number(report.mutants_checked)) ? Number(report.mutants_checked) : null,
+            isPythonExec: false,
           };
+        }
+        // python_exec tasks persist mutant-check metadata inside the
+        // `mutants_fail` validation check (details: "name=failed, ...").
+        const checks = Array.isArray(report?.checks) ? report.checks : [];
+        const mutantCheck = checks.find(
+          (c) => c && typeof c === "object" && c.name === "mutants_fail" && typeof c.details === "string" && c.details.includes("=")
+        );
+        if (mutantCheck) {
+          const entries = mutantCheck.details.split(",").map((s) => s.trim()).filter(Boolean);
+          if (entries.length && entries.every((e) => e.includes("="))) {
+            const killed = entries.filter((e) => e.endsWith("=failed")).length;
+            return {
+              templateId: "python_exec",
+              mutantsRejected: killed,
+              mutantsChecked: entries.length,
+              isPythonExec: true,
+            };
+          }
         }
       } catch {}
       return null;
+    },
+
+    taskParametricTitle(task) {
+      const info = this.taskParametricInfo(task);
+      if (!info) return "";
+      const checkedPart = info.mutantsChecked !== null && info.mutantsChecked !== undefined ? pluralize(info.mutantsChecked, "mutant") + " checked, " : "";
+      return checkedPart + pluralize(info.mutantsRejected, "mutant") + " rejected";
+    },
+
+    taskParametricLabel(task) {
+      const info = this.taskParametricInfo(task);
+      if (!info) return "";
+      if (info.isPythonExec) {
+        const total = info.mutantsChecked !== null && info.mutantsChecked !== undefined ? "/" + info.mutantsChecked : "";
+        return "python_exec · " + info.mutantsRejected + total + " mutants killed";
+      }
+      return "Parametric · " + info.mutantsRejected + " mutants rejected";
     },
 
     // ---- Environment Lab ----
@@ -4998,7 +6154,7 @@ function palinexApp() {
       try {
         const data = await fetchJson("/api/environments/discover", { method: "POST" });
         clearUiApiCache();
-        this.environmentsDiscoverNotice = "Discovery complete: " + (data.candidates || []).length + " candidate(s) found, " + data.upserted + " upserted.";
+        this.environmentsDiscoverNotice = "Discovery complete: " + pluralize((data.candidates || []).length, "candidate") + " found, " + data.upserted + " upserted.";
         await this.loadEnvironments();
       } catch (err) {
         this.environmentsDiscoverError = "Discovery failed: " + err.message;
@@ -5240,8 +6396,10 @@ function palinexApp() {
       if (!this.envSelectedId || this.envSendBusy) return;
       this.envSendBusy = true;
       try {
+        const envId = this.envSelectedId;
         this.closeMobileSidebar();
-        this.navigate("#/benchmarks?tab=create&mode=description&env=" + encodeURIComponent(this.envSelectedId));
+        this.closeEnvironmentDrawer();
+        this.navigate("#/benchmarks?tab=create&mode=description&env=" + encodeURIComponent(envId));
       } finally {
         this.envSendBusy = false;
       }
@@ -5335,6 +6493,7 @@ function palinexApp() {
       return formatEvolutionValue(value, metric, axis);
     },
     roleLabel,
+    pluralize,
     fmtNum: formatNumber,
     fmtCompact: formatCompact,
     fmtUsd: formatUsd,
@@ -5342,6 +6501,7 @@ function palinexApp() {
     formatFullDate,
     formatTime,
     formatRelative,
+    formatRelativeShort,
     formatDateOnly,
     formatDaysSince,
     formatBucketLabel,

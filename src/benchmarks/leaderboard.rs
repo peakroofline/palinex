@@ -137,10 +137,32 @@ pub struct LeaderboardResponse {
     pub escalation_simulation: Option<EscalationSimulation>,
 }
 
+/// Canonical workload-category taxonomy. Overlapping historical labels (for
+/// example `bug_fixing` vs `bug_fix_debug`, `refactoring` vs `refactor`) map to
+/// one canonical key so the Leaderboard never renders duplicate overlapping
+/// categories side by side (for example `bug_fix_debug 8%` and
+/// `bug_fixing 0%`).
 fn normalize_category(raw: Option<&str>) -> String {
-    raw.map(|s| s.trim().to_lowercase())
+    let normalized = raw
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "uncategorized".to_string())
+        .unwrap_or_else(|| "uncategorized".to_string());
+    let canonical = match normalized.as_str() {
+        "bug_fixing" | "bug_fix" | "bugfix" | "bugfixing" | "bug_fixes" | "defect_fix"
+        | "hotfix" | "debugging" | "debugging_repair" | "debug" => "bug_fix_debug",
+        "refactoring" | "refactorings" | "code_refactor" | "restructure" | "cleanup"
+        | "clean_up" => "refactor",
+        "feature" | "features" | "feat" | "feature_development" => "feature_dev",
+        "test" | "tests" | "test_writing" | "testing_debug" | "qa" => "testing",
+        "docs" | "doc" | "documentation_update" => "documentation",
+        "repo_understanding" | "research" | "code_review" => "repo_understanding_research",
+        "env_setup" | "environment_setup" | "setup" | "config" | "configuration"
+        | "dependencies" => "env_setup_config_deps",
+        "architecture" | "planning" | "design" => "architecture_planning",
+        "data_extraction" | "data_processing" | "etl" => "data_transformation",
+        _ => return normalized,
+    };
+    canonical.to_string()
 }
 
 fn median(values: &[f64]) -> Option<f64> {
@@ -1400,6 +1422,46 @@ mod tests {
             lb.recommendations.open_weight_best.as_ref().unwrap().model,
             "deepseek-v4"
         );
+    }
+
+    #[test]
+    fn workload_categories_normalize_overlapping_aliases() {
+        let conn = test_db();
+        let now = now_rfc3339();
+        for (idx, category) in [
+            "bug_fix_debug",
+            "bug_fixing",
+            "refactor",
+            "refactoring",
+            "feature_dev",
+            "testing",
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO tasks (id,title,objective,category,status,verification_coverage,created_at,updated_at)
+                 VALUES (?1,'obs','obs',?2,'inconclusive',0.0,?3,?3)",
+                params![(idx + 1) as i64, category, now],
+            )
+            .unwrap();
+        }
+        let (weights, total) = load_workload_weights(&conn).unwrap();
+        assert_eq!(total, 6);
+        let categories: Vec<&str> = weights.iter().map(|w| w.category.as_str()).collect();
+        assert_eq!(
+            categories,
+            vec!["bug_fix_debug", "refactor", "feature_dev", "testing"]
+        );
+        let bug = weights
+            .iter()
+            .find(|w| w.category == "bug_fix_debug")
+            .unwrap();
+        assert_eq!(bug.observed_tasks, 2);
+        assert!((bug.weight - 2.0 / 6.0).abs() < 1e-9);
+        let refactor = weights.iter().find(|w| w.category == "refactor").unwrap();
+        assert_eq!(refactor.observed_tasks, 2);
+        assert!((refactor.weight - 2.0 / 6.0).abs() < 1e-9);
     }
 
     #[test]

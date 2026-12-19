@@ -21,12 +21,17 @@ use crate::server::{run_read_only, AppState};
 
 use super::attribution::{get_harness_attribution, HarnessAttributionResponse};
 use super::builder::{
-    export_benchmark, generate_benchmark_from_session, generate_benchmark_nl, get_benchmark_detail,
-    import_benchmark, list_benchmarks, validate_benchmark_tasks_with_options, ExportFormat,
+    benchmark_requires_execution_check, export_benchmark, generate_benchmark_from_session,
+    generate_benchmark_nl, get_benchmark_detail, import_benchmark, list_benchmarks,
+    validate_benchmark_tasks_with_options, ExportFormat,
 };
 use super::grounded::{audit_benchmark, list_audits, AuditRequest, BenchmarkTaskAudit};
 use super::leaderboard::{get_leaderboard_with_mode, LeaderboardResponse};
 use super::model_advisor::{compute_advisor, sync_aa_api_v2, ModelAdvisorResponse};
+use super::python_exec::{
+    catalog_entries, generate_python_exec_benchmark, GeneratePythonExecRequest,
+    PythonExecCatalogEntry,
+};
 use super::runner::{
     cancel_run, get_ab_run_detail, get_run_detail, list_ab_runs, list_runs, start_ab_run,
     start_arena_run, AbRunError, ArenaRun, ArenaRunDetail, ContextAbRunDetail, ContextAbRunSummary,
@@ -53,6 +58,14 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(api_sync_aa_catalog),
         )
         .route("/api/benchmarks/generate-nl", post(api_generate_nl))
+        .route(
+            "/api/benchmarks/python-exec/catalog",
+            get(api_python_exec_catalog),
+        )
+        .route(
+            "/api/benchmarks/generate-python-exec",
+            post(api_generate_python_exec),
+        )
         .route(
             "/api/benchmarks/generate-personalized",
             post(api_generate_personalized),
@@ -138,6 +151,54 @@ async fn api_generate_nl(
     {
         Ok(detail) => (StatusCode::OK, Json::<BenchmarkDetail>(detail)).into_response(),
         Err(e) => err_response(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+fn benchmark_name_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM benchmarks WHERE name = ?1)",
+        rusqlite::params![name],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+}
+
+fn split_numeric_suffix(name: &str) -> (&str, u32) {
+    if let Some(open) = name.rfind(" (") {
+        if name.ends_with(')') {
+            let inner = &name[open + 2..name.len() - 1];
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(number) = inner.parse::<u32>() {
+                    return (&name[..open], number);
+                }
+            }
+        }
+    }
+    (name, 1)
+}
+
+/// Return `desired` unchanged when no benchmark uses that name, otherwise
+/// append a clean numeric suffix (" (2)", " (3)", ...) so the Library and the
+/// benchmark dropdowns never accumulate identical duplicate names.
+fn unique_benchmark_name(conn: &Connection, desired: &str) -> rusqlite::Result<String> {
+    let trimmed = desired.trim();
+    let base = if trimmed.is_empty() {
+        "Untitled benchmark"
+    } else {
+        trimmed
+    };
+    if !benchmark_name_exists(conn, base)? {
+        return Ok(base.to_string());
+    }
+    // If the desired name already carries a numeric suffix, continue after it.
+    let (stem, start) = split_numeric_suffix(base);
+    let mut suffix = start.saturating_add(1).max(2);
+    loop {
+        let candidate = format!("{stem} ({suffix})");
+        if !benchmark_name_exists(conn, &candidate)? {
+            return Ok(candidate);
+        }
+        suffix = suffix.saturating_add(1);
     }
 }
 
@@ -654,10 +715,19 @@ pub(crate) fn extract_grounded_task_requirements(
                     }
                 }
             }
-            let target_sessions = if !linked_sessions.is_empty() && !scoped_session_ids.is_empty() {
-                scoped_session_ids.clone()
-            } else {
+            // Attribute task evidence only to the sessions the task is
+            // actually linked to (restricted to the requested scope).
+            // Replicating one task's text across every scoped session would
+            // fabricate "N of N sessions (100.0%)" friction claims with
+            // identical evidence refs for every category.
+            let target_sessions: Vec<String> = if scoped_session_ids.is_empty() {
                 linked_sessions
+            } else {
+                let scoped: BTreeSet<String> = scoped_session_ids.iter().cloned().collect();
+                linked_sessions
+                    .into_iter()
+                    .filter(|sid| scoped.contains(sid))
+                    .collect()
             };
             if target_sessions.is_empty() {
                 docs.push(EvidenceDocument {
@@ -799,6 +869,53 @@ pub(crate) fn extract_grounded_task_requirements(
     Ok((stress, requirements, evidence_summary))
 }
 
+async fn api_python_exec_catalog() -> Response {
+    let entries = catalog_entries();
+    (StatusCode::OK, Json::<Vec<PythonExecCatalogEntry>>(entries)).into_response()
+}
+
+async fn api_generate_python_exec(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let mut req: GeneratePythonExecRequest = if body.is_empty() {
+        GeneratePythonExecRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid python_exec request JSON: {err}"),
+                )
+            }
+        }
+    };
+    let conn = state.db.conn.lock().unwrap();
+    // Never persist a duplicate name: append " (2)", " (3)", ... when a
+    // benchmark with the same name already exists.
+    let base_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Python Executable Capability Benchmark")
+        .to_string();
+    match unique_benchmark_name(&conn, &base_name) {
+        Ok(unique) => req.name = Some(unique),
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    match generate_python_exec_benchmark(&conn, &req) {
+        Ok(detail) => (StatusCode::OK, Json::<BenchmarkDetail>(detail)).into_response(),
+        Err(e) => {
+            let message = e.to_string();
+            let status = if message.contains("unknown python_exec task_id") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_response(status, message)
+        }
+    }
+}
+
 async fn api_generate_personalized(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<PersonalizedSuiteRequest>,
@@ -878,6 +995,30 @@ async fn api_generate_personalized(
         }
         if req.evidence_summary.is_none() {
             req.evidence_summary = Some(derived_evidence);
+        }
+    }
+    // Never persist a duplicate name: append " (2)", " (3)", ... when a
+    // benchmark with the same name already exists.
+    {
+        let suite_type_label = {
+            let normalized = req.suite_type.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                "daily_driver".to_string()
+            } else {
+                normalized
+            }
+        };
+        let base_name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Personalized {suite_type_label} suite"));
+        let conn = state.db.conn.lock().unwrap();
+        match unique_benchmark_name(&conn, &base_name) {
+            Ok(unique) => req.name = Some(unique),
+            Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     }
     let model = state
@@ -992,9 +1133,17 @@ async fn api_export_benchmark(
                 ExportFormat::Json => "application/json; charset=utf-8",
                 ExportFormat::Jsonl => "application/x-ndjson; charset=utf-8",
             };
+            let ext = match format {
+                ExportFormat::Json => "json",
+                ExportFormat::Jsonl => "jsonl",
+            };
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, content_type)
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"benchmark-{id}.{ext}\""),
+                )
                 .body(Body::from(text))
                 .unwrap_or_else(|_| {
                     err_response(
@@ -1019,21 +1168,47 @@ async fn api_validate_benchmark(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> Response {
-    let request: ValidateBenchmarkRequest = if body.is_empty() {
-        ValidateBenchmarkRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(req) => req,
-            Err(err) => {
-                return err_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid validate request JSON: {err}"),
-                )
-            }
+    // `ValidateBenchmarkRequest.run_execution_check` defaults to false, but
+    // the UI posts an empty body. Inspect the raw JSON to learn whether the
+    // caller explicitly set the flag; only an explicit `false` keeps the
+    // structural-only validation.
+    let (request, explicit_run_execution_check): (ValidateBenchmarkRequest, Option<bool>) =
+        if body.is_empty() {
+            (ValidateBenchmarkRequest::default(), None)
+        } else {
+            let raw: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(value) => value,
+                Err(err) => {
+                    return err_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid validate request JSON: {err}"),
+                    )
+                }
+            };
+            let explicit = raw
+                .get("run_execution_check")
+                .and_then(|value| value.as_bool());
+            let request: ValidateBenchmarkRequest = match serde_json::from_value(raw) {
+                Ok(req) => req,
+                Err(err) => {
+                    return err_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid validate request JSON: {err}"),
+                    )
+                }
+            };
+            (request, explicit)
+        };
+    let conn = state.db.conn.lock().unwrap();
+    let run_execution_check = match explicit_run_execution_check {
+        Some(explicit) => explicit,
+        None => {
+            // python_exec suites need the execution self-check; structural-only
+            // validation would demote every freshly generated task.
+            benchmark_requires_execution_check(&conn, id).unwrap_or(request.run_execution_check)
         }
     };
-    let conn = state.db.conn.lock().unwrap();
-    match validate_benchmark_tasks_with_options(&conn, id, request.run_execution_check) {
+    match validate_benchmark_tasks_with_options(&conn, id, run_execution_check) {
         Ok(response) => {
             (StatusCode::OK, Json::<ValidateBenchmarkResponse>(response)).into_response()
         }
@@ -1106,13 +1281,23 @@ async fn api_audit_benchmark(
             }
         }
     };
-    let default_model = state
-        .fireworks
-        .config
-        .model
-        .clone()
-        .unwrap_or_else(|| "deterministic-audit".to_string());
-    let backend: Option<&dyn SemanticBackend> = if state.fireworks.semantic_ready() {
+    // Only call the external Fireworks auditor when the caller explicitly
+    // requested model-backed auditing. Empty-body `{}` requests run the fast
+    // deterministic audit (backend = None) so the endpoint never blocks on a
+    // slow or unreachable provider; explicit model audits fall back to the
+    // deterministic result on provider error/timeout (see audit_benchmark).
+    let use_model = request.use_model.unwrap_or(false);
+    let default_model = if use_model {
+        state
+            .fireworks
+            .config
+            .model
+            .clone()
+            .unwrap_or_else(|| "deterministic-audit".to_string())
+    } else {
+        "deterministic-audit".to_string()
+    };
+    let backend: Option<&dyn SemanticBackend> = if use_model && state.fireworks.semantic_ready() {
         Some(&state.fireworks)
     } else {
         None
@@ -1324,6 +1509,7 @@ mod tests {
             scan_status: Arc::new(std::sync::Mutex::new(
                 crate::server::ScanRuntimeStatus::default(),
             )),
+            demo_mode: false,
         })
     }
 
@@ -1667,14 +1853,14 @@ mod tests {
             ),
             (
                 project_b,
-                "Falsy override repair",
-                "Preserve falsy empty string and zero value override in fallback handling",
+                "Falsy override and missing field schema repair",
+                "Preserve falsy empty string and zero value override in fallback handling and handle KeyError NoneType missing field null values",
                 "api-sB1",
             ),
             (
                 project_b,
-                "Missing field schema parse",
-                "Handle KeyError NoneType missing field and null values during schema parse",
+                "Missing field schema parse and falsy fallback",
+                "Handle KeyError NoneType missing field and null values during schema parse while preserving falsy empty string override",
                 "api-sB2",
             ),
         ] {

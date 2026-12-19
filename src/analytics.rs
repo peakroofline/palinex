@@ -163,6 +163,7 @@ pub struct ProjectBreakdown {
     pub estimated_cost_usd: f64,
     pub corrections: i64,
     pub errors: i64,
+    pub last_active: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -313,7 +314,7 @@ pub fn compute_period_metrics(conn: &Connection, range: &DateRange) -> Result<Pe
             COALESCE(SUM(mu.estimated_cost_usd), 0.0),
             COUNT(DISTINCT CASE WHEN mu.model IS NOT NULL AND mu.model != '' AND mu.model != 'unknown' AND mu.model != '<synthetic>' THEN mu.model END)
          FROM model_usage mu
-         WHERE mu.day != '1970-01-01'
+         WHERE mu.day >= '2020-01-01'
            AND mu.model != '<synthetic>'
            AND (?1 IS NULL OR mu.day >= ?1)
            AND (?2 IS NULL OR mu.day <= ?2)",
@@ -512,7 +513,7 @@ fn get_overview_for_range(
                 THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens
                 ELSE 0 END), 0)
          FROM model_usage mu
-         WHERE mu.day != '1970-01-01'
+         WHERE mu.day >= '2020-01-01'
            AND mu.model != '<synthetic>'
            AND (?1 IS NULL OR mu.day >= ?1)
            AND (?2 IS NULL OR mu.day <= ?2)",
@@ -564,7 +565,7 @@ fn get_overview_for_range(
     let mut daily_stmt = conn.prepare(
         "SELECT day, model, SUM(input_tokens + output_tokens) AS toks, SUM(estimated_cost_usd) AS cost
          FROM model_usage
-         WHERE day != '1970-01-01'
+         WHERE day >= '2020-01-01'
            AND model != '<synthetic>'
            AND (?1 IS NULL OR day >= ?1)
            AND (?2 IS NULL OR day <= ?2)
@@ -600,7 +601,7 @@ fn get_overview_for_range(
                  ELSE 'estimated' END
          FROM model_usage mu
          WHERE mu.model != '<synthetic>'
-           AND mu.day != '1970-01-01'
+           AND mu.day >= '2020-01-01'
            AND (?1 IS NULL OR mu.day >= ?1)
            AND (?2 IS NULL OR mu.day <= ?2)
          GROUP BY mu.model
@@ -708,7 +709,8 @@ pub fn list_projects_range(
             COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS toks,
             COALESCE(SUM(s.estimated_cost_usd), 0.0) AS cost,
             COALESCE(SUM(s.correction_signals), 0) AS corr,
-            COALESCE(SUM(s.error_signals), 0) AS errs
+            COALESCE(SUM(s.error_signals), 0) AS errs,
+            MAX(COALESCE(s.ended_at, s.started_at)) AS last_active
          FROM projects p
          LEFT JOIN project_identity pi ON pi.project_id = p.id
          JOIN projects cp ON cp.id = COALESCE(pi.canonical_project_id, p.id)
@@ -734,6 +736,7 @@ pub fn list_projects_range(
                 estimated_cost_usd: r.get(8)?,
                 corrections: r.get(9)?,
                 errors: r.get(10)?,
+                last_active: r.get(11)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

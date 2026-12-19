@@ -65,8 +65,7 @@ fn looks_like_sha(value: &str) -> bool {
 fn ensure_git_repo(repo_path: &Path) -> Result<()> {
     if !repo_path.exists() {
         return Err(anyhow!(
-            "repository path does not exist: {}",
-            repo_path.display()
+            "repository checkout does not exist on disk; restore the repository or update the environment path"
         ));
     }
     let out = git_command(repo_path, &["rev-parse", "--is-inside-work-tree"])
@@ -74,8 +73,7 @@ fn ensure_git_repo(repo_path: &Path) -> Result<()> {
         .context("failed to run git rev-parse")?;
     if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
         return Err(anyhow!(
-            "repository path is not a git work tree: {}",
-            repo_path.display()
+            "repository path is not a local git work tree; point the environment at a git checkout"
         ));
     }
     Ok(())
@@ -186,6 +184,9 @@ pub fn is_test_path(path: &str) -> bool {
     if file.starts_with("test_") || file.contains("_test.") || file.contains("_spec.") {
         return true;
     }
+    if file.ends_with("_test.rs") || file == "test.rs" || file.ends_with("_tests.rs") {
+        return true;
+    }
     if file.contains(".test.") || file.contains(".spec.") {
         return true;
     }
@@ -245,14 +246,268 @@ pub fn split_diff_sections(diff: &str) -> Vec<(String, String)> {
     sections
 }
 
-fn split_test_and_code(diff: &str) -> (String, String) {
+fn section_header_and_hunks(section: &str) -> (String, Vec<String>) {
+    let mut header = String::new();
+    let mut hunks: Vec<String> = Vec::new();
+    let mut current_hunk: Option<String> = None;
+    for line in section.lines() {
+        if line.starts_with("@@") {
+            if let Some(hunk) = current_hunk.take() {
+                hunks.push(hunk);
+            }
+            current_hunk = Some(format!("{line}\n"));
+        } else if let Some(hunk) = current_hunk.as_mut() {
+            hunk.push_str(line);
+            hunk.push('\n');
+        } else {
+            header.push_str(line);
+            header.push('\n');
+        }
+    }
+    if let Some(hunk) = current_hunk {
+        hunks.push(hunk);
+    }
+    (header, hunks)
+}
+
+fn parse_hunk_ranges(header: &str) -> Option<(usize, usize, usize, usize)> {
+    let inner = header.strip_prefix("@@")?;
+    let end = inner.find("@@")?;
+    let spec = inner[..end].trim();
+    let mut parts = spec.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let parse = |raw: &str| -> Option<(usize, usize)> {
+        if let Some((start, count)) = raw.split_once(',') {
+            Some((start.parse().ok()?, count.parse().ok()?))
+        } else {
+            Some((raw.parse().ok()?, 1))
+        }
+    };
+    let (old_start, old_count) = parse(old)?;
+    let (new_start, new_count) = parse(new)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn count_braces_simple(line: &str, in_block_comment: &mut bool) -> (i32, i32) {
+    let bytes = line.as_bytes();
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                *in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            opens += 1;
+        } else if b == b'}' {
+            closes += 1;
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
+fn rust_cfg_test_lines(content: &str) -> Vec<bool> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut flags = vec![false; lines.len() + 2];
+    let mut pending_cfg = false;
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let starts_cfg = lower.contains("#[cfg(test)]")
+            || lower.contains("#![cfg(test)]")
+            || lower.starts_with("#[cfg(test")
+            || lower.contains("cfg(all(test")
+            || lower.contains("cfg(any(test");
+        if starts_cfg {
+            pending_cfg = true;
+        }
+        if pending_cfg || depth > 0 {
+            flags[line_no] = true;
+        }
+        let (opens, closes) = count_braces_simple(line, &mut in_block_comment);
+        if pending_cfg {
+            if opens > 0 || closes > 0 {
+                depth += opens - closes;
+                if depth <= 0 {
+                    depth = 0;
+                    pending_cfg = false;
+                }
+            } else if depth == 0 && trimmed.ends_with(';') {
+                pending_cfg = false;
+            }
+        } else if depth > 0 {
+            depth += opens - closes;
+            if depth < 0 {
+                depth = 0;
+            }
+        }
+    }
+    flags
+}
+
+fn hunk_is_rust_test(hunk: &str, cfg_lines: &[bool]) -> bool {
+    let Some((old_start, old_count, _new_start, _new_count)) = parse_hunk_ranges(hunk) else {
+        return false;
+    };
+    let mut test_hits = 0usize;
+    let mut code_hits = 0usize;
+    let mut old_line = old_start;
+    let mut added_test_depth: i32 = 0;
+    let mut saw_change = false;
+    let mut in_block_comment = false;
+    for line in hunk.lines().skip(1) {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            saw_change = true;
+            let text_lower = line.to_ascii_lowercase();
+            let marker = text_lower.contains("#[cfg(test)]")
+                || text_lower.contains("#![cfg(test)]")
+                || text_lower.contains("#[test]")
+                || text_lower.contains("mod tests");
+            let in_cfg = cfg_lines.get(old_line).copied().unwrap_or(false)
+                || cfg_lines
+                    .get(old_line.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(false);
+            let (opens, closes) = count_braces_simple(line, &mut in_block_comment);
+            if marker || in_cfg || added_test_depth > 0 {
+                test_hits += 1;
+                if marker && opens > closes {
+                    added_test_depth += opens - closes;
+                } else if added_test_depth > 0 {
+                    added_test_depth += opens - closes;
+                    if added_test_depth < 0 {
+                        added_test_depth = 0;
+                    }
+                }
+            } else {
+                code_hits += 1;
+            }
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            saw_change = true;
+            let text_lower = line.to_ascii_lowercase();
+            let marker = text_lower.contains("#[cfg(test)]")
+                || text_lower.contains("#![cfg(test)]")
+                || text_lower.contains("#[test]")
+                || text_lower.contains("mod tests");
+            let in_cfg = cfg_lines.get(old_line).copied().unwrap_or(false);
+            if marker || in_cfg {
+                test_hits += 1;
+            } else {
+                code_hits += 1;
+            }
+            old_line += 1;
+        } else if line.starts_with(' ') {
+            if added_test_depth > 0 {
+                let (opens, closes) = count_braces_simple(line, &mut in_block_comment);
+                added_test_depth += opens - closes;
+                if added_test_depth < 0 {
+                    added_test_depth = 0;
+                }
+            }
+            old_line += 1;
+        }
+    }
+    if !saw_change {
+        let end = old_start + old_count.max(1) - 1;
+        return (old_start..=end).any(|ln| cfg_lines.get(ln).copied().unwrap_or(false));
+    }
+    test_hits > 0 && code_hits == 0
+}
+
+fn split_test_and_code<F>(diff: &str, mut base_content: F) -> (String, String)
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let mut test_patch = String::new();
     let mut code_patch = String::new();
     for (path, section) in split_diff_sections(diff) {
         if is_test_path(&path) {
             test_patch.push_str(&section);
-        } else {
+            continue;
+        }
+        if !path.to_ascii_lowercase().ends_with(".rs") {
             code_patch.push_str(&section);
+            continue;
+        }
+        let cfg_lines = base_content(&path)
+            .map(|content| rust_cfg_test_lines(&content))
+            .unwrap_or_default();
+        let (header, hunks) = section_header_and_hunks(&section);
+        if hunks.is_empty() {
+            code_patch.push_str(&section);
+            continue;
+        }
+        let classifications: Vec<bool> = hunks
+            .iter()
+            .map(|hunk| hunk_is_rust_test(hunk, &cfg_lines))
+            .collect();
+        if classifications.iter().all(|is_test| *is_test) {
+            test_patch.push_str(&section);
+        } else if classifications.iter().all(|is_test| !*is_test) {
+            code_patch.push_str(&section);
+        } else {
+            let mut test_section = header.clone();
+            let mut code_section = header;
+            for (hunk, is_test) in hunks.iter().zip(classifications.iter()) {
+                if *is_test {
+                    test_section.push_str(hunk);
+                } else {
+                    code_section.push_str(hunk);
+                }
+            }
+            test_patch.push_str(&test_section);
+            code_patch.push_str(&code_section);
         }
     }
     (test_patch, code_patch)
@@ -521,7 +776,11 @@ pub fn mine_git_episode(
             MAX_DIFF_BYTES
         ));
     }
-    let (test_patch, code_patch) = split_test_and_code(&diff);
+    let (test_patch, code_patch) = split_test_and_code(&diff, |path| {
+        read_file_at_commit(&repo_path, &base_commit, path)
+            .ok()
+            .flatten()
+    });
     let target_files = touched_paths_from_patch(&code_patch);
     let target_context = collect_target_file_context(&repo_path, &base_commit, &code_patch)?;
     let now = now_rfc3339();
@@ -1876,5 +2135,70 @@ mod tests {
         assert!(!path.exists());
         let worktrees = git_text(&fixture.repo, &["worktree", "list", "--porcelain"]).unwrap();
         assert_eq!(worktrees.matches("worktree ").count(), 1);
+    }
+
+    #[test]
+    fn mine_git_splits_rust_cfg_test_hunks_and_reports_missing_repo_cleanly() {
+        let repo = temp_repo("rust_cfg");
+        let base = commit(
+            &repo,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(2, 2), 4); }\n}\n",
+                ),
+            ],
+            "base",
+            "2026-01-01T10:00:00Z",
+        );
+        let end = commit(
+            &repo,
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(2, 2), 5); }\n}\n",
+                ),
+                (
+                    "tests/integration.rs",
+                    "#[test]\nfn integration_ok() { assert_eq!(2 + 2, 4); }\n",
+                ),
+            ],
+            "test changes",
+            "2026-01-02T10:00:00Z",
+        );
+        let conn = test_conn();
+        let env_id = insert_env(
+            &conn,
+            &repo,
+            "cargo test",
+            "2026-01-01T12:00:00Z",
+            "2026-01-02T11:00:00Z",
+        );
+        let mined = mine_git_episode(&conn, env_id, &MineGitRequest::default()).unwrap();
+        assert_eq!(mined.base_commit, base);
+        assert_eq!(mined.end_commit, end);
+        assert!(mined.test_patch.contains("tests/integration.rs"));
+        assert!(mined.test_patch.contains("src/lib.rs"));
+        assert!(mined.code_patch.trim().is_empty());
+        let _ = fs::remove_dir_all(&repo);
+
+        let missing =
+            std::env::temp_dir().join(format!("palinex_missing_repo_{}", std::process::id()));
+        let conn = test_conn();
+        let env_id = insert_env(
+            &conn,
+            &missing,
+            "cargo test",
+            "2026-01-01T12:00:00Z",
+            "2026-01-02T11:00:00Z",
+        );
+        let err = mine_git_episode(&conn, env_id, &MineGitRequest::default()).unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains(&missing.display().to_string()));
+        assert!(message.to_lowercase().contains("does not exist"));
     }
 }

@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
@@ -121,7 +121,7 @@
   <div class="app" :class="{ 'sidebar-collapsed': sidebarCollapsed, 'mobile-sidebar-open': sidebarMobileOpen }">
     <aside class="sidebar" aria-label="Primary navigation">
       <div class="sidebar-header">
-        <a class="brand" href="#/overview" @click="closeMobileSidebar()">Palinex</a>
+        <a class="brand" href="#/home" @click="closeMobileSidebar()">Palinex</a>
         <button
           class="icon-btn collapse-btn"
           type="button"
@@ -141,65 +141,41 @@
         </button>
       </div>
 
-      <nav class="sidebar-nav" aria-label="Analyze">
-        <div class="sidebar-group-label">Analyze</div>
-        <a class="nav-item" href="#/overview" :class="{ active: view === 'overview' }" :aria-current="view === 'overview' ? 'page' : null" @click="closeMobileSidebar()">
+      <nav class="sidebar-nav" aria-label="Primary">
+        <a class="nav-item" href="#/home" :class="{ active: view === 'home' }" :aria-current="view === 'home' ? 'page' : null" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-overview"></use></svg>
-          <span class="sidebar-label">Overview</span>
-        </a>
-        <a class="nav-item" href="#/workload" :class="{ active: view === 'workload' }" :aria-current="view === 'workload' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-workload"></use></svg>
-          <span class="sidebar-label">Workload</span>
-        </a>
-        <a class="nav-item" href="#/evolution" :class="{ active: view === 'evolution' }" :aria-current="view === 'evolution' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-evolution"></use></svg>
-          <span class="sidebar-label">Evolution</span>
-        </a>
-        <a class="nav-item" href="#/insights" :class="{ active: view === 'insights' }" :aria-current="view === 'insights' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-insights"></use></svg>
-          <span class="sidebar-label">Insights</span>
-        </a>
-        <a class="nav-item" href="#/sessions" :class="{ active: view === 'sessions' }" :aria-current="view === 'sessions' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-sessions"></use></svg>
-          <span class="sidebar-label">Sessions</span>
+          <span class="sidebar-label">Home</span>
         </a>
         <a class="nav-item" href="#/projects" :class="{ active: view === 'projects' }" :aria-current="view === 'projects' ? 'page' : null" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-projects"></use></svg>
           <span class="sidebar-label">Projects</span>
         </a>
-      </nav>
-
-      <nav class="sidebar-nav" aria-label="Improve">
-        <div class="sidebar-group-label">Improve</div>
-        <a class="nav-item" href="#/opportunities" :class="{ active: view === 'opportunities' }" :aria-current="view === 'opportunities' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-opportunities"></use></svg>
-          <span class="sidebar-label">Opportunities</span>
+        <a class="nav-item" href="#/activity" :class="{ active: view === 'activity' }" :aria-current="view === 'activity' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-evolution"></use></svg>
+          <span class="sidebar-label">Activity</span>
         </a>
-        <a class="nav-item" href="#/optimizer" :class="{ active: view === 'optimizer' }" :aria-current="view === 'optimizer' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-optimizer"></use></svg>
-          <span class="sidebar-label">Optimizer</span>
-        </a>
-      </nav>
-
-      <nav class="sidebar-nav" aria-label="Evaluate">
-        <div class="sidebar-group-label">Evaluate</div>
-        <a class="nav-item" href="#/benchmarks" :class="{ active: view === 'benchmarks' }" :aria-current="view === 'benchmarks' ? 'page' : null" @click="closeMobileSidebar()">
+        <a class="nav-item" href="#/experiments" :class="{ active: view === 'experiments' }" :aria-current="view === 'experiments' ? 'page' : null" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-benchmarks"></use></svg>
-          <span class="sidebar-label">Benchmarks</span>
+          <span class="sidebar-label">Experiments</span>
         </a>
-        <a class="nav-item" href="#/environments" :class="{ active: view === 'environments' }" :aria-current="view === 'environments' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-environments"></use></svg>
-          <span class="sidebar-label">Environments</span>
+        <a class="nav-item" href="#/search" :class="{ active: view === 'search' }" :aria-current="view === 'search' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-search"></use></svg>
+          <span class="sidebar-label">Search</span>
         </a>
-        <a class="nav-item" href="#/leaderboard" :class="{ active: view === 'leaderboard' }" :aria-current="view === 'leaderboard' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-leaderboard"></use></svg>
-          <span class="sidebar-label">Leaderboard</span>
+      </nav>
+
+      <div class="sidebar-divider" role="separator"></div>
+
+      <nav class="sidebar-nav sidebar-nav-settings" aria-label="Settings">
+        <a class="nav-item" href="#/settings" :class="{ active: view === 'settings' }" :aria-current="view === 'settings' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-settings"></use></svg>
+          <span class="sidebar-label">Settings</span>
         </a>
       </nav>
 
       <div class="sidebar-section">
         <div class="sidebar-section-header">
-          <span class="sidebar-section-title">Projects</span>
+          <span class="sidebar-section-title">Recent projects</span>
           <button class="link-btn" type="button" @click="projectsExpanded = !projectsExpanded" :aria-expanded="projectsExpanded ? 'true' : 'false'" x-text="projectsExpanded ? 'Collapse' : 'Expand'"></button>
         </div>
         <div class="project-list" role="list">
@@ -208,12 +184,12 @@
               class="project-row"
               type="button"
               role="listitem"
-              :class="{ active: view === 'sessions' && sessionFilter.projectId === p.id }"
+              :class="{ active: view === 'projects' && selectedProjectId === p.id }"
               :title="p.root_path"
-              @click="openProjectSessions(p.id)"
+              @click="openProjectDetail(p.id)"
             >
               <svg class="icon project-icon"><use href="#i-projects"></use></svg>
-              <span class="project-row-name" x-text="p.name"></span>
+              <span class="project-row-name" x-text="headingText(p.name)"></span>
             </button>
           </template>
           <div class="project-empty" x-show="projectsLoaded && projects.length === 0">No projects indexed</div>
@@ -224,17 +200,14 @@
       <div class="sidebar-spacer"></div>
 
       <div class="sidebar-footer">
-        <div class="demo-badge" x-show="isDemoMode()" x-cloak title="Running against synthetic demo workspace">Demo Mode</div>
-        <nav class="sidebar-nav sidebar-nav-footer" aria-label="Sources and settings">
-          <a class="nav-item" href="#/sources" :class="{ active: view === 'sources' }" :aria-current="view === 'sources' ? 'page' : null" @click="closeMobileSidebar()">
-            <svg class="icon"><use href="#i-sources"></use></svg>
-            <span class="sidebar-label">Sources</span>
-          </a>
-          <a class="nav-item" href="#/settings" :class="{ active: view === 'settings' }" :aria-current="view === 'settings' ? 'page' : null" @click="closeMobileSidebar()">
-            <svg class="icon"><use href="#i-settings"></use></svg>
-            <span class="sidebar-label">Settings</span>
-          </a>
-        </nav>
+        <div class="demo-badge" x-show="isDemoMode()" x-cloak title="Running against synthetic demo workspace">
+          <span class="demo-badge-full">Demo Mode</span>
+          <span class="demo-badge-compact">Demo</span>
+        </div>
+        <div class="sidebar-bg-status" x-show="backgroundScanning()" x-cloak role="status">
+          <span class="scan-dot" aria-hidden="true"></span>
+          <span class="sidebar-label">Indexing in background…</span>
+        </div>
         <div class="theme-control" role="group" aria-label="Appearance">
           <button
             class="theme-option"
@@ -273,29 +246,33 @@
             <svg class="icon"><use href="#i-menu"></use></svg>
           </button>
           <div class="breadcrumb">
-            <template x-if="view === 'sessions' && selectedSessionId">
+            <template x-if="view === 'activity' && activityTab === 'sessions' && selectedSessionId">
               <span class="crumb-group">
                 <button class="crumb-link" type="button" @click="backToSessionList()">Sessions</button>
                 <span class="crumb-sep" aria-hidden="true">/</span>
-                <span class="crumb-current" x-text="selectedSession?.session?.title || selectedSessionId"></span>
+                <span class="crumb-current" x-text="headingText(selectedSession?.session?.title || selectedSessionId)"></span>
               </span>
             </template>
-            <template x-if="!(view === 'sessions' && selectedSessionId)">
+            <template x-if="!(view === 'activity' && activityTab === 'sessions' && selectedSessionId)">
               <h1 class="page-title" x-text="pageTitle()"></h1>
             </template>
           </div>
         </div>
         <div class="topbar-right">
           <span class="scan-status" x-show="scanning" role="status">Scanning local data…</span>
-          <span class="indexed-time" x-show="status && !scanning" x-text="lastIndexedLabel()"></span>
-          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning" aria-label="Rescan local data">
+          <span class="scan-status scan-bg-status" x-show="!scanning && backgroundScanning()" role="status">
+            <span class="scan-dot" aria-hidden="true"></span>
+            <span>Indexing in background…</span>
+          </span>
+          <span class="indexed-time" x-show="status && !scanning && !backgroundScanning()" x-text="lastIndexedLabel()"></span>
+          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : null" aria-label="Rescan local data">
             <svg class="icon"><use href="#i-refresh"></use></svg>
             <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
           </button>
         </div>
       </header>
 
-      <div class="analytics-toolbar" x-show="['overview', 'evolution', 'insights', 'opportunities'].includes(view)" x-cloak>
+      <div class="analytics-toolbar" x-show="showAnalyticsToolbar()" x-cloak>
         <div class="date-range-group">
           <div class="segmented" role="group" aria-label="Date range">
             <button class="seg-btn" type="button" :class="{ active: isDateRangeKind('7d') }" :aria-pressed="isDateRangeKind('7d') ? 'true' : 'false'" @click="setDateRange('7d')">7D</button>
@@ -309,7 +286,7 @@
               <span x-text="dateRangeLabel()"></span>
               <svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg>
             </button>
-            <div class="date-popover" x-show="rangePopoverOpen" @click.outside="rangePopoverOpen = false" x-cloak role="dialog" aria-label="Choose date range">
+            <div class="date-popover" x-show="rangePopoverOpen" @click.outside="rangePopoverOpen = false" @keydown.escape.window="rangePopoverOpen = false; customRangeOpen = false" x-cloak role="dialog" aria-label="Choose date range">
               <div class="date-popover-grid">
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('today') }" @click="setDateRange('today')">Today</button>
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('yesterday') }" @click="setDateRange('yesterday')">Yesterday</button>
@@ -334,7 +311,7 @@
           <span class="date-dates" x-text="dateRangeDatesLabel()"></span>
         </div>
         <div class="analytics-toolbar-right">
-          <label class="inline-field" x-show="view === 'overview'">
+          <label class="inline-field" x-show="view === 'home'">
             <span>Compare</span>
             <select class="select-input select-compact" x-model="compareMode" @change="loadOverview()">
               <option value="none">None</option>
@@ -346,10 +323,173 @@
         </div>
       </div>
 
+      <div class="workspace-tabs" x-show="view === 'activity' || view === 'experiments' || view === 'settings' || (view === 'projects' && selectedProjectId)" x-cloak>
+        <template x-if="view === 'projects' && selectedProjectId">
+          <div class="project-header-bar">
+            <div class="project-header-row">
+              <div class="project-header-main">
+                <button class="link-btn project-back" type="button" @click="closeProjectDetail()">← All projects</button>
+                <h2 class="project-header-title" x-text="headingText(selectedProjectIntel()?.name || selectedProject()?.name || ('Project #' + selectedProjectId))"></h2>
+                <div class="project-header-path mono" x-text="selectedProjectIntel()?.path || selectedProject()?.root_path || ''"></div>
+                <div class="project-header-meta">
+                  <span x-text="pluralize(selectedProjectIntel()?.session_count ?? selectedProject()?.sessions ?? 0, 'session')"></span>
+                  <span aria-hidden="true">·</span>
+                  <span x-text="'Last active ' + (formatRelativeShort(selectedProjectIntel()?.last_active_at) || 'unknown')"></span>
+                  <template x-if="(selectedProjectIntel()?.active_sources || []).length > 0">
+                    <span class="project-header-tags">
+                      <template x-for="src in selectedProjectIntel().active_sources" :key="'src-' + src">
+                        <span class="family-tag" x-text="src"></span>
+                      </template>
+                    </span>
+                  </template>
+                  <template x-if="(selectedProjectIntel()?.active_models || []).length > 0">
+                    <span class="project-header-tags">
+                      <template x-for="model in selectedProjectIntel().active_models" :key="'model-' + model">
+                        <span class="family-tag mono" x-text="model"></span>
+                      </template>
+                    </span>
+                  </template>
+                  <template x-if="(selectedProjectIntel()?.existing_instruction_files || []).length > 0">
+                    <span class="project-header-tags">
+                      <template x-for="file in selectedProjectIntel().existing_instruction_files" :key="'instr-' + file">
+                        <span class="family-tag instruction-tag" x-text="file"></span>
+                      </template>
+                    </span>
+                  </template>
+                </div>
+              </div>
+              <div class="project-header-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="setProjectTab('handoff')">Continue in another agent</button>
+              </div>
+            </div>
+            <div class="category-tabs project-subtabs" role="tablist" aria-label="Project sections">
+              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'intelligence' }" :aria-selected="projectTab === 'intelligence' ? 'true' : 'false'" @click="setProjectTab('intelligence')">Intelligence</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'handoff' }" :aria-selected="projectTab === 'handoff' ? 'true' : 'false'" @click="setProjectTab('handoff')">Handoff</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'optimizer' }" :aria-selected="projectTab === 'optimizer' ? 'true' : 'false'" @click="setProjectTab('optimizer')">Context Optimizer</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'sessions' }" :aria-selected="projectTab === 'sessions' ? 'true' : 'false'" @click="setProjectTab('sessions')">Sessions</button>
+            </div>
+          </div>
+        </template>
+
+        <template x-if="view === 'activity'">
+          <div class="workspace-tabs-row">
+            <div class="category-tabs" role="tablist" aria-label="Activity sections">
+              <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'timeline' }" :aria-selected="activityTab === 'timeline' ? 'true' : 'false'" @click="setActivityTab('timeline')">Timeline</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'workload' }" :aria-selected="activityTab === 'workload' ? 'true' : 'false'" @click="setActivityTab('workload')">Workload</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'sessions' }" :aria-selected="activityTab === 'sessions' ? 'true' : 'false'" @click="setActivityTab('sessions')">Sessions</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'attribution' }" :aria-selected="activityTab === 'attribution' ? 'true' : 'false'" @click="setActivityTab('attribution')">Attribution</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'insights' }" :aria-selected="activityTab === 'insights' ? 'true' : 'false'" @click="setActivityTab('insights')">Insights</button>
+            </div>
+            <div class="category-tabs workspace-tabs-right" role="tablist" aria-label="Insights sections" x-show="activityTab === 'insights'">
+              <button class="category-tab" type="button" role="tab" :class="{ active: insightsSection === 'insights' }" :aria-selected="insightsSection === 'insights' ? 'true' : 'false'" @click="setInsightsSection('insights')">Insights</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: insightsSection === 'opportunities' }" :aria-selected="insightsSection === 'opportunities' ? 'true' : 'false'" @click="setInsightsSection('opportunities')">Opportunities</button>
+            </div>
+          </div>
+        </template>
+
+        <template x-if="view === 'experiments'">
+          <div class="workspace-tabs-row">
+            <div class="category-tabs" role="tablist" aria-label="Experiments sections">
+              <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'benchmarks' }" :aria-selected="experimentsTab === 'benchmarks' ? 'true' : 'false'" @click="setExperimentsTab('benchmarks')">Benchmarks</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'runs' }" :aria-selected="experimentsTab === 'runs' ? 'true' : 'false'" @click="setExperimentsTab('runs')">Live Runs &amp; A/B</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'leaderboard' }" :aria-selected="experimentsTab === 'leaderboard' ? 'true' : 'false'" @click="setExperimentsTab('leaderboard')">Leaderboard</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'environments' }" :aria-selected="experimentsTab === 'environments' ? 'true' : 'false'" @click="setExperimentsTab('environments')">
+                <span>Environments</span>
+                <span class="tab-advanced-tag">Advanced</span>
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <template x-if="view === 'settings'">
+          <div class="workspace-tabs-row">
+            <div class="category-tabs" role="tablist" aria-label="Settings sections">
+              <button class="category-tab" type="button" role="tab" :class="{ active: settingsTab === 'sources' }" :aria-selected="settingsTab === 'sources' ? 'true' : 'false'" @click="setSettingsTab('sources')">Sources &amp; Data Quality</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: settingsTab === 'diagnostics' }" :aria-selected="settingsTab === 'diagnostics' ? 'true' : 'false'" @click="setSettingsTab('diagnostics')">Diagnostics (Doctor)</button>
+            </div>
+          </div>
+        </template>
+      </div>
+
       <main class="content" id="main-content">
-        <!-- Overview -->
-        <section class="view view-overview" x-show="view === 'overview'" x-cloak>
+        <!-- Home -->
+        <section class="view view-home" x-show="view === 'home'" x-cloak>
           <div class="view-inner">
+            <div class="home-decision-grid">
+              <section class="decision-card" aria-label="Good to continue">
+                <div class="decision-card-head">
+                  <h2 class="subsection-title">Good to continue</h2>
+                  <span class="scope-badge" x-show="homeProject()">Most recent project</span>
+                </div>
+                <template x-if="homeProject()">
+                  <div class="decision-body">
+                    <div class="decision-project-name" x-text="headingText(homeProject()?.name || 'Unnamed project')"></div>
+                    <div class="decision-project-path mono" x-text="homeProject()?.root_path || ''"></div>
+                    <template x-if="homeIntelLoading">
+                      <div class="state state-sm">Loading project intelligence…</div>
+                    </template>
+                    <template x-if="homeIntelError">
+                      <div class="state state-error state-sm" role="alert" x-text="homeIntelError"></div>
+                    </template>
+                    <template x-if="homeIntel">
+                      <div class="decision-intel">
+                        <div class="decision-meta">
+                          <span x-text="pluralize(homeIntel?.session_count || 0, 'session')"></span>
+                          <span aria-hidden="true">·</span>
+                          <span x-text="'Last active ' + (formatRelativeShort(homeIntel?.last_active_at) || 'unknown')"></span>
+                          <span aria-hidden="true">·</span>
+                          <span x-text="(homeIntel?.active_sources || []).slice(0, 2).join(', ') || 'no sources'"></span>
+                        </div>
+                        <div class="decision-objective" x-show="homeIntel?.last_objective">
+                          <span class="metric-label">Last objective</span>
+                          <span x-text="homeIntel?.last_objective || ''"></span>
+                        </div>
+                        <div class="scope-note" x-show="!homeIntel?.last_objective">No last objective recorded for this project yet.</div>
+                      </div>
+                    </template>
+                    <div class="decision-actions">
+                      <button class="btn btn-primary btn-sm" type="button" @click="resumeHomeProject()" :disabled="homeHandoffBusy" x-text="homeHandoffBusy ? 'Preparing handoff…' : 'Copy Handoff'"></button>
+                      <button class="btn btn-secondary btn-sm" type="button" @click="openHomeHandoff()">Open Handoff</button>
+                      <button class="btn btn-secondary btn-sm" type="button" @click="openProjectDetail(homeProject()?.id)">Project Details</button>
+                      <button class="btn btn-secondary btn-sm" type="button" x-show="homeIntel?.last_session_id" @click="openHomeLastSession()">Open Last Session</button>
+                    </div>
+                  </div>
+                </template>
+                <template x-if="!homeProject()">
+                  <div class="state state-sm" x-text="isDateRangeKind('all') ? 'No projects indexed yet. Rescan local data to get started.' : 'No projects were active in the selected date range.'"></div>
+                </template>
+              </section>
+
+              <section class="decision-card" aria-label="Worth investigating">
+                <div class="decision-card-head">
+                  <h2 class="subsection-title">Worth investigating</h2>
+                  <button class="link-btn" type="button" @click="openDiagnosticsTab()">All diagnostics</button>
+                </div>
+                <template x-if="diagnosticsLoading && !diagnosticsReport">
+                  <div class="state state-sm">Loading diagnostics…</div>
+                </template>
+                <template x-if="diagnosticsError">
+                  <div class="state state-error state-sm" role="alert" x-text="diagnosticsError"></div>
+                </template>
+                <template x-if="diagnosticsReport && homeDiagnostics().length === 0">
+                  <div class="state state-sm">No configuration issues detected.</div>
+                </template>
+                <div class="diagnostic-mini-list" x-show="homeDiagnostics().length > 0">
+                  <template x-for="diag in homeDiagnostics()" :key="diagnosticKey(diag)">
+                    <div class="diagnostic-mini-row">
+                      <div class="diagnostic-mini-head">
+                        <span class="status-pill" :class="diagnosticSeverityClass(diag.severity)" x-text="diag.severity || 'info'"></span>
+                        <span class="family-tag" x-text="diag.category || 'general'"></span>
+                        <strong x-text="diag.title"></strong>
+                      </div>
+                      <p class="diagnostic-mini-summary" x-text="diag.summary"></p>
+                      <button class="link-btn" type="button" @click="inspectDiagnostic(diag)">Inspect →</button>
+                    </div>
+                  </template>
+                </div>
+              </section>
+            </div>
+
             <div class="overview-controls">
               <div class="scope-note" x-text="overviewScopeNote()"></div>
             </div>
@@ -361,10 +501,6 @@
               <div class="summary-item">
                 <div class="summary-label">Projects</div>
                 <div class="summary-value" x-text="overview ? fmtNum(overview.total_projects) : '—'"></div>
-              </div>
-              <div class="summary-item">
-                <div class="summary-label">Models</div>
-                <div class="summary-value" x-text="overview ? fmtNum(overview.total_models) : '—'"></div>
               </div>
               <div class="summary-item">
                 <div class="summary-label">Tokens (in + out)</div>
@@ -413,7 +549,7 @@
                 <span>Modeled list-price estimate, not actual billing.</span>
                 <span x-show="overview?.pricing_version" x-text="'Pricing ' + (overview?.pricing_source || '') + ' · ' + (overview?.pricing_version || '')"></span>
                 <span x-show="overview && overview.unknown_model_tokens > 0" x-text="fmtCompact(overview?.unknown_model_tokens) + ' tokens on unknown/placeholder models are unpriced'"></span>
-                <span x-show="overview && overview.sessions_zero_token > 0" x-text="fmtNum(overview?.sessions_zero_token) + ' sessions have zero recorded tokens (' + fmtNum(overview?.sessions_without_model_usage) + ' without model usage rows)'"></span>
+                <span x-show="overview && overview.sessions_zero_token > 0" x-text="pluralize(overview?.sessions_zero_token, 'session') + (overview?.sessions_zero_token === 1 ? ' has' : ' have') + ' zero recorded tokens (' + pluralize(overview?.sessions_without_model_usage, 'session') + ' without model usage rows)'"></span>
               </div>
             </div>
             <div class="comparison-panel" x-show="overview?.comparison">
@@ -675,15 +811,55 @@
                 </section>
               </div>
             </template>
+
+            <section class="section home-experiments">
+              <div class="section-header">
+                <h2 class="section-title">Recent experiments</h2>
+                <button class="link-btn" type="button" @click="setExperimentsTab('runs')">All runs</button>
+              </div>
+              <template x-if="recentExperimentRows().length === 0">
+                <div class="state state-sm">No Arena or Context A/B runs yet.</div>
+              </template>
+              <template x-if="recentExperimentRows().length > 0">
+                <div class="table-scroll">
+                  <table class="data-table compact">
+                    <thead>
+                      <tr>
+                        <th scope="col">Type</th>
+                        <th scope="col">Run</th>
+                        <th scope="col">Status</th>
+                        <th scope="col" class="num">Evaluated</th>
+                        <th scope="col">Models</th>
+                        <th scope="col" class="num">Est. cost</th>
+                        <th scope="col">Created</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <template x-for="row in recentExperimentRows()" :key="row.key">
+                        <tr class="clickable" @click="openExperimentRow(row)">
+                          <td><span class="family-tag" x-text="row.kindLabel"></span></td>
+                          <td class="cell-main" x-text="row.title"></td>
+                          <td><span class="status-pill" :class="'status-' + row.status" x-text="row.statusLabel"></span></td>
+                          <td class="num" x-text="row.evaluatedLabel"></td>
+                          <td class="mono cell-sub" :title="(row.models || []).join(', ')" x-text="(row.models || []).map(m => displayModel(m)).join(', ') || '—'"></td>
+                          <td class="num" x-text="fmtUsd(row.cost)"></td>
+                          <td class="mono" x-text="formatShortDate(row.created_at)"></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
+            </section>
           </div>
         </section>
 
         <!-- Workload Fingerprint & Active Time -->
-        <section class="view view-workload" x-show="view === 'workload'" x-cloak>
+        <section class="view view-workload" x-show="view === 'activity' && activityTab === 'workload'" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <h2 class="section-title">Workload</h2>
-              <span class="scope-note" x-show="workload" x-text="workload ? ('Method: ' + workloadMethodLabel(workload?.method) + ' · ' + fmtNum(workload?.episodes_analyzed) + ' episode(s) from ' + fmtNum(workload?.sessions_analyzed) + ' session(s)') : ''"></span>
+              <span class="scope-note" x-show="workload" x-text="workload ? ('Method: ' + workloadMethodLabel(workload?.method) + ' · ' + pluralize(workload?.episodes_analyzed, 'episode') + ' from ' + pluralize(workload?.sessions_analyzed, 'session')) : ''"></span>
             </div>
 
             <!-- Active Time & Efficiency strip -->
@@ -707,7 +883,7 @@
                   <div class="metric-card">
                     <span class="metric-label">Total agent activity</span>
                     <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.total_agent_activity_secs)"></span>
-                    <span class="metric-sub" x-text="fmtNum(activityMetrics.sessions_in_scope) + ' session(s) in scope'"></span>
+                    <span class="metric-sub" x-text="pluralize(activityMetrics.sessions_in_scope, 'session') + ' in scope'"></span>
                   </div>
                   <div class="metric-card">
                     <span class="metric-label">Parallel activity</span>
@@ -717,7 +893,7 @@
                   <div class="metric-card">
                     <span class="metric-label">Timestamp coverage</span>
                     <span class="metric-value" x-text="fmtPercent(activityMetrics.timestamp_coverage)"></span>
-                    <span class="metric-sub" x-text="fmtNum(activityMetrics.sessions_with_valid_timestamps) + ' of ' + fmtNum(activityMetrics.sessions_in_scope) + ' session(s) with valid timestamps'"></span>
+                    <span class="metric-sub" x-text="fmtNum(activityMetrics.sessions_with_valid_timestamps) + ' of ' + pluralize(activityMetrics.sessions_in_scope, 'session') + ' with valid timestamps'"></span>
                   </div>
                 </div>
                 <template x-if="activityMetrics.sensitivity_warning">
@@ -741,7 +917,7 @@
                   </div>
                   <div class="efficiency-cell">
                     <span class="metric-label">Resumed after interruption</span>
-                    <span class="metric-value" x-text="fmtNum(activityMetrics.resumed_after_interruption_sessions) + ' session(s)'"></span>
+                    <span class="metric-value" x-text="pluralize(activityMetrics.resumed_after_interruption_sessions, 'session')"></span>
                   </div>
                 </div>
               </div>
@@ -853,7 +1029,7 @@
         </section>
 
         <!-- Projects -->
-        <section class="view view-projects" x-show="view === 'projects'" x-cloak>
+        <section class="view view-projects" x-show="view === 'projects' && !selectedProjectId" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <h2 class="section-title">Projects</h2>
@@ -885,9 +1061,9 @@
                   </thead>
                   <tbody>
                     <template x-for="p in filteredProjects()" :key="p.id">
-                      <tr class="clickable" @click="openProjectSessions(p.id)">
+                      <tr class="clickable" @click="openProjectDetail(p.id)">
                         <td class="cell-main">
-                          <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
+                          <a class="table-link" :href="'#/projects?id=' + p.id" @click.prevent.stop="openProjectDetail(p.id)" x-text="headingText(p.name)"></a>
                           <div class="cell-sub mono" :title="p.root_path" x-text="p.root_path"></div>
                           <div class="cell-sub" x-show="p.has_agents_md || p.has_claude_md">
                             <span x-show="p.has_agents_md">AGENTS.md</span>
@@ -908,8 +1084,254 @@
           </div>
         </section>
 
+        <!-- Project Intelligence -->
+        <section class="view view-project-intel" x-show="view === 'projects' && selectedProjectId && projectTab === 'intelligence'" x-cloak>
+          <div class="view-inner">
+            <template x-if="projectIntelLoading && !projectIntel">
+              <div class="state">Loading project intelligence…</div>
+            </template>
+            <template x-if="projectIntelError">
+              <div class="state state-error" role="alert">
+                <span x-text="projectIntelError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectIntelligence(selectedProjectId)">Retry</button>
+              </div>
+            </template>
+            <template x-if="selectedProjectIntel()">
+              <div class="workspace-stack">
+                <section class="section intel-card">
+                  <div class="section-header">
+                    <h2 class="section-title">Last objective</h2>
+                    <span class="scope-note" x-text="selectedProjectIntel()?.last_session_id ? 'Last session ' + selectedProjectIntel()?.last_session_id : ''"></span>
+                  </div>
+                  <p class="intel-objective" x-text="selectedProjectIntel()?.last_objective || 'No last objective recorded for this project yet.'"></p>
+                </section>
+
+                <div class="intel-grid">
+                  <section class="section intel-card">
+                    <div class="section-header">
+                      <h2 class="section-title">Verified commands</h2>
+                      <span class="scope-note">Observed passing build/test/lint commands</span>
+                    </div>
+                    <template x-if="(selectedProjectIntel()?.verified_commands || []).length === 0">
+                      <div class="state state-sm">No verified commands observed yet.</div>
+                    </template>
+                    <div class="table-scroll" x-show="(selectedProjectIntel()?.verified_commands || []).length > 0">
+                      <table class="data-table compact">
+                        <thead>
+                          <tr>
+                            <th scope="col">Command</th>
+                            <th scope="col" class="num">Passed</th>
+                            <th scope="col" class="num">Failed</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <template x-for="cmd in (selectedProjectIntel()?.verified_commands || [])" :key="'cmd-' + cmd.command">
+                            <tr>
+                              <td class="cell-main mono" x-text="cmd.command"></td>
+                              <td class="num" x-text="fmtNum(cmd.success_count)"></td>
+                              <td class="num" x-text="fmtNum(cmd.failure_count)"></td>
+                            </tr>
+                          </template>
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+
+                  <section class="section intel-card">
+                    <div class="section-header">
+                      <h2 class="section-title">Central files</h2>
+                      <span class="scope-note">Frequently read/edited hotspots</span>
+                    </div>
+                    <template x-if="(selectedProjectIntel()?.central_files || []).length === 0">
+                      <div class="state state-sm">No central files observed yet.</div>
+                    </template>
+                    <div class="table-scroll" x-show="(selectedProjectIntel()?.central_files || []).length > 0">
+                      <table class="data-table compact">
+                        <thead>
+                          <tr>
+                            <th scope="col">File</th>
+                            <th scope="col" class="num">Reads</th>
+                            <th scope="col" class="num">Edits</th>
+                            <th scope="col" class="num">Sessions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <template x-for="file in (selectedProjectIntel()?.central_files || [])" :key="'file-' + file.path">
+                            <tr>
+                              <td class="cell-main mono" x-text="file.path"></td>
+                              <td class="num" x-text="fmtNum(file.read_count)"></td>
+                              <td class="num" x-text="fmtNum(file.edit_count)"></td>
+                              <td class="num" x-text="fmtNum(file.session_count)"></td>
+                            </tr>
+                          </template>
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </div>
+
+                <div class="intel-grid">
+                  <section class="section intel-card">
+                    <div class="section-header">
+                      <h2 class="section-title">Known blockers</h2>
+                    </div>
+                    <template x-if="(selectedProjectIntel()?.known_blockers || []).length === 0 && (selectedProjectIntel()?.unresolved_work || []).length === 0">
+                      <div class="state state-sm">No recurring blockers observed.</div>
+                    </template>
+                    <div class="intel-list" x-show="(selectedProjectIntel()?.known_blockers || []).length > 0">
+                      <template x-for="(blocker, bi) in (selectedProjectIntel()?.known_blockers || [])" :key="'blocker-' + blocker.signature + '-' + bi">
+                        <div class="intel-list-row">
+                          <div class="intel-list-head">
+                            <strong class="mono" x-text="blocker.signature"></strong>
+                            <span class="family-tag" x-text="fmtNum(blocker.occurrences) + '× · ' + pluralize(blocker.session_count, 'session')"></span>
+                          </div>
+                          <p class="scope-note" x-text="blocker.sample"></p>
+                        </div>
+                      </template>
+                    </div>
+                    <div class="intel-list" x-show="(selectedProjectIntel()?.unresolved_work || []).length > 0">
+                      <h3 class="subsection-title">Unresolved work</h3>
+                      <template x-for="(item, ui) in (selectedProjectIntel()?.unresolved_work || [])" :key="'unresolved-' + ui">
+                        <div class="intel-list-row">
+                          <p class="scope-note" x-text="item"></p>
+                        </div>
+                      </template>
+                    </div>
+                  </section>
+
+                  <section class="section intel-card">
+                    <div class="section-header">
+                      <h2 class="section-title">Unresolved / Abandoned work</h2>
+                    </div>
+                    <template x-if="projectAbandonedLoading">
+                      <div class="state state-sm">Loading unresolved work…</div>
+                    </template>
+                    <template x-if="projectAbandonedError">
+                      <div class="state state-error state-sm" role="alert" x-text="projectAbandonedError"></div>
+                    </template>
+                    <template x-if="!projectAbandonedLoading && !projectAbandonedError && projectAbandoned.length === 0">
+                      <div class="state state-sm">No abandoned work detected for this project.</div>
+                    </template>
+                    <div class="intel-list" x-show="projectAbandoned.length > 0">
+                      <template x-for="item in projectAbandoned" :key="'abandoned-' + item.project_id + '-' + item.session_id">
+                        <div class="intel-list-row">
+                          <div class="intel-list-head">
+                            <strong x-text="item.objective || 'Unfinished session'"></strong>
+                            <span class="family-tag" x-text="'Last active ' + (formatRelativeShort(item.last_active_at) || 'unknown')"></span>
+                            <span class="status-pill" :class="item.repo_exists_on_disk === false ? 'status-failed' : item.repo_exists_on_disk === true ? 'status-completed' : 'status-draft'" x-text="item.repo_exists_on_disk === false ? 'repo missing' : item.repo_exists_on_disk === true ? 'repo on disk' : 'repo unknown'"></span>
+                          </div>
+                          <p class="scope-note" x-show="(item.observed_blockers || []).length > 0" x-text="'Blockers: ' + (item.observed_blockers || []).join(' · ')"></p>
+                          <p class="scope-note" x-show="item.suggested_restart_plan" x-text="'Restart plan: ' + (item.suggested_restart_plan || '')"></p>
+                          <button class="link-btn" type="button" @click="openProjectSession(item.session_id)">Open session →</button>
+                        </div>
+                      </template>
+                    </div>
+                  </section>
+                </div>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Project Handoff -->
+        <section class="view view-project-handoff" x-show="view === 'projects' && selectedProjectId && projectTab === 'handoff'" x-cloak>
+          <div class="view-inner">
+            <div class="handoff-toolbar">
+              <div class="generator-group">
+                <span class="inline-label">Budget</span>
+                <div class="segmented" role="group" aria-label="Handoff budget">
+                  <button class="seg-btn" type="button" :class="{ active: handoffBudget === 'compact' }" :aria-pressed="handoffBudget === 'compact' ? 'true' : 'false'" @click="setHandoffBudget('compact')">Compact</button>
+                  <button class="seg-btn" type="button" :class="{ active: handoffBudget === 'standard' }" :aria-pressed="handoffBudget === 'standard' ? 'true' : 'false'" @click="setHandoffBudget('standard')">Standard</button>
+                  <button class="seg-btn" type="button" :class="{ active: handoffBudget === 'detailed' }" :aria-pressed="handoffBudget === 'detailed' ? 'true' : 'false'" @click="setHandoffBudget('detailed')">Detailed</button>
+                </div>
+              </div>
+              <div class="handoff-actions">
+                <span class="scope-note" x-show="projectHandoff" x-text="'~' + fmtNum(projectHandoff?.estimated_tokens || 0) + ' tokens'"></span>
+                <button class="btn btn-primary btn-sm" type="button" :disabled="!projectHandoff?.markdown" @click="copyHandoffMarkdown()" x-text="handoffCopied ? 'Copied!' : 'Copy Handoff Markdown'"></button>
+              </div>
+            </div>
+
+            <template x-if="projectHandoff && (projectHandoff?.stale_warnings || []).length > 0">
+              <div class="caveat-banner handoff-stale" role="status">
+                <span class="status-pill status-draft">stale files</span>
+                <span x-text="(projectHandoff?.stale_warnings || []).join(' · ')"></span>
+              </div>
+            </template>
+
+            <template x-if="projectHandoffLoading">
+              <div class="state">Generating handoff…</div>
+            </template>
+            <template x-if="projectHandoffError">
+              <div class="state state-error" role="alert">
+                <span x-text="projectHandoffError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectHandoff(selectedProjectId, handoffBudget)">Retry</button>
+              </div>
+            </template>
+            <template x-if="projectHandoff && !projectHandoffLoading">
+              <div class="workspace-stack">
+                <div class="handoff-meta">
+                  <span class="scope-badge" x-text="'Budget: ' + (projectHandoff?.budget || handoffBudget)"></span>
+                  <span class="scope-note" x-text="'Generated ' + (formatRelativeShort(projectHandoff?.generated_at) || 'just now')"></span>
+                  <span class="scope-note" x-show="projectHandoff?.suggested_next_action" x-text="'Next: ' + (projectHandoff?.suggested_next_action || '')"></span>
+                </div>
+                <pre class="handoff-preview" x-text="projectHandoff?.markdown || ''"></pre>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Project Sessions -->
+        <section class="view view-project-sessions" x-show="view === 'projects' && selectedProjectId && projectTab === 'sessions'" x-cloak>
+          <div class="view-inner">
+            <div class="view-toolbar">
+              <h2 class="section-title">Project sessions</h2>
+              <button class="btn btn-secondary btn-sm" type="button" @click="openProjectSessions(selectedProjectId)">Open in Sessions workspace</button>
+            </div>
+            <template x-if="projectSessionsLoading">
+              <div class="state">Loading sessions…</div>
+            </template>
+            <template x-if="projectSessionsError">
+              <div class="state state-error" role="alert">
+                <span x-text="projectSessionsError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectSessions(selectedProjectId)">Retry</button>
+              </div>
+            </template>
+            <template x-if="!projectSessionsLoading && !projectSessionsError && projectSessions.length === 0">
+              <div class="state">No sessions recorded for this project.</div>
+            </template>
+            <template x-if="projectSessions.length > 0">
+              <div class="table-scroll">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th scope="col">Session</th>
+                      <th scope="col">Started</th>
+                      <th scope="col">Model</th>
+                      <th scope="col">Source</th>
+                      <th scope="col" class="num">Est. API-equiv cost</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template x-for="s in projectSessions" :key="'ps-' + s.id">
+                      <tr class="clickable" @click="openProjectSession(s.id)">
+                        <td class="cell-main">
+                          <a class="table-link" :href="'#/sessions/' + encodeURIComponent(s.id)" @click.prevent.stop="openProjectSession(s.id)" x-text="s.title || s.id"></a>
+                        </td>
+                        <td class="mono" x-text="formatShortDate(s.started_at)"></td>
+                        <td class="mono" x-text="s.primary_model || 'unknown'"></td>
+                        <td x-text="sourceLabel(s.source_name)"></td>
+                        <td class="num" x-text="fmtUsd(s.estimated_cost_usd)"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </template>
+          </div>
+        </section>
+
         <!-- Sessions -->
-        <section class="view view-sessions" :class="{ 'mobile-detail': !!selectedSessionId }" x-show="view === 'sessions'" x-cloak>
+        <section class="view view-sessions" :class="{ 'mobile-detail': !!selectedSessionId }" x-show="view === 'activity' && activityTab === 'sessions'" x-cloak>
           <div class="sessions-split">
             <aside class="session-list-pane" aria-label="Sessions">
               <div class="pane-header">
@@ -973,7 +1395,7 @@
                     @keydown.up.prevent="selectAdjacentSession(-1)"
                   >
                     <span class="session-row-main">
-                      <span class="session-row-title" x-text="s.title || s.id"></span>
+                      <span class="session-row-title" x-text="headingText(s.title || s.id)"></span>
                       <span class="session-row-meta">
                         <span x-text="s.project_name || 'No project'"></span>
                         <span aria-hidden="true">·</span>
@@ -1023,7 +1445,7 @@
                       </template>
                       <template x-if="selectedSession">
                         <div>
-                          <h2 class="detail-title" x-text="selectedSession.session.title || selectedSession.session.id"></h2>
+                          <h2 class="detail-title" x-text="headingText(selectedSession.session.title || selectedSession.session.id)"></h2>
                           <div class="detail-meta">
                             <span class="model-inline">
                               <span class="model-dot" :style="'background:' + modelColor(selectedSession.session.primary_model)"></span>
@@ -1174,7 +1596,7 @@
                         </template>
                       </span>
                     </div>
-                    <div class="search-result-snippet" x-text="hit.snippet"></div>
+                    <div class="search-result-snippet" x-html="searchSnippetHtml(hit.snippet)"></div>
                   </button>
                 </template>
               </div>
@@ -1183,7 +1605,7 @@
         </section>
 
         <!-- Evolution -->
-        <section class="view view-evolution" x-show="view === 'evolution'" x-cloak>
+        <section class="view view-evolution" x-show="view === 'activity' && activityTab === 'timeline'" x-cloak>
           <div class="view-inner">
             <div class="evolution-controls">
               <label class="inline-field">
@@ -1374,7 +1796,7 @@
                 <section class="section">
                   <div class="section-header">
                     <h2 class="section-title">Model evolution</h2>
-                    <span class="scope-note" x-text="fmtNum(evolution.multi_model_sessions) + ' multi-model session(s) in range'"></span>
+                    <span class="scope-note" x-text="pluralize(evolution.multi_model_sessions, 'multi-model session') + ' in range'"></span>
                   </div>
                   <div class="table-scroll">
                     <table class="data-table compact">
@@ -1536,6 +1958,18 @@
                   </template>
                 </section>
 
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Attribution -->
+        <section class="view view-attribution" x-show="view === 'activity' && activityTab === 'attribution'" x-cloak>
+          <div class="view-inner">
+            <div class="view-toolbar">
+              <h2 class="section-title">Harness Attribution</h2>
+              <span class="scope-note">Condensed 7-column harness × model table with deterministic SQLite aggregation.</span>
+            </div>
                 <section class="section" id="harness-attribution">
                   <div class="section-header">
                     <h2 class="section-title">Harness × Model Attribution</h2>
@@ -1555,7 +1989,7 @@
                       <template x-if="(harnessAttribution.cells || []).length === 0">
                         <div class="state state-sm">No sessions in this period.</div>
                       </template>
-                      <div class="attribution-table-wrap" x-show="(harnessAttribution.cells || []).length > 0">
+                      <div class="table-scroll attribution-table-wrap" x-show="(harnessAttribution.cells || []).length > 0">
                         <table class="data-table compact attribution-table">
                           <thead>
                             <tr>
@@ -1581,7 +2015,7 @@
                                   <div class="cell-sub" x-text="fmtNum(cell.repeat_edit_or_retry_sessions) + ' repeat/retry'"></div>
                                 </td>
                                 <td class="num">
-                                  <div x-text="fmtNum(cell.tool_calls) + ' calls'"></div>
+                                  <div x-text="pluralize(cell.tool_calls, 'call')"></div>
                                   <div class="cell-sub" x-text="Number(cell.errors_per_100_tool_calls || 0).toFixed(1) + ' err / 100'"></div>
                                 </td>
                                 <td class="num">
@@ -1610,13 +2044,11 @@
                     </div>
                   </template>
                 </section>
-              </div>
-            </template>
           </div>
         </section>
 
         <!-- Insights -->
-        <section class="view view-insights" x-show="view === 'insights'" x-cloak>
+        <section class="view view-insights" x-show="view === 'activity' && activityTab === 'insights' && insightsSection === 'insights'" x-cloak>
           <div class="view-inner" x-show="!selectedInsightId">
             <div class="insights-header">
               <div class="category-tabs" role="tablist" aria-label="Insight categories">
@@ -1672,7 +2104,7 @@
                 <article class="insight-item">
                   <div class="insight-head">
                     <div class="insight-title-row">
-                      <h3 class="insight-title" x-text="finding.title"></h3>
+                      <h3 class="insight-title" x-text="headingText(finding.title)"></h3>
                       <span class="family-tag" x-text="finding.category"></span>
                       <span class="classification-badge" :class="classificationClass(finding.classification)" x-text="classificationLabel(finding.classification)"></span>
                       <span class="scope-badge" x-text="insightScopeLabel(finding)"></span>
@@ -1895,12 +2327,12 @@
                     </template>
                     <template x-if="!insightSessionsLoading && insightSessions">
                       <div>
-                        <div class="scope-note" x-text="fmtNum(insightSessions.total) + ' session(s) · ' + (insightSessions.from || 'any date') + ' → ' + (insightSessions.to || 'any date') + ' · UTC calendar days'"></div>
+                        <div class="scope-note" x-text="pluralize(insightSessions.total, 'session') + ' · ' + (insightSessions.from || 'any date') + ' → ' + (insightSessions.to || 'any date') + ' · UTC calendar days'"></div>
                         <div class="insight-session-list" x-show="(insightSessions.sessions || []).length > 0">
                           <template x-for="s in insightSessions.sessions" :key="s.id">
                             <button class="insight-session-row" type="button" @click="openInsightSession(s.id)">
                               <span class="insight-session-main">
-                                <span class="session-row-title" x-text="s.title || s.id"></span>
+                                <span class="session-row-title" x-text="headingText(s.title || s.id)"></span>
                                 <span class="session-row-meta">
                                   <span x-text="s.project_name || 'No project'"></span>
                                   <span aria-hidden="true">·</span>
@@ -1908,7 +2340,7 @@
                                   <span aria-hidden="true">·</span>
                                   <span x-text="sourceLabel(s.source_name)"></span>
                                   <span aria-hidden="true">·</span>
-                                  <span x-text="fmtNum(s.tool_call_count) + ' tool calls'"></span>
+                                  <span x-text="pluralize(s.tool_call_count, 'tool call')"></span>
                                   <span aria-hidden="true">·</span>
                                   <span x-text="fmtUsd(s.estimated_cost_usd)"></span>
                                 </span>
@@ -1954,7 +2386,7 @@
         </section>
 
         <!-- Opportunities -->
-        <section class="view view-opportunities" x-show="view === 'opportunities'" x-cloak>
+        <section class="view view-opportunities" x-show="view === 'activity' && activityTab === 'insights' && insightsSection === 'opportunities'" x-cloak>
           <div class="opportunities-split">
             <aside class="opportunity-list-pane" aria-label="Opportunities">
               <div class="pane-header">
@@ -2016,7 +2448,7 @@
                     <span class="opportunity-row-meta">
                       <span x-text="fmtNum(opp.frequency) + ' ' + opp.frequency_label"></span>
                       <span aria-hidden="true">·</span>
-                      <span x-text="fmtNum(opp.sessions_affected) + ' sessions'"></span>
+                      <span x-text="pluralize(opp.sessions_affected, 'session')"></span>
                       <span aria-hidden="true">·</span>
                       <span x-text="opp.last_observed || 'date unknown'"></span>
                     </span>
@@ -2041,19 +2473,19 @@
                       <span class="family-tag" x-text="selectedOpportunity().section_label"></span>
                       <span class="classification-badge" :class="classificationClass(selectedOpportunity().classification)" x-text="classificationLabel(selectedOpportunity().classification)"></span>
                     </div>
-                    <h2 class="detail-title" x-text="selectedOpportunity().title"></h2>
+                    <h2 class="detail-title" x-text="headingText(selectedOpportunity().title)"></h2>
                     <div class="detail-meta">
                       <span x-text="selectedOpportunity().project_name || 'Multiple / unlinked projects'"></span>
                       <span aria-hidden="true">·</span>
                       <span x-text="fmtNum(selectedOpportunity().frequency) + ' ' + selectedOpportunity().frequency_label"></span>
                       <span aria-hidden="true">·</span>
-                      <span x-text="fmtNum(selectedOpportunity().sessions_affected) + ' sessions affected'"></span>
+                      <span x-text="pluralize(selectedOpportunity().sessions_affected, 'session') + ' affected'"></span>
                       <span aria-hidden="true">·</span>
-                      <span x-text="fmtNum(selectedOpportunity().project_coverage) + ' project(s)'"></span>
+                      <span x-text="pluralize(selectedOpportunity().project_coverage, 'project')"></span>
                       <span aria-hidden="true">·</span>
                       <span x-text="'Last observed ' + (selectedOpportunity().last_observed || 'unknown')"></span>
                     </div>
-                    <div class="scope-note" x-show="(opportunities?.scope_projects || 0) > 0" x-text="'Scope contains ' + fmtNum(opportunities?.scope_projects || 0) + ' project(s). Repeated activity is a candidate, not an automatic waste finding.'"></div>
+                    <div class="scope-note" x-show="(opportunities?.scope_projects || 0) > 0" x-text="'Scope contains ' + pluralize(opportunities?.scope_projects || 0, 'project') + '. Repeated activity is a candidate, not an automatic waste finding.'"></div>
                     <div class="workbench-actions" role="group" aria-label="Workbench actions for this opportunity">
                       <button class="btn btn-secondary btn-sm" type="button" x-show="selectedOpportunity().project_id" @click="openOptimizerForProject(selectedOpportunity().project_id, 'agents_md')">Generate context</button>
                       <button class="btn btn-secondary btn-sm" type="button" x-show="(selectedOpportunity().evidence || []).some(e => e.session_id)" @click="openBenchmarkFromSession((selectedOpportunity().evidence || []).find(e => e.session_id).session_id)">Build benchmark</button>
@@ -2113,18 +2545,11 @@
         </section>
 
         <!-- Optimizer -->
-        <section class="view view-optimizer" x-show="view === 'optimizer'" x-cloak>
+        <section class="view view-optimizer" x-show="view === 'projects' && selectedProjectId && projectTab === 'optimizer'" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <div class="toolbar-group">
-                <label class="inline-field">
-                  <span>Project</span>
-                  <select class="select-input" x-model.number="optimizerProjectId" @change="setOptimizerProjectFromSelect()" aria-label="Optimizer project">
-                    <template x-for="p in projects" :key="p.id">
-                      <option :value="p.id" x-text="p.name"></option>
-                    </template>
-                  </select>
-                </label>
+                <span class="scope-note" x-text="'Optimizer scoped to ' + (selectedProject()?.name || ('Project #' + selectedProjectId))"></span>
                 <label class="inline-field" x-show="optimizerTab !== 'history'">
                   <span>Artifact</span>
                   <select class="select-input" x-model="optimizerArtifactType" @change="setOptimizerArtifactType(optimizerArtifactType)" aria-label="Artifact type">
@@ -2134,6 +2559,12 @@
                   </select>
                 </label>
               </div>
+            </div>
+            <div class="optimizer-artifact-links" role="group" aria-label="Optimizer artifacts">
+              <button class="link-btn" type="button" @click="setOptimizerArtifactType('agents_md')">AGENTS.md</button>
+              <button class="link-btn" type="button" @click="setOptimizerArtifactType('repo_map')">REPO_MAP.md</button>
+              <button class="link-btn" type="button" @click="setOptimizerArtifactType('troubleshooting_md')">TROUBLESHOOTING.md</button>
+              <button class="link-btn" type="button" @click="setOptimizerArtifactType('handoff_md')">HANDOFF.md</button>
             </div>
             <div class="category-tabs" role="tablist" aria-label="Optimizer sections">
               <template x-for="t in optimizerTabOptions" :key="t.key">
@@ -2171,18 +2602,18 @@
                       </div>
                       <div class="summary-item">
                         <div class="summary-label">Repeated reads</div>
-                        <div class="summary-value" x-text="fmtNum(optimizerAnalysis.counts.repeated_read_files) + ' files'"></div>
-                        <div class="summary-sub" x-text="fmtNum(optimizerAnalysis.counts.repeated_read_events) + ' events'"></div>
+                        <div class="summary-value" x-text="pluralize(optimizerAnalysis.counts.repeated_read_files, 'file')"></div>
+                        <div class="summary-sub" x-text="pluralize(optimizerAnalysis.counts.repeated_read_events, 'event')"></div>
                       </div>
                       <div class="summary-item">
                         <div class="summary-label">Recurring errors</div>
-                        <div class="summary-value" x-text="fmtNum(optimizerAnalysis.counts.recurring_error_patterns) + ' patterns'"></div>
-                        <div class="summary-sub" x-text="fmtNum(optimizerAnalysis.counts.recurring_error_events) + ' events'"></div>
+                        <div class="summary-value" x-text="pluralize(optimizerAnalysis.counts.recurring_error_patterns, 'pattern')"></div>
+                        <div class="summary-sub" x-text="pluralize(optimizerAnalysis.counts.recurring_error_events, 'event')"></div>
                       </div>
                       <div class="summary-item">
                         <div class="summary-label">Setup commands</div>
                         <div class="summary-value" x-text="fmtNum(optimizerAnalysis.counts.repeated_commands) + ' repeated'"></div>
-                        <div class="summary-sub" x-text="fmtNum(optimizerAnalysis.counts.repeated_command_events) + ' events'"></div>
+                        <div class="summary-sub" x-text="pluralize(optimizerAnalysis.counts.repeated_command_events, 'event')"></div>
                       </div>
                       <div class="summary-item">
                         <div class="summary-label">Human corrections</div>
@@ -2237,7 +2668,7 @@
                             <span class="evidence-id mono" x-text="item.evidence_id"></span>
                             <span class="family-tag" x-text="item.kind"></span>
                             <span class="evidence-summary" x-text="item.summary"></span>
-                            <span class="muted" x-text="fmtNum(item.count) + '× · ' + fmtNum(item.distinct_sessions) + ' sessions'"></span>
+                            <span class="muted" x-text="fmtNum(item.count) + '× · ' + pluralize(item.distinct_sessions, 'session')"></span>
                           </div>
                         </template>
                       </div>
@@ -2259,7 +2690,7 @@
                     </div>
                   </div>
                   <div class="generator-group">
-                    <span class="scope-note" x-show="optimizerAnalysis" x-text="'Generating ' + optimizerArtifactType + ' from ' + fmtNum(optimizerAnalysis?.evidence?.items?.length || 0) + ' evidence item(s)'"></span>
+                    <span class="scope-note" x-show="optimizerAnalysis" x-text="'Generating ' + optimizerArtifactType + ' from ' + pluralize(optimizerAnalysis?.evidence?.items?.length || 0, 'evidence item')"></span>
                     <button class="btn btn-primary btn-sm" type="button" :disabled="optimizerGenerating || !optimizerProjectId" @click="generateOptimizerArtifact()" x-text="optimizerGenerating ? 'Generating…' : 'Generate'"></button>
                   </div>
                 </div>
@@ -2293,7 +2724,7 @@
                       <tbody>
                         <template x-for="art in optimizerArtifacts" :key="art.id">
                           <tr class="clickable" :class="{ selected: optimizerDetail?.id === art.id }" @click="loadOptimizerArtifact(art.id)">
-                            <td class="cell-main" x-text="art.title"></td>
+                            <td class="cell-main" x-text="headingText(art.title)"></td>
                             <td x-text="art.artifact_type"></td>
                             <td class="mono" x-text="art.target_path"></td>
                             <td><span class="status-pill" :class="'status-' + art.status" x-text="art.status"></span></td>
@@ -2316,7 +2747,7 @@
                   <div class="artifact-panel">
                     <div class="artifact-header">
                       <div>
-                        <h3 class="subsection-title" x-text="optimizerDetail.title"></h3>
+                        <h3 class="subsection-title" x-text="headingText(optimizerDetail.title)"></h3>
                         <div class="detail-meta">
                           <span class="mono" x-text="optimizerDetail.target_path"></span>
                           <span aria-hidden="true">·</span>
@@ -2337,28 +2768,34 @@
                         <button class="seg-btn" type="button" :class="{ active: optimizerDiffMode === 'unified' }" :aria-pressed="optimizerDiffMode === 'unified' ? 'true' : 'false'" @click="optimizerDiffMode = 'unified'">Unified</button>
                         <button class="seg-btn" type="button" :class="{ active: optimizerDiffMode === 'split' }" :aria-pressed="optimizerDiffMode === 'split' ? 'true' : 'false'" @click="optimizerDiffMode = 'split'">Side by side</button>
                       </div>
-                      <span class="scope-note" x-text="optimizerDiffLines().length + ' diff line(s)'"></span>
+                      <span class="scope-note" x-text="pluralize(optimizerDiffLines().length, 'diff line')"></span>
                     </div>
                     <div class="diff-viewer" x-show="optimizerDiffMode === 'unified'">
                       <template x-for="(line, li) in optimizerDiffLines()" :key="li">
                         <div class="diff-line" :class="'diff-' + line.type">
                           <span class="diff-gutter" x-text="line.type === 'add' ? '+' : line.type === 'del' ? '-' : line.type === 'hunk' ? '@' : ' '"></span>
-                          <span class="diff-text mono" x-text="line.text"></span>
+                          <span class="diff-text mono" x-text="line.content"></span>
                         </div>
                       </template>
                       <div class="state state-sm" x-show="optimizerDiffLines().length === 0">No diff recorded for this artifact.</div>
                     </div>
                     <div class="diff-viewer diff-split" x-show="optimizerDiffMode === 'split'">
                       <template x-for="(row, ri) in optimizerSplitRows()" :key="ri">
-                        <div class="diff-split-row">
-                          <div class="diff-line diff-split-cell" :class="row.left.startsWith('+') ? 'diff-add' : row.left.startsWith('-') ? 'diff-del' : row.left.startsWith('@@') ? 'diff-hunk' : (row.left.startsWith('---') || row.left.startsWith('+++')) ? 'diff-meta' : 'diff-ctx'">
-                            <span class="diff-text mono" x-text="row.left || ' '"></span>
-                          </div>
-                          <div class="diff-line diff-split-cell" :class="row.right.startsWith('+') ? 'diff-add' : row.right.startsWith('-') ? 'diff-del' : row.right.startsWith('@@') ? 'diff-hunk' : 'diff-ctx'">
-                            <span class="diff-text mono" x-text="row.right || ' '"></span>
+                        <div class="diff-split-entry">
+                          <div class="diff-split-hunk diff-hunk mono" x-show="row.kind === 'hunk'" x-text="row.text"></div>
+                          <div class="diff-split-row" x-show="row.kind === 'row'">
+                            <div class="diff-line diff-split-cell" :class="row.left ? 'diff-' + row.left.type : 'diff-split-empty'">
+                              <span class="diff-gutter" x-text="row.left ? (row.left.type === 'del' ? '-' : row.left.type === 'add' ? '+' : ' ') : ' '"></span>
+                              <span class="diff-text mono" x-text="row.left ? row.left.text : ''"></span>
+                            </div>
+                            <div class="diff-line diff-split-cell" :class="row.right ? 'diff-' + row.right.type : 'diff-split-empty'">
+                              <span class="diff-gutter" x-text="row.right ? (row.right.type === 'add' ? '+' : row.right.type === 'del' ? '-' : ' ') : ' '"></span>
+                              <span class="diff-text mono" x-text="row.right ? row.right.text : ''"></span>
+                            </div>
                           </div>
                         </div>
                       </template>
+                      <div class="state state-sm" x-show="optimizerSplitRows().length === 0">No diff recorded for this artifact.</div>
                     </div>
                     <section class="detail-section">
                       <h3 class="subsection-title">Evidence citations</h3>
@@ -2371,7 +2808,7 @@
                             <span class="evidence-id mono" x-text="item.evidence_id"></span>
                             <span class="family-tag" x-text="item.kind"></span>
                             <span class="evidence-summary" x-text="item.summary"></span>
-                            <span class="muted" x-text="fmtNum(item.count) + '× · ' + fmtNum(item.distinct_sessions) + ' sessions'"></span>
+                            <span class="muted" x-text="fmtNum(item.count) + '× · ' + pluralize(item.distinct_sessions, 'session')"></span>
                           </div>
                         </template>
                       </div>
@@ -2387,16 +2824,76 @@
         </section>
 
         <!-- Benchmarks / Live Arena -->
-        <section class="view view-benchmarks" x-show="view === 'benchmarks'" x-cloak>
+        <section class="view view-benchmarks" x-show="view === 'experiments' && (experimentsTab === 'benchmarks' || experimentsTab === 'runs')" x-cloak>
           <div class="view-inner">
-            <div class="category-tabs" role="tablist" aria-label="Benchmark sections">
-              <template x-for="t in benchTabOptions" :key="t.key">
+            <div class="category-tabs" role="tablist" aria-label="Benchmark sections" x-show="experimentsTab === 'benchmarks'">
+              <template x-for="t in benchmarksStudioTabs()" :key="t.key">
                 <button class="category-tab" type="button" role="tab" :class="{ active: benchTab === t.key }" :aria-selected="benchTab === t.key ? 'true' : 'false'" @click="setBenchTab(t.key)" x-text="t.label"></button>
               </template>
             </div>
 
+            <div class="bench-generator-grid" x-show="experimentsTab === 'benchmarks'">
+              <section class="section bench-generator-card">
+                <div class="section-header">
+                  <h2 class="section-title">Executable Python Suite</h2>
+                  <span class="family-tag capability-badge capability-executable">capability_executable</span>
+                </div>
+                <div class="scope-note">Creates 5 executable Python capability tasks with verification. Separate from structured JSON suites.</div>
+                <div class="personal-controls">
+                  <label class="stack-field">
+                    <span>Suite name (optional)</span>
+                    <input class="input" type="text" x-model="pythonExecName" placeholder="Executable Python capability suite" aria-label="Executable Python suite name" />
+                  </label>
+                  <div class="form-actions">
+                    <button class="btn btn-primary btn-sm" type="button" :disabled="pythonExecBusy" @click="generatePythonExecSuite()" x-text="pythonExecBusy ? 'Generating…' : 'Generate Executable Python Suite (5 tasks)'"></button>
+                  </div>
+                </div>
+                <template x-if="pythonExecNotice">
+                  <div class="state state-sm" role="status" x-text="pythonExecNotice"></div>
+                </template>
+                <template x-if="pythonExecError">
+                  <div class="state state-error" role="alert" x-text="pythonExecError"></div>
+                </template>
+              </section>
+
+              <section class="section bench-generator-card">
+                <div class="personal-builder-head">
+                  <h2 class="section-title">Personalized Suite Builder</h2>
+                  <span class="family-tag capability-badge capability-structured">capability_structured</span>
+                </div>
+                <div class="scope-note">Deterministic templates with oracle and mutant checks. Weights follow your workload fingerprint when available.</div>
+                <div class="suite-pill-row" role="group" aria-label="Suite type">
+                  <template x-for="s in workloadSuiteTypeOptions" :key="'bench-suite-' + s.key">
+                    <button class="seg-btn" type="button" :class="{ active: personalSuiteType === s.key }" :aria-pressed="personalSuiteType === s.key ? 'true' : 'false'" @click="setPersonalSuiteType(s.key)" x-text="s.label"></button>
+                  </template>
+                </div>
+                <div class="personal-controls">
+                  <label class="stack-field">
+                    <span>Tasks</span>
+                    <select class="select-input" x-model.number="personalTaskCount" @change="setPersonalTaskCount($event.target.value)" aria-label="Benchmark task count">
+                      <option value="4">4</option>
+                      <option value="8">8</option>
+                      <option value="12">12</option>
+                      <option value="16">16</option>
+                    </select>
+                  </label>
+                  <label class="stack-field">
+                    <span>Seed (optional)</span>
+                    <input class="input" type="number" min="0" step="1" placeholder="deterministic if empty" x-model="personalSeed" aria-label="Benchmark seed" />
+                  </label>
+                  <label class="semantic-check">
+                    <input type="checkbox" x-model="personalUseFireworksParams" />
+                    <span>Use Fireworks parameter tuning</span>
+                  </label>
+                  <div class="form-actions">
+                    <button class="btn btn-secondary btn-sm" type="button" :disabled="personalBusy" @click="generatePersonalSuite()" x-text="personalBusy ? 'Generating…' : 'Generate Verified Suite'"></button>
+                  </div>
+                </div>
+              </section>
+            </div>
+
             <!-- Library -->
-            <template x-if="benchTab === 'library'">
+            <template x-if="experimentsTab === 'benchmarks' && benchTab === 'library'">
               <div class="workspace-stack">
                 <section class="section advisor-panel" x-show="benchAdvisor || benchAdvisorError || benchAdvisorLoading">
                   <div class="section-header">
@@ -2448,7 +2945,7 @@
                         <div class="advisor-card">
                           <div class="accounting-label">Deterministic funnel (stages 0–2)</div>
                           <div class="advisor-value">0 tokens · $0.00</div>
-                          <div class="scope-note" x-text="'Naive full-transcript reading: ' + fmtCompact(benchAdvisor.cost_estimate.naive_bruteforce_tokens) + ' tokens · ' + fmtNum(benchAdvisor.corpus.sessions) + ' sessions · ' + fmtNum(benchAdvisor.corpus.events) + ' events'"></div>
+                          <div class="scope-note" x-text="'Naive full-transcript reading: ' + fmtCompact(benchAdvisor.cost_estimate.naive_bruteforce_tokens) + ' tokens · ' + pluralize(benchAdvisor.corpus.sessions, 'session') + ' · ' + pluralize(benchAdvisor.corpus.events, 'event')"></div>
                           <div class="scope-note" x-text="'Recommended funnel total: ' + fmtCompact(benchAdvisor.cost_estimate.total_recommended_tokens) + ' tokens · ' + fmtUsd(benchAdvisor.cost_estimate.total_recommended_cost_usd) + ' · ' + (benchAdvisor.cost_estimate.funnel_savings_ratio_vs_naive ? benchAdvisor.cost_estimate.funnel_savings_ratio_vs_naive.toFixed(1) + '× vs naive' : 'savings n/a')"></div>
                         </div>
                         <div class="advisor-card">
@@ -2459,7 +2956,7 @@
                         <div class="advisor-card">
                           <div class="accounting-label" x-text="'Per-model evaluation (' + benchAdvisor.eval_mode + ')'"></div>
                           <div class="advisor-value" x-text="fmtUsd(benchAdvisor.cost_estimate.per_model_eval.estimated_cost_usd)"></div>
-                          <div class="scope-note" x-text="fmtCompact(benchAdvisor.cost_estimate.per_model_eval.input_tokens) + ' in / ' + fmtCompact(benchAdvisor.cost_estimate.per_model_eval.output_tokens) + ' out for ' + fmtNum(benchAdvisor.tasks) + ' task(s)'"></div>
+                          <div class="scope-note" x-text="fmtCompact(benchAdvisor.cost_estimate.per_model_eval.input_tokens) + ' in / ' + fmtCompact(benchAdvisor.cost_estimate.per_model_eval.output_tokens) + ' out for ' + pluralize(benchAdvisor.tasks, 'task')"></div>
                         </div>
                         <div class="advisor-card">
                           <div class="accounting-label">Verified / candidate environments</div>
@@ -2539,10 +3036,11 @@
                         <template x-for="b in filteredBenchmarks()" :key="b.id">
                           <tr class="clickable" :class="{ selected: benchSelectedId === b.id }" @click="selectBenchmark(b.id, 'library')">
                             <td class="cell-main">
-                              <span x-text="b.name"></span>
+                              <span x-text="headingText(b.name)"></span>
                               <div class="cell-sub" x-text="cleanBenchmarkDescription(b.description)"></div>
                               <div class="cell-sub">
                                 <span class="family-tag" x-text="b.origin"></span>
+                                <span class="family-tag capability-badge" :class="benchmarkCapabilityInfo(b).cls" x-text="benchmarkCapabilityInfo(b).label"></span>
                                 <span x-show="b.language" x-text="' ' + (b.language || '')"></span>
                               </div>
                             </td>
@@ -2566,13 +3064,14 @@
                       <div class="benchmark-detail">
                         <div class="detail-header">
                           <div class="detail-header-main">
-                            <h2 class="detail-title" x-text="benchDetail.benchmark.name"></h2>
+                            <h2 class="detail-title" x-text="headingText(benchDetail.benchmark.name)"></h2>
                             <div class="detail-meta">
                               <span class="family-tag" x-text="benchDetail.benchmark.origin"></span>
+                              <span class="family-tag capability-badge" :class="benchmarkCapabilityInfo(benchDetail).cls" x-text="benchmarkCapabilityInfo(benchDetail).label"></span>
                               <span aria-hidden="true">·</span>
                               <span x-text="benchDetail.benchmark.language || 'language not set'"></span>
                               <span aria-hidden="true">·</span>
-                              <span x-text="fmtNum(benchDetail.benchmark.task_count) + ' task(s)'"></span>
+                              <span x-text="pluralize(benchDetail.benchmark.task_count, 'task')"></span>
                               <span aria-hidden="true">·</span>
                               <span x-text="'v' + benchDetail.benchmark.version"></span>
                             </div>
@@ -2640,7 +3139,7 @@
                             <article class="task-card">
                               <div class="task-card-head">
                                 <template x-if="!benchEditingTasks">
-                                  <strong class="task-title" x-text="task.title"></strong>
+                                  <strong class="task-title" x-text="headingText(task.title)"></strong>
                                 </template>
                                 <template x-if="benchEditingTasks">
                                   <input class="input task-title-input" type="text" aria-label="Task title" x-model="benchTaskDrafts[task.id].title" />
@@ -2648,7 +3147,8 @@
                                 <span class="validation-badge" :class="validationBadgeClass(task.validation_status)" x-text="validationLabel(task.validation_status)"></span>
                                 <span class="family-tag" x-text="task.origin"></span>
                                 <span class="family-tag executable-badge" x-show="taskVerificationType(task) === 'git_patch_test'">Executable Patch</span>
-                                <span class="family-tag" x-show="taskParametricInfo(task)" :title="((taskParametricInfo(task).mutantsChecked !== null ? (taskParametricInfo(task).mutantsChecked + ' mutant(s) checked, ') : '') + taskParametricInfo(task).mutantsRejected + ' mutant(s) rejected')" x-text="'Parametric · ' + taskParametricInfo(task).mutantsRejected + ' mutants rejected'"></span>
+                                <span class="family-tag capability-badge" :class="taskCapabilityInfo(task).cls" x-text="taskCapabilityInfo(task).label"></span>
+                                <span class="family-tag" x-show="taskParametricInfo(task)" :title="taskParametricTitle(task)" x-text="taskParametricLabel(task)"></span>
                                 <span class="family-tag" x-show="task.category" x-text="task.category"></span>
                                 <span class="family-tag" x-show="task.difficulty" x-text="task.difficulty"></span>
                                 <span class="audit-badge" x-show="auditForTask(task.id)" :class="auditBadgeClass(auditForTask(task.id))" x-text="auditBadgeLabel(auditForTask(task.id))"></span>
@@ -2663,6 +3163,16 @@
                                     <span x-show="taskWhyGenerated(task)" x-text="'why: ' + (taskWhyGenerated(task)?.capability || '') + ' · ' + (taskWhyGenerated(task)?.fingerprint_method || '')"></span>
                                     <span x-show="taskValidationSummary(task)" x-text="taskValidationSummary(task)"></span>
                                   </div>
+                                  <template x-if="task.validation_status === 'failed_validation' && taskValidationIssues(task).length > 0">
+                                    <div class="validation-issue-box" role="note">
+                                      <div class="validation-issue-title">Validation errors</div>
+                                      <ul class="validation-issue-list">
+                                        <template x-for="(issue, vi) in taskValidationIssues(task)" :key="vi">
+                                          <li x-text="issue"></li>
+                                        </template>
+                                      </ul>
+                                    </div>
+                                  </template>
                                   <div class="target-chip-row" x-show="taskTargetFiles(task).length > 0">
                                     <template x-for="file in taskTargetFiles(task)" :key="file">
                                       <span class="target-chip mono" x-text="file"></span>
@@ -2714,7 +3224,7 @@
             </template>
 
             <!-- Create -->
-            <template x-if="benchTab === 'create'">
+            <template x-if="experimentsTab === 'benchmarks' && benchTab === 'create'">
               <div class="workspace-stack">
                 <div class="category-tabs" role="tablist" aria-label="Benchmark creation flows">
                   <template x-for="m in benchCreateModeOptions" :key="m.key">
@@ -2821,7 +3331,7 @@
             </template>
 
             <!-- Live runs + Results share the run detail panel -->
-            <template x-if="benchTab === 'runs'">
+            <template x-if="experimentsTab === 'runs'">
               <div class="workspace-stack">
                 <template x-if="benchmarks.length === 0">
                   <div class="state">Create a benchmark first to start a live arena run.</div>
@@ -2869,7 +3379,7 @@
                   <div class="arena-models">
                     <span class="inline-label">Models</span>
                     <template x-if="arenaModelsPool.length === 0">
-                      <span class="scope-note">No indexed models found. Add a model identifier below.</span>
+                      <span class="scope-note">No runnable Fireworks models found in indexed sessions. Type a custom Fireworks model slug below.</span>
                     </template>
                     <div class="model-check-list">
                       <template x-for="model in arenaModelsPool" :key="model">
@@ -2880,20 +3390,21 @@
                       </template>
                     </div>
                     <div class="inline-add-row">
-                      <input class="input" type="text" x-model="arenaCustomModel" placeholder="Add model id (comma-separated)" aria-label="Add model id" @keydown.enter.prevent="addArenaCustomModel()" />
+                      <input class="input" type="text" x-model="arenaCustomModel" placeholder="Custom Fireworks model slug (comma-separated)" aria-label="Add custom Fireworks model slug" @keydown.enter.prevent="addArenaCustomModel()" />
                       <button class="btn btn-secondary btn-sm" type="button" @click="addArenaCustomModel()">Add</button>
                     </div>
+                    <div class="scope-note">Only runnable Fireworks model slugs are listed. To use another model, type a custom Fireworks model slug above (for example <code>accounts/fireworks/models/...</code>).</div>
                   </div>
                   <label class="semantic-check exec-opt-in" :class="{ 'exec-opt-in-needed': benchmarkHasExecutableTasks() }">
                     <input type="checkbox" x-model="benchAllowLocalExec" />
-                    <span>Allow isolated local worktree execution (<code>git_patch_test</code>)</span>
+                    <span>Allow isolated local worktree execution (<code>git_patch_test</code> / <code>python_exec</code>)</span>
                   </label>
                   <label class="semantic-check">
                     <input type="checkbox" x-model="arenaAllowDraftExperimental" />
                     <span>Allow draft/experimental tasks</span>
                   </label>
                   <div class="scope-note" x-show="arenaAllowDraftExperimental">Draft and failed-validation tasks will be scheduled too. Leave unchecked to keep the validated-only task gate.</div>
-                  <div class="scope-note" x-show="benchmarkHasExecutableTasks()">This benchmark contains executable patch tasks. Leave unchecked to refuse local subprocess execution safely.</div>
+                  <div class="scope-note" x-show="benchmarkHasExecutableTasks()">This benchmark contains executable tasks. Leave unchecked to refuse local subprocess execution safely.</div>
                   <div class="form-actions">
                     <button class="btn btn-primary btn-sm" type="button" :disabled="arenaStartBusy" @click="startArenaRun()" x-text="arenaStartBusy ? 'Starting…' : 'Run benchmark'"></button>
                     <button class="btn btn-secondary btn-sm" type="button" x-show="arenaDetail && ['queued', 'running'].includes(arenaDetail.run?.status)" :disabled="arenaCancelBusy" @click="cancelArenaRun()" x-text="arenaCancelBusy ? 'Cancelling…' : 'Cancel'"></button>
@@ -2955,9 +3466,30 @@
                         <span x-text="'With Context ' + Math.round((abDetail.optimized_pass_rate || 0) * 100) + '%'"></span>
                         <span class="ab-delta" :class="abDeltaClass(abDetail.pass_rate_delta)" x-text="formatDeltaPct(abDetail.pass_rate_delta)"></span>
                       </div>
-                      <template x-if="abDetail.comparison_conclusive === false">
-                        <div class="state state-error" role="alert" x-text="abDetail.inconclusive_reason || 'Comparison is inconclusive.'"></div>
+                      <div class="integrity-pills" aria-label="Evaluation integrity">
+                        <span class="status-pill" :class="abIntegrity(abDetail).executed ? 'status-validated' : 'status-draft'" x-text="'Executed: ' + (abIntegrity(abDetail).executed ? 'yes' : 'no')"></span>
+                        <span class="status-pill" :class="abIntegrity(abDetail).comparable ? 'status-validated' : 'status-draft'" x-text="'Comparable: ' + (abIntegrity(abDetail).comparable ? 'yes' : 'no')"></span>
+                        <span class="status-pill" :class="abIntegrity(abDetail).informative ? 'status-validated' : 'status-draft'" x-text="'Informative: ' + (abIntegrity(abDetail).informative ? 'yes' : 'no')"></span>
+                        <span class="status-pill" :class="abIntegrity(abDetail).replicated ? 'status-validated' : 'status-draft'" x-text="'Replicated: ' + (abIntegrity(abDetail).replicated ? 'yes' : 'no')"></span>
+                        <span class="family-tag" :class="abIntegrity(abDetail).quality_comparison_valid ? 'integrity-ok' : 'integrity-bad'" x-text="'Quality valid: ' + (abIntegrity(abDetail).quality_comparison_valid ? 'yes' : 'no')"></span>
+                        <span class="family-tag" :class="abIntegrity(abDetail).cost_comparison_valid ? 'integrity-ok' : 'integrity-bad'" x-text="'Cost valid: ' + (abIntegrity(abDetail).cost_comparison_valid ? 'yes' : 'no')"></span>
+                      </div>
+                      <div class="ab-metrics-line">
+                        <span x-text="'Truncations: ' + fmtNum(abTruncationCount(abDetail, 'baseline')) + ' baseline / ' + fmtNum(abTruncationCount(abDetail, 'optimized')) + ' optimized'"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="'Context token overhead: ' + fmtNum(abContextOverhead(abDetail)) + ' input tokens'"></span>
+                      </div>
+                      <template x-if="abIsInconclusive(abDetail)">
+                        <div class="caveat-banner" role="alert">
+                          <span class="status-pill status-draft">inconclusive</span>
+                          <span x-text="abDetail?.inconclusive_reason || 'Comparison is inconclusive.'"></span>
+                        </div>
                       </template>
+                      <div class="ab-caveats" x-show="abCaveats(abDetail).length > 0">
+                        <template x-for="(caveat, ci) in abCaveats(abDetail)" :key="'ab-caveat-' + ci">
+                          <span class="family-tag" x-text="caveat"></span>
+                        </template>
+                      </div>
                       <div class="table-scroll" x-show="(abDetail.models || []).length > 0">
                         <table class="data-table compact">
                           <thead>
@@ -2968,6 +3500,9 @@
                               <th scope="col" class="num">Δ Pass</th>
                               <th scope="col" class="num">Δ Latency</th>
                               <th scope="col" class="num">Δ Cost</th>
+                              <th scope="col" class="num">Provider reliability</th>
+                              <th scope="col" class="num">Truncations</th>
+                              <th scope="col" class="num">Context tokens</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -2976,9 +3511,12 @@
                                 <td class="mono" x-text="m.model"></td>
                                 <td class="num" x-text="Math.round((m.baseline_pass_rate || 0) * 100) + '%'"></td>
                                 <td class="num" x-text="Math.round((m.optimized_pass_rate || 0) * 100) + '%'"></td>
-                                <td class="num" :class="abDeltaClass(m.pass_rate_delta)" x-text="formatDeltaPct(m.pass_rate_delta)"></td>
-                                <td class="num" x-text="formatDeltaMs(m.latency_delta_ms)"></td>
-                                <td class="num" x-text="abDetail.cost_comparison_valid === false ? 'inconclusive' : formatDeltaUsd(m.cost_delta_usd)"></td>
+                                <td class="num" :class="abDeltaClass(m?.pass_rate_delta)" x-text="formatDeltaPct(m?.pass_rate_delta)"></td>
+                                <td class="num" x-text="formatDeltaMs(m?.latency_delta_ms)"></td>
+                                <td class="num" x-text="abDetail?.cost_comparison_valid === false ? 'inconclusive' : formatDeltaUsd(m?.cost_delta_usd)"></td>
+                                <td class="num" x-text="Math.round((m.baseline_provider_reliability || 0) * 100) + '% / ' + Math.round((m.optimized_provider_reliability || 0) * 100) + '%'"></td>
+                                <td class="num" x-text="fmtNum(m.baseline_truncation_count || 0) + ' / ' + fmtNum(m.optimized_truncation_count || 0)"></td>
+                                <td class="num" x-text="fmtNum(m.context_overhead_input_tokens || 0)"></td>
                               </tr>
                             </template>
                           </tbody>
@@ -2990,7 +3528,7 @@
               </div>
             </template>
 
-            <template x-if="benchTab === 'results'">
+            <template x-if="experimentsTab === 'benchmarks' && benchTab === 'results'">
               <div class="workspace-stack">
                 <template x-if="arenaRunsError">
                   <div class="state state-error" role="alert">
@@ -3033,14 +3571,14 @@
               </div>
             </template>
 
-            <template x-if="(benchTab === 'runs' || benchTab === 'results') && arenaDetail">
+            <template x-if="(experimentsTab === 'runs' || (experimentsTab === 'benchmarks' && benchTab === 'results')) && arenaDetail">
               <div class="workspace-stack arena-detail">
                 <template x-if="arenaDetailError">
                   <div class="state state-error" role="alert" x-text="arenaDetailError"></div>
                 </template>
                 <div class="arena-run-header">
                   <div>
-                    <h3 class="subsection-title" x-text="'Run #' + arenaDetail.run.id + ' · ' + (arenaRunBenchmark?.benchmark?.name || ('benchmark #' + (arenaDetail.run.benchmark_id ?? '—')))"></h3>
+                    <h3 class="subsection-title" x-text="'Run #' + arenaDetail.run.id + ' · ' + headingText(arenaRunBenchmark?.benchmark?.name || ('benchmark #' + (arenaDetail.run.benchmark_id ?? '—')))"></h3>
                     <div class="detail-meta">
                       <span class="status-pill" :class="'status-' + arenaDetail.run.status" x-text="arenaRunStatusLabel(arenaDetail.run.status)"></span>
                       <span aria-hidden="true">·</span>
@@ -3048,7 +3586,7 @@
                       <span aria-hidden="true">·</span>
                       <span x-text="fmtUsd(arenaDetail.run.estimated_cost_usd)"></span>
                       <span aria-hidden="true">·</span>
-                      <span x-text="(arenaDetail.run.attempts_per_task || 1) + ' attempt(s) · concurrency ' + arenaDetail.run.concurrency + ' · max ' + fmtNum(arenaDetail.run.max_output_tokens) + ' tokens'"></span>
+                      <span x-text="pluralize(arenaDetail.run.attempts_per_task || 1, 'attempt') + ' · concurrency ' + arenaDetail.run.concurrency + ' · max ' + fmtNum(arenaDetail.run.max_output_tokens) + ' tokens'"></span>
                     </div>
                   </div>
                 </div>
@@ -3092,7 +3630,7 @@
         </section>
 
         <!-- Leaderboard -->
-        <section class="view view-leaderboard" x-show="view === 'leaderboard'" x-cloak>
+        <section class="view view-leaderboard" x-show="view === 'experiments' && experimentsTab === 'leaderboard'" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <div class="toolbar-group">
@@ -3138,7 +3676,7 @@
                   <div class="escalation-card" role="status">
                     <div class="daily-driver-head">
                       <span class="daily-driver-label">Escalation Policy Simulator</span>
-                      <span class="scope-badge" x-text="fmtNum((leaderboard.escalation_simulation.matched_tasks || []).length) + ' matched task(s)'"></span>
+                      <span class="scope-badge" x-text="pluralize((leaderboard.escalation_simulation.matched_tasks || []).length, 'matched task')"></span>
                     </div>
                     <div class="escalation-grid">
                       <div class="escalation-col">
@@ -3173,13 +3711,13 @@
                     <div class="daily-driver-metrics">
                       <span x-text="'Pass rate ' + fmtPercent(leaderboardDailyDriver().pass_rate)"></span>
                       <span aria-hidden="true">·</span>
-                      <span x-text="leaderboardDailyDriver().cost_per_pass !== null && leaderboardDailyDriver().cost_per_pass !== undefined ? 'Cost per pass ' + fmtUsd(leaderboardDailyDriver().cost_per_pass) : 'Cost per pass unavailable'"></span>
+                      <span x-text="leaderboardDailyDriver().cost_per_pass !== null && leaderboardDailyDriver().cost_per_pass !== undefined ? 'Cost per pass ' + fmtCostPerPass(leaderboardDailyDriver().cost_per_pass) : 'Cost per pass unavailable'"></span>
                       <span aria-hidden="true">·</span>
                       <span x-text="leaderboardDailyDriver().median_latency_ms !== null && leaderboardDailyDriver().median_latency_ms !== undefined ? 'Median latency ' + Math.round(leaderboardDailyDriver().median_latency_ms) + ' ms' : 'Latency unavailable'"></span>
                     </div>
                   </div>
                 </template>
-                <div class="scope-note" x-text="'Workload weights: ' + leaderboardWeightLabel() + ' · ' + fmtNum(leaderboard.workload_total_tasks) + ' observed task(s)'"></div>
+                <div class="scope-note" x-text="'Workload weights: ' + leaderboardWeightLabel() + ' · ' + pluralize(leaderboard.workload_total_tasks, 'observed task')"></div>
                 <template x-if="(leaderboard.models || []).length === 0">
                   <div class="state">No arena results yet for this selection. Run a benchmark in Live runs to populate the leaderboard.</div>
                 </template>
@@ -3202,7 +3740,7 @@
                         <tr>
                           <td class="num" x-text="idx + 1"></td>
                           <td class="cell-main">
-                            <span class="mono" x-text="row.model"></span>
+                            <span class="mono" :title="row.model" x-text="displayModel(row.model)"></span>
                             <span class="family-tag" x-show="row.open_weight">open-weight</span>
                             <div class="cell-sub" x-text="row.weighted_coverage !== null && row.weighted_coverage !== undefined ? ('workload coverage ' + Math.round(row.weighted_coverage * 100) + '%' + ((row.missing_categories || []).length ? ' · missing: ' + row.missing_categories.join(', ') : '')) : 'no category coverage data'"></div>
                           </td>
@@ -3210,7 +3748,7 @@
                           <td class="num" x-text="fmtPercent(row.provider_error_rate)"></td>
                           <td class="num" x-text="row.weighted_pass_rate !== null && row.weighted_pass_rate !== undefined ? fmtPercent(row.weighted_pass_rate) : '—'"></td>
                           <td class="num" x-text="row.median_latency_ms !== null && row.median_latency_ms !== undefined ? Math.round(row.median_latency_ms) + ' ms' : '—'"></td>
-                          <td class="num" x-text="row.cost_per_pass !== null && row.cost_per_pass !== undefined ? fmtUsd(row.cost_per_pass) : '—'"></td>
+                          <td class="num" x-text="fmtCostPerPass(row.cost_per_pass)"></td>
                           <td class="num" x-text="fmtNum(row.tasks_evaluated)"></td>
                         </tr>
                       </template>
@@ -3230,7 +3768,7 @@
         </section>
 
         <!-- Environments -->
-        <section class="view view-environments" x-show="view === 'environments'" x-cloak>
+        <section class="view view-environments" x-show="view === 'experiments' && experimentsTab === 'environments'" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <div class="toolbar-group">
@@ -3325,7 +3863,7 @@
                       <template x-for="env in filteredEnvironments()" :key="env.id">
                         <tr class="clickable" @click="openEnvironmentDetail(env.id)">
                           <td class="cell-main">
-                            <span x-text="env.name"></span>
+                            <span x-text="headingText(env.name)"></span>
                             <div class="cell-sub" x-text="env.project_name || env.source_session_id || ''"></div>
                           </td>
                           <td><span class="origin-badge" :class="'origin-' + env.origin" :title="env.origin_description" x-text="env.origin_label"></span></td>
@@ -3345,12 +3883,12 @@
         </section>
 
         <!-- Sources / Settings -->
-        <section class="view view-sources" x-show="view === 'sources' || view === 'settings'" x-cloak>
+        <section class="view view-sources" x-show="view === 'settings' && settingsTab === 'sources'" x-cloak>
           <div class="view-inner">
             <div class="settings-section">
               <div class="section-header">
                 <h2 class="section-title">Data sources</h2>
-                <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning">
+                <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : null">
                   <svg class="icon"><use href="#i-refresh"></use></svg>
                   <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
                 </button>
@@ -3663,7 +4201,7 @@
                               <div class="summary-value" x-text="semanticPreview.pricing_configured && semanticPreview.estimated_cost_usd !== null && semanticPreview.estimated_cost_usd !== undefined ? fmtUsd(semanticPreview.estimated_cost_usd) : 'Pricing not configured'"></div>
                             </div>
                           </div>
-                          <div class="scope-note" x-text="'Estimated input ' + fmtCompact(semanticPreview.estimated_input_tokens) + ' tokens · output ' + fmtCompact(semanticPreview.estimated_output_tokens) + ' tokens · privacy: ' + fmtNum(semanticPreview.privacy?.high_risk_tasks) + ' high risk, ' + fmtNum(semanticPreview.privacy?.blocked_tasks) + ' blocked, ' + fmtNum(semanticPreview.privacy?.total_replacements) + ' replacement(s)'"></div>
+                          <div class="scope-note" x-text="'Estimated input ' + fmtCompact(semanticPreview.estimated_input_tokens) + ' tokens · output ' + fmtCompact(semanticPreview.estimated_output_tokens) + ' tokens · privacy: ' + fmtNum(semanticPreview.privacy?.high_risk_tasks) + ' high risk, ' + fmtNum(semanticPreview.privacy?.blocked_tasks) + ' blocked, ' + pluralize(semanticPreview.privacy?.total_replacements, 'replacement')"></div>
                           <div class="scope-note" x-show="semanticPreview.within_budget === false">Estimated cost exceeds the configured budget; the job will stop before exceeding it.</div>
                           <ul class="limitations-list" x-show="(semanticPreview.notes || []).length > 0">
                             <template x-for="(note, ni) in semanticPreview.notes" :key="ni">
@@ -3734,7 +4272,7 @@
                         </template>
                         <template x-if="semanticTaskOutbound">
                           <div class="semantic-fixture">
-                            <div class="scope-note" x-text="'Model ' + semanticTaskOutbound.model + ' · prompt ' + semanticTaskOutbound.prompt_version + ' · ~' + fmtNum(semanticTaskOutbound.input_tokens_estimate) + ' input tokens · risk ' + semanticTaskOutbound.redaction_report.risk_level + ' · ' + fmtNum(semanticTaskOutbound.redaction_report.total_replacements) + ' replacement(s)'"></div>
+                            <div class="scope-note" x-text="'Model ' + semanticTaskOutbound.model + ' · prompt ' + semanticTaskOutbound.prompt_version + ' · ~' + fmtNum(semanticTaskOutbound.input_tokens_estimate) + ' input tokens · risk ' + semanticTaskOutbound.redaction_report.risk_level + ' · ' + pluralize(semanticTaskOutbound.redaction_report.total_replacements, 'replacement')"></div>
                             <div class="fixture-banner" x-show="semanticTaskOutbound.redaction_report.blocked_for_automatic" x-text="'Blocked for automatic submission: ' + (semanticTaskOutbound.redaction_report.block_reasons || []).join('; ')"></div>
                             <pre class="semantic-preview-text" x-text="JSON.stringify(semanticTaskOutbound.request_preview, null, 2)"></pre>
                           </div>
@@ -3882,7 +4420,7 @@
                             <span x-text="fmtNum(semanticDemo.job?.tasks_blocked) + ' blocked'"></span>
                             <span x-text="fmtUsd(semanticDemo.job?.spent_usd) + ' spent'"></span>
                           </div>
-                          <div class="scope-note" x-text="'Preview: ' + fmtNum(semanticDemo.preview?.selected_tasks) + ' selected task(s) · estimated ' + fmtUsd(semanticDemo.preview?.estimated_cost_usd)"></div>
+                          <div class="scope-note" x-text="'Preview: ' + pluralize(semanticDemo.preview?.selected_tasks, 'selected task') + ' · estimated ' + fmtUsd(semanticDemo.preview?.estimated_cost_usd)"></div>
                           <div class="evidence-title">Synthetic findings</div>
                           <template x-for="(f, fi) in (semanticDemo.findings || [])" :key="fi">
                             <div class="semantic-fixture-finding">
@@ -3921,6 +4459,69 @@
             </div>
           </div>
         </section>
+
+        <!-- Diagnostics -->
+        <section class="view view-diagnostics" x-show="view === 'settings' && settingsTab === 'diagnostics'" x-cloak>
+          <div class="view-inner">
+            <div class="view-toolbar">
+              <div class="toolbar-group">
+                <h2 class="section-title">Diagnostics (Doctor)</h2>
+                <label class="inline-field">
+                  <span>Project</span>
+                  <select class="select-input select-compact" x-model="diagnosticsProjectId" @change="setDiagnosticsProjectFilter()" aria-label="Diagnostics project filter">
+                    <option value="">All projects</option>
+                    <template x-for="p in projects" :key="'diag-proj-' + p.id">
+                      <option :value="String(p.id)" x-text="p.name"></option>
+                    </template>
+                  </select>
+                </label>
+              </div>
+              <button class="btn btn-secondary btn-sm" type="button" @click="loadDiagnostics(diagnosticsProjectId)">Refresh</button>
+            </div>
+            <template x-if="diagnosticsLoading && !diagnosticsReport">
+              <div class="state">Running diagnostics…</div>
+            </template>
+            <template x-if="diagnosticsError">
+              <div class="state state-error" role="alert">
+                <span x-text="diagnosticsError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadDiagnostics(diagnosticsProjectId)">Retry</button>
+              </div>
+            </template>
+            <template x-if="diagnosticsReport">
+              <div class="workspace-stack">
+                <div class="diagnostic-report-meta">
+                  <span class="scope-badge" x-text="'Generated ' + (formatRelativeShort(diagnosticsReport?.generated_at) || 'just now')"></span>
+                  <span class="scope-note" x-text="diagnosticsReport?.summary || ''"></span>
+                </div>
+                <template x-if="(diagnosticsReport?.diagnostics || []).length === 0">
+                  <div class="state state-sm">No configuration issues detected.</div>
+                </template>
+                <div class="diagnostic-list" x-show="(diagnosticsReport?.diagnostics || []).length > 0">
+                  <template x-for="diag in (diagnosticsReport?.diagnostics || [])" :key="diagnosticKey(diag)">
+                    <article class="diagnostic-card" :class="{ selected: selectedDiagnosticId === diagnosticKey(diag) }">
+                      <div class="diagnostic-card-head">
+                        <span class="status-pill" :class="diagnosticSeverityClass(diag.severity)" x-text="diag.severity || 'info'"></span>
+                        <span class="family-tag" x-text="diag.category || 'general'"></span>
+                        <h3 class="diagnostic-title" x-text="diag.title"></h3>
+                      </div>
+                      <p class="diagnostic-summary" x-text="diag.summary"></p>
+                      <div class="diagnostic-recommendation" x-show="diag.recommendation">
+                        <span class="metric-label">Recommendation</span>
+                        <span x-text="diag.recommendation || ''"></span>
+                      </div>
+                      <div class="evidence-chip-row" x-show="(diag.evidence_refs || []).length > 0">
+                        <span class="metric-label">Evidence</span>
+                        <template x-for="(ref, ri) in (diag.evidence_refs || [])" :key="'diag-ref-' + ri">
+                          <span class="evidence-chip mono" x-text="ref"></span>
+                        </template>
+                      </div>
+                    </article>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -3930,7 +4531,7 @@
     <div class="drawer-header">
       <div>
         <div class="drawer-eyebrow">Environment</div>
-        <h2 class="drawer-title" x-text="envDetail?.name || ('Environment #' + envSelectedId)"></h2>
+        <h2 class="drawer-title" x-text="headingText(envDetail?.name || ('Environment #' + envSelectedId))"></h2>
         <div class="detail-meta" x-show="envDetail">
           <span class="origin-badge" :class="'origin-' + envDetail?.origin" x-text="envDetail?.origin_label"></span>
           <span aria-hidden="true">·</span>
@@ -3988,7 +4589,7 @@
             <template x-if="envMineResult">
               <div class="scope-note">
                 <span class="mono" x-text="String(envMineResult.base_commit || '').slice(0, 10) + ' → ' + String(envMineResult.end_commit || '').slice(0, 10)"></span>
-                <span x-text="' · ' + (envMineResult.target_files || []).length + ' target file(s)'"></span>
+                <span x-text="' · ' + pluralize((envMineResult.target_files || []).length, 'target file')"></span>
                 <span x-text="' · test_patch ' + (envMineResult.test_patch || '').length + ' chars · code_patch ' + (envMineResult.code_patch || '').length + ' chars'"></span>
               </div>
             </template>
@@ -4027,12 +4628,12 @@
             </template>
             <template x-if="envCompileResult">
               <div class="scope-note">
-                <span x-text="'Compiled benchmark #' + envCompileResult.benchmark_id + ' (' + envCompileResult.task_count + ' task(s), ' + envCompileResult.validation_status + ')'"></span>
+                <span x-text="'Compiled benchmark #' + envCompileResult.benchmark_id + ' (' + pluralize(envCompileResult.task_count, 'task') + ', ' + envCompileResult.validation_status + ')'"></span>
                 <a class="table-link" :href="'#/benchmarks?benchmark=' + envCompileResult.benchmark_id" @click="closeEnvironmentDrawer()">Open compiled benchmark</a>
               </div>
             </template>
             <div class="scope-note" x-show="envVerificationsLoading">Loading verification history.</div>
-            <div class="scope-note" x-show="!envVerificationsLoading && (envVerifications || []).length > 0" x-text="(envVerifications || []).length + ' verification record(s) stored.'"></div>
+            <div class="scope-note" x-show="!envVerificationsLoading && (envVerifications || []).length > 0" x-text="pluralize((envVerifications || []).length, 'verification record') + ' stored.'"></div>
           </section>
 
           <section class="detail-section">
@@ -4134,11 +4735,11 @@
     <div class="drawer-header">
       <div>
         <div class="drawer-eyebrow">Task result</div>
-        <h2 class="drawer-title" x-text="arenaInspectTask()?.title || 'Task result'"></h2>
+        <h2 class="drawer-title" x-text="headingText(arenaInspectTask()?.title || 'Task result')"></h2>
         <div class="detail-meta" x-show="arenaInspect">
           <span class="mono" x-text="arenaInspect?.model"></span>
           <span aria-hidden="true">·</span>
-          <span x-text="(arenaInspect?.results || []).length + ' attempt(s)'"></span>
+          <span x-text="pluralize((arenaInspect?.results || []).length, 'attempt')"></span>
         </div>
       </div>
       <button class="icon-btn" type="button" @click="arenaInspect = null" aria-label="Close result inspector">
@@ -4175,7 +4776,7 @@
               <div class="detail-meta">
                 <span class="status-pill" :class="arenaInspectVerifierOutput(row)?.passed ? 'status-passed' : 'status-failed'" x-text="arenaInspectVerifierOutput(row)?.passed ? 'passed' : 'failed'"></span>
                 <span aria-hidden="true">·</span>
-                <span x-text="fmtNum(arenaInspectVerifierDetails(row)?.turns_used || 0) + ' turn(s)'"></span>
+                <span x-text="pluralize(arenaInspectVerifierDetails(row)?.turns_used || 0, 'turn')"></span>
                 <span aria-hidden="true">·</span>
                 <span x-text="'exit ' + (arenaInspectVerifierDetails(row)?.exit_code ?? 'n/a')"></span>
                 <span aria-hidden="true">·</span>
@@ -4258,7 +4859,7 @@
 
   <div class="toast" x-show="scanNotice" x-cloak :class="{ 'toast-error': scanNoticeIsError }" role="status" aria-live="polite">
     <span class="toast-text" x-text="scanNotice"></span>
-    <button class="icon-btn icon-btn-sm" type="button" @click="scanNotice = ''" aria-label="Dismiss notification">
+    <button class="icon-btn icon-btn-sm" type="button" @click="dismissToast()" aria-label="Dismiss notification">
       <svg class="icon"><use href="#i-close"></use></svg>
     </button>
   </div>
@@ -4321,7 +4922,7 @@
                     <span x-text="roleLabel(hit.role)"></span>
                   </span>
                 </div>
-                <div class="search-result-snippet" x-text="hit.snippet"></div>
+                <div class="search-result-snippet" x-html="searchSnippetHtml(hit.snippet)"></div>
               </button>
             </template>
           </div>

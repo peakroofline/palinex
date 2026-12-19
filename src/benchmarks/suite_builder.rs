@@ -476,58 +476,54 @@ fn build_planned_slots(
         }
         rng.shuffle(&mut cap_specs);
         for i in 0..cap_count {
+            // Cycle through the shuffled templates so the exact same template
+            // is never picked twice while another matching template is unused.
             let spec = cap_specs[i % cap_specs.len()];
             template_slots.push((spec.template_id.to_string(), spec.capability.to_string()));
         }
     }
 
-    let positive_caps: Vec<&str> = CAPABILITIES
-        .iter()
-        .copied()
-        .filter(|capability| weights.get(*capability).copied().unwrap_or(0.0) > 0.0)
-        .collect();
-    let available_templates: Vec<&TemplateSpec> = TEMPLATE_SPECS
-        .iter()
-        .filter(|spec| positive_caps.contains(&spec.capability))
-        .collect();
-    if !available_templates.is_empty() && task_count >= available_templates.len() {
-        for spec in &available_templates {
+    // Diversity pass: within a capability, replace duplicate template picks
+    // with unused templates of the SAME capability. A slot is never moved to
+    // a different capability, so the weighted capability counts from
+    // allocate_capability_counts are preserved exactly. Previously this pass
+    // could reassign a duplicate slot of the highest-weighted capability (for
+    // example repo_navigation at 36%) to another capability just to cover a
+    // missing template, inverting the requested weight proportionality.
+    for capability in CAPABILITIES.iter().copied() {
+        let cap_specs: Vec<&TemplateSpec> = TEMPLATE_SPECS
+            .iter()
+            .filter(|spec| spec.capability == capability)
+            .collect();
+        if cap_specs.len() <= 1 {
+            continue;
+        }
+        let cap_slot_indices: Vec<usize> = template_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.1.as_str() == capability)
+            .map(|(idx, _)| idx)
+            .collect();
+        if cap_slot_indices.len() <= cap_specs.len() {
+            // The modulo assignment above already used every template before
+            // repeating one, so no duplicate exists to replace.
+            continue;
+        }
+        for spec in &cap_specs {
             if template_slots
                 .iter()
                 .any(|item| item.0.as_str() == spec.template_id)
             {
                 continue;
             }
-            let duplicate_idx = template_slots
-                .iter()
-                .enumerate()
-                .find_map(|(idx, item)| {
-                    if item.1.as_str() != spec.capability {
-                        return None;
-                    }
-                    let count = template_slots
-                        .iter()
-                        .filter(|other| other.0.as_str() == item.0.as_str())
-                        .count();
-                    if count > 1 {
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    template_slots.iter().enumerate().find_map(|(idx, item)| {
-                        let count = template_slots
-                            .iter()
-                            .filter(|other| other.0.as_str() == item.0.as_str())
-                            .count();
-                        if count > 1 {
-                            Some(idx)
-                        } else {
-                            None
-                        }
-                    })
-                });
+            let duplicate_idx = cap_slot_indices.iter().copied().find(|&idx| {
+                let template_id = template_slots[idx].0.as_str();
+                template_slots
+                    .iter()
+                    .filter(|other| other.0.as_str() == template_id)
+                    .count()
+                    > 1
+            });
             if let Some(idx) = duplicate_idx {
                 template_slots[idx] = (spec.template_id.to_string(), spec.capability.to_string());
             }
@@ -1427,14 +1423,14 @@ mod tests {
             ),
             (
                 project_b,
-                "Repair falsy config fallback override",
-                "Preserve falsy empty string and zero value override in fallback handling",
+                "Repair falsy config fallback and missing field schema",
+                "Preserve falsy empty string and zero value override in fallback handling and handle KeyError NoneType missing field null values",
                 "sB1",
             ),
             (
                 project_b,
-                "Handle missing field schema parse errors",
-                "Handle KeyError NoneType missing field and null values during schema parse",
+                "Handle missing field schema parse and falsy override",
+                "Handle KeyError NoneType missing field and null values during schema parse while preserving falsy empty string override",
                 "sB2",
             ),
         ] {

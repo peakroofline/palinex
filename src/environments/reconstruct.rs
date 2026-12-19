@@ -179,8 +179,27 @@ pub fn update_environment(
         }
         None => existing.status.clone(),
     };
+    let spec_json = match &request.spec_json {
+        Some(serde_json::Value::String(raw)) => Some(raw.clone()),
+        Some(value) => Some(serde_json::to_string(value)?),
+        None => existing.spec_json.clone(),
+    };
     let base_commit_changed = base_commit != existing.base_commit;
     let verify_cmd_changed = verify_cmd != existing.verify_cmd;
+    let status_changed = status != existing.status;
+    let spec_json_changed = match (&request.spec_json, &existing.spec_json) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(serde_json::Value::String(raw)), Some(old)) => raw != old,
+        (Some(value), Some(old)) => serde_json::from_str::<serde_json::Value>(old)
+            .map(|old_value| &old_value != value)
+            .unwrap_or(true),
+    };
+    if !base_commit_changed && !verify_cmd_changed && !status_changed && !spec_json_changed {
+        // No-op saves must be fully idempotent: keep the stored checklist and
+        // readiness untouched instead of recomputing them from scratch.
+        return Ok(Some(existing));
+    }
     let verification_invalidated = base_commit_changed || verify_cmd_changed;
     // Stale verification must never survive an edit to base_commit or verify_cmd.
     let (status, fail_to_pass_verified, last_verified_at) = if verification_invalidated {
@@ -204,11 +223,6 @@ pub fn update_environment(
             },
             existing.last_verified_at.clone(),
         )
-    };
-    let spec_json = match &request.spec_json {
-        Some(serde_json::Value::String(raw)) => Some(raw.clone()),
-        Some(value) => Some(serde_json::to_string(value)?),
-        None => existing.spec_json.clone(),
     };
     conn.execute(
         "UPDATE environments
