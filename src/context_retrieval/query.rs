@@ -731,6 +731,46 @@ fn has_constraint_cue(lower: &str) -> bool {
     .any(|cue| lower.contains(cue))
 }
 
+/// Reject one-off smoke probes, malformed quoted snippets and pure
+/// questions that merely happen to contain a constraint cue word. These are
+/// not durable user constraints and must not consume constraint slots.
+fn is_junk_constraint_prompt(cleaned: &str, lower: &str) -> bool {
+    let first = cleaned.chars().next().unwrap_or(' ');
+    // Malformed quoted snippets (including escaped quotes) are not
+    // durable constraints.
+    if matches!(first, '"' | '\'' | '`' | '\\') {
+        return true;
+    }
+    // One-off sanity probes asking for a canned reply.
+    if lower.contains("reply with exactly ok") || lower.contains("reply with ok") {
+        return true;
+    }
+    if lower.starts_with("are there any bugs") {
+        return true;
+    }
+    // Pure questions are not constraints unless they carry a strong
+    // directive cue.
+    if cleaned.trim_end().ends_with('?') {
+        const STRONG_CUES: &[&str] = &[
+            "must",
+            "do not",
+            "don't",
+            "never",
+            "always",
+            "avoid",
+            "ensure",
+            "preserve",
+            "required",
+            "no new",
+            "no external",
+        ];
+        if !STRONG_CUES.iter().any(|cue| lower.contains(cue)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_shell_tool(tool: &str) -> bool {
     let t = tool.to_ascii_lowercase();
     t.contains("bash")
@@ -1408,6 +1448,34 @@ fn mentions_env_prereq(text: &str) -> bool {
     ENV_PREREQ_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Windows MSVC environment setup scripts that are project-wide build
+/// prerequisites even when observed in only one confirmed session.
+fn is_windows_msvc_bat(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "vcvars64.bat",
+        "vcvars32.bat",
+        "vcvarsall.bat",
+        "vsdevcmd.bat",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Eviction priority for aggregated command items when the candidate list
+/// exceeds `MAX_COMMAND_ITEMS`: environment prerequisites and verified
+/// commands must never be evicted by alphabetical observed shell noise.
+fn command_priority(kind: &str) -> u8 {
+    match kind {
+        "environment_prerequisite" => 0,
+        "verified_command" => 1,
+        "error_recovery" => 2,
+        "failed_command" => 3,
+        "observed_command" => 4,
+        _ => 5,
+    }
+}
+
 struct Builders<'a> {
     conn: &'a Connection,
     project: &'a ProjectRowInfo,
@@ -1528,7 +1596,7 @@ impl<'a> Builders<'a> {
                 items.push(item);
             }
             // Recovery: same command failed and later succeeded.
-            if agg.failure > 0 && agg.success > 0 && items.len() < MAX_COMMAND_ITEMS {
+            if agg.failure > 0 && agg.success > 0 {
                 let mut item = base_item("error_recovery", self.canonical);
                 item.title = "Recovered command".to_string();
                 item.content = format!(
@@ -1542,6 +1610,23 @@ impl<'a> Builders<'a> {
                 items.push(item);
             }
         }
+        // Prioritize before truncating: environment prerequisites first,
+        // then verified commands (by session count descending), then
+        // recoveries, failures, and only then observed shell noise. This
+        // prevents BTreeMap alphabetical ordering from evicting confirmed
+        // build prerequisites and verification commands.
+        items.sort_by(|a, b| {
+            command_priority(&a.kind)
+                .cmp(&command_priority(&b.kind))
+                .then_with(|| match (a.kind.as_str(), b.kind.as_str()) {
+                    ("verified_command", "verified_command")
+                    | ("environment_prerequisite", "environment_prerequisite") => {
+                        b.session_count.cmp(&a.session_count)
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.content.cmp(&b.content))
+        });
         items.truncate(MAX_COMMAND_ITEMS);
         items
     }
@@ -1652,6 +1737,11 @@ impl<'a> Builders<'a> {
                 }
                 let lower = cleaned.to_ascii_lowercase();
                 if !has_constraint_cue(&lower) {
+                    continue;
+                }
+                // Filter one-off smoke probes and malformed quoted
+                // snippets so they cannot consume constraint slots.
+                if is_junk_constraint_prompt(&cleaned, &lower) {
                     continue;
                 }
                 let entry = aggs.entry(lower).or_insert_with(|| CAgg {
@@ -2079,6 +2169,32 @@ impl<'a> Builders<'a> {
             if cleaned.is_empty() {
                 continue;
             }
+            let kind_lower = kind.trim().to_ascii_lowercase();
+            // Confirmed durable environment recipes stored as project
+            // memory surface as authoritative environment prerequisites
+            // instead of generic memory notes.
+            let env_recipe_kind = matches!(
+                kind_lower.as_str(),
+                "setup_prerequisite" | "environment_requirement" | "build_command" | "test_command"
+            );
+            let env_confirmed = freshness_lower == "confirmed"
+                || sessions >= 2
+                || (is_windows_msvc_bat(&cleaned) && freshness_lower != "stale");
+            if env_recipe_kind && mentions_env_prereq(&cleaned) && env_confirmed {
+                let mut item = base_item("environment_prerequisite", self.canonical);
+                item.title = "Environment prerequisite".to_string();
+                item.content = cleaned;
+                item.authoritative = true;
+                item.outcome = Some("confirmed_success".to_string());
+                item.timestamp = ts;
+                item.session_id = session;
+                item.session_count = sessions.max(1) as usize;
+                if let Some(mid) = id {
+                    item.evidence_refs.push(format!("memory:{mid}"));
+                }
+                items.push(item);
+                continue;
+            }
             let mut item = base_item("project_memory", self.canonical);
             item.title = if kind.trim().is_empty() {
                 "Project memory".to_string()
@@ -2310,28 +2426,66 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
                 .iter()
                 .any(|r| r.starts_with("path overlap"))
     });
-    let mut fallback_used = !has_task || !task_specific;
+    let fallback_used = !has_task || !task_specific;
 
-    if fallback_used {
-        // Conservative project-level handoff: keep project-wide evidence
-        // (verified commands, constraints, environment prerequisites,
-        // central files, blockers) and enrich with the existing
-        // project-intelligence summary.
-        if let Ok(Some(intel)) = crate::project_intel::get_project_intelligence(conn, canonical) {
-            for cmd in &intel.verified_commands {
+    // Merge confirmed project-intelligence verified commands in BOTH modes,
+    // not only in fallback: task-aware runs must keep project-wide
+    // environment prerequisites and verified commands. Deduplicated by
+    // lowercase normalized command against items already aggregated from
+    // events so nothing is promoted that was not already confirmed.
+    let mut intel_added = false;
+    if let Ok(Some(intel)) = crate::project_intel::get_project_intelligence(conn, canonical) {
+        let mut seen_commands: HashSet<String> = items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    it.kind.as_str(),
+                    "verified_command"
+                        | "environment_prerequisite"
+                        | "error_recovery"
+                        | "failed_command"
+                        | "observed_command"
+                )
+            })
+            .map(|it| collapse_whitespace(&it.content).to_ascii_lowercase())
+            .collect();
+        for cmd in &intel.verified_commands {
+            let key = collapse_whitespace(&cmd.command).to_ascii_lowercase();
+            if key.is_empty() || !seen_commands.insert(key) {
+                continue;
+            }
+            let session_count = cmd
+                .evidence_refs
+                .iter()
+                .filter(|r| r.starts_with("session:"))
+                .count()
+                .max(1);
+            if mentions_env_prereq(&cmd.command)
+                && (session_count >= 2 || is_windows_msvc_bat(&cmd.command))
+            {
+                let mut item = base_item("environment_prerequisite", canonical);
+                item.title = "Environment prerequisite".to_string();
+                item.content = cmd.command.clone();
+                item.authoritative = true;
+                item.session_count = session_count;
+                item.outcome = Some("confirmed_success".to_string());
+                item.evidence_refs = cmd.evidence_refs.clone();
+                items.push(item);
+            } else {
                 let mut item = base_item("verified_command", canonical);
                 item.title = "Verified verification command".to_string();
                 item.content = cmd.command.clone();
-                item.session_count = cmd
-                    .evidence_refs
-                    .iter()
-                    .filter(|r| r.starts_with("session:"))
-                    .count()
-                    .max(1);
+                item.session_count = session_count;
                 item.outcome = Some("confirmed_success".to_string());
                 item.evidence_refs = cmd.evidence_refs.clone();
                 items.push(item);
             }
+            intel_added = true;
+        }
+        if fallback_used {
+            // Conservative project-level handoff: keep project-wide evidence
+            // (central files, blockers, outstanding work) and enrich with
+            // the existing project-intelligence summary.
             for file in &intel.central_files {
                 let mut item = base_item("file_activity", canonical);
                 item.title = "Central file".to_string();
@@ -2363,10 +2517,12 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
                 item.session_id = intel.last_session_id.clone();
                 items.push(item);
             }
+            intel_added = true;
         }
-        // Re-rank the merged, project-level set.
+    }
+    if intel_added {
+        // Re-rank the merged set (both task-aware and fallback modes).
         crate::context_retrieval::ranker::rank_items(&mut items, &qt, source_session, now_ts);
-        fallback_used = true;
     }
 
     Ok(RetrievedContext {

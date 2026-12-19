@@ -1195,3 +1195,164 @@ fn ranking_reasons_are_human_readable_and_inspectable() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests: task-aware environment prerequisites, verified commands,
+// probe-prompt filtering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn task_aware_handoff_keeps_env_prerequisite_and_verified_command_under_command_flood() {
+    let conn = seeded_db();
+    // Add 32 alphabetically earlier shell commands (all observed with
+    // confirmed success) that would otherwise evict the environment
+    // prerequisite and verified commands from the bounded command list.
+    conn.execute(
+        "INSERT INTO sessions (id, source_name, project_id, title, started_at)
+         VALUES ('a:noise-1', 'claude_code', 1, 'Shell noise', '2026-12-17T11:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let mut seq = 0i64;
+    for i in 0..32 {
+        let cmd = format!("$env:NOISE_{i}=1 && a_cmd_{i:02} --list");
+        seq += 1;
+        conn.execute(
+            "INSERT INTO events (session_id, seq, timestamp, role, event_type, content, tool_name)
+             VALUES ('a:noise-1', ?1, '2026-12-17T11:00:00Z', 'assistant', 'tool_use', ?2, 'Bash')",
+            params![seq, format!("{{\"command\":\"{cmd}\"}}")],
+        )
+        .unwrap();
+        seq += 1;
+        conn.execute(
+            "INSERT INTO events (session_id, seq, timestamp, role, event_type, content, tool_name)
+             VALUES ('a:noise-1', ?1, '2026-12-17T11:00:01Z', 'tool', 'tool_result', 'ok', 'Bash')",
+            params![seq],
+        )
+        .unwrap();
+    }
+
+    let q = query(
+        Some("Fix the tie-break by request latency in the leaderboard ranking"),
+        &["src/benchmarks/leaderboard.rs"],
+        ContextBudget::Standard,
+    );
+    let ctx = retrieve_context(&conn, &q).expect("retrieve");
+    assert!(
+        !ctx.fallback_used,
+        "focused leaderboard task must stay task-aware"
+    );
+    assert!(
+        ctx.items
+            .iter()
+            .any(|i| i.kind == "environment_prerequisite" && i.content.contains("vcvars64.bat")),
+        "environment prerequisite missing from task-aware retrieval"
+    );
+    assert!(
+        ctx.items
+            .iter()
+            .any(|i| i.kind == "verified_command" && i.content.contains("cargo test --release")),
+        "verified command missing from task-aware retrieval"
+    );
+
+    let handoff = assemble_task_handoff(&conn, &q).expect("assemble");
+    assert!(!handoff.fallback_used);
+    assert!(
+        handoff.markdown.contains("vcvars64.bat"),
+        "vcvars64.bat dropped from task-aware Standard handoff"
+    );
+    assert!(
+        handoff.markdown.contains("## Verification commands"),
+        "verification commands section missing from task-aware Standard handoff"
+    );
+    assert!(
+        handoff.markdown.contains("cargo test --release"),
+        "verified command dropped from task-aware Standard handoff"
+    );
+}
+
+#[test]
+fn probe_prompts_are_not_treated_as_user_constraints() {
+    let conn = seeded_db();
+    conn.execute(
+        "INSERT INTO sessions (id, source_name, project_id, title, started_at)
+         VALUES ('a:probe-1', 'claude_code', 1, 'Probe', '2026-12-17T12:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO events (session_id, seq, timestamp, role, event_type, content)
+         VALUES ('a:probe-1', 1, '2026-12-17T12:00:00Z', 'user', 'message', ?1)",
+        params!["\" Reply with exactly OK and do not edit any files.`"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO events (session_id, seq, timestamp, role, event_type, content)
+         VALUES ('a:probe-1', 2, '2026-12-17T12:00:05Z', 'user', 'message', ?1)",
+        params!["are there any bugs in implemented stack of software. do not commit anything just analyze"],
+    )
+    .unwrap();
+
+    let ctx = retrieve_context(
+        &conn,
+        &query(
+            Some("Fix the tie-break by request latency in the leaderboard ranking"),
+            &["src/benchmarks/leaderboard.rs"],
+            ContextBudget::Detailed,
+        ),
+    )
+    .expect("retrieve");
+    assert!(!ctx.fallback_used);
+    for item in &ctx.items {
+        let lower = item.content.to_ascii_lowercase();
+        if item.kind == "constraint" || item.kind == "environment_prerequisite" {
+            assert!(
+                !lower.contains("reply with exactly ok"),
+                "probe prompt leaked as authoritative {}: {}",
+                item.kind,
+                item.content
+            );
+            assert!(
+                !lower.contains("are there any bugs"),
+                "probe prompt leaked as authoritative {}: {}",
+                item.kind,
+                item.content
+            );
+            assert!(
+                !lower.contains("do not edit any files"),
+                "probe prompt consumed a constraint slot: {}",
+                item.content
+            );
+        }
+    }
+    // Real user constraints still surface.
+    assert!(ctx.items.iter().any(|i| i.kind == "constraint"
+        && i.content
+            .to_ascii_lowercase()
+            .contains("do not introduce a vector database")));
+}
+
+#[test]
+fn task_aware_mode_preserves_project_intel_environment_prerequisite() {
+    let conn = seeded_db();
+    let q = query(
+        Some("Tighten the CSS layout overflow for the dashboard panels"),
+        &["ui/styles.css"],
+        ContextBudget::Standard,
+    );
+    let ctx = retrieve_context(&conn, &q).expect("retrieve");
+    assert!(!ctx.fallback_used, "focused CSS task must stay task-aware");
+    let env = ctx
+        .items
+        .iter()
+        .find(|i| i.kind == "environment_prerequisite")
+        .expect("environment prerequisite missing in task-aware mode");
+    assert!(env.authoritative);
+    assert!(env.content.contains("vcvars64.bat"));
+    assert_eq!(env.outcome.as_deref(), Some("confirmed_success"));
+
+    let handoff = assemble_task_handoff(&conn, &q).expect("assemble");
+    assert!(!handoff.fallback_used);
+    assert!(handoff.markdown.contains("vcvars64.bat"));
+    assert!(handoff.markdown.contains("## Verification commands"));
+}

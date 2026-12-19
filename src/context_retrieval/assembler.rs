@@ -27,6 +27,10 @@ const MAX_EVIDENCE_REFS: usize = 24;
 const DEDUP_JACCARD_THRESHOLD: f64 = 0.75;
 const MIN_PROSE_TOKENS_TO_TRUNCATE: usize = 16;
 const MIN_BUDGET_FOR_EVIDENCE_REFS: usize = 600;
+const MIN_BUDGET_FOR_COMMAND_RESERVE: usize = 350;
+const MAX_SECTION_ENTRIES: usize = 16;
+const TASK_AWARE_FILES_CAP_STANDARD: usize = 10;
+const TASK_AWARE_FILES_CAP_COMPACT: usize = 8;
 
 /// One rendered line in a handoff section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,14 +281,68 @@ fn assemble_from_context(ctx: RetrievedContext, query: &ContextQuery) -> Assembl
         entries: objective_entries,
     });
 
-    for (section_kind, title, kinds) in SECTION_SPECS {
-        let mut entries: Vec<HandoffEntry> = Vec::new();
+    // Reserve budget for the top verification commands so earlier sections
+    // (constraints) cannot consume the whole budget before the commands
+    // section is reached. Skipped for tiny budgets.
+    let mut commands_reserve = 0usize;
+    if target >= MIN_BUDGET_FOR_COMMAND_RESERVE {
         for item in ctx
             .items
             .iter()
-            .filter(|it| kinds.contains(&it.kind.as_str()))
+            .filter(|it| it.kind == "verified_command")
+            .take(2)
         {
-            if entries.len() >= 16 {
+            let text = render_entry_text(
+                &item.kind,
+                &item.content,
+                item.session_count,
+                item.outcome.as_deref(),
+                show_reasons,
+                &item.ranking_reasons,
+            );
+            commands_reserve += entry_cost(&text);
+        }
+    }
+    let mut reserve_active = commands_reserve > 0;
+
+    for (section_kind, title, kinds) in SECTION_SPECS {
+        if *section_kind == "commands" {
+            // The commands section consumes the reserved tokens itself.
+            reserve_active = false;
+        }
+        let mut entries: Vec<HandoffEntry> = Vec::new();
+        let mut candidates: Vec<&super::query::ContextItem> = ctx
+            .items
+            .iter()
+            .filter(|it| kinds.contains(&it.kind.as_str()))
+            .collect();
+        if *section_kind == "constraints" {
+            // Environment prerequisites are emitted before generic
+            // constraints (stable partition preserves ranked order).
+            candidates.sort_by_key(|it| {
+                if it.kind == "environment_prerequisite" {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
+        }
+        // In task-aware mode keep the files section tight so unrelated
+        // project-wide files do not drown out task-relevant files.
+        let section_cap = if *section_kind == "files"
+            && !ctx.fallback_used
+            && query.budget != super::query::ContextBudget::Detailed
+        {
+            if target >= 800 {
+                TASK_AWARE_FILES_CAP_STANDARD
+            } else {
+                TASK_AWARE_FILES_CAP_COMPACT
+            }
+        } else {
+            MAX_SECTION_ENTRIES
+        };
+        for item in candidates {
+            if entries.len() >= section_cap {
                 break;
             }
             // Stale file handling: exclude missing files unless requested.
@@ -335,22 +393,30 @@ fn assemble_from_context(ctx: RetrievedContext, query: &ContextQuery) -> Assembl
             if duplicate {
                 continue;
             }
+            // While the command reserve is active, keep tokens back for the
+            // top verification commands. Environment prerequisites are
+            // exempt: they are authoritative project-wide facts.
+            let available = if reserve_active && item.kind != "environment_prerequisite" {
+                remaining.saturating_sub(commands_reserve)
+            } else {
+                remaining
+            };
             let cost = entry_cost(&text);
             if is_protected(&item.kind) {
                 // Complete or skipped: never cut a command, path or
                 // constraint mid-string.
-                if cost > remaining {
+                if cost > available {
                     continue;
                 }
-            } else if cost > remaining {
+            } else if cost > available {
                 // Prose may be shortened, but only at whitespace bounds and
                 // only when a meaningful amount of budget remains.
-                if remaining < MIN_PROSE_TOKENS_TO_TRUNCATE {
+                if available < MIN_PROSE_TOKENS_TO_TRUNCATE {
                     continue;
                 }
-                let max_chars = remaining.saturating_sub(2).saturating_mul(4);
+                let max_chars = available.saturating_sub(2).saturating_mul(4);
                 text = truncate_prose(&text, max_chars);
-                if entry_cost(&text) > remaining {
+                if entry_cost(&text) > available {
                     continue;
                 }
             }

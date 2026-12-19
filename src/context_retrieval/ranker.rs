@@ -292,16 +292,28 @@ pub(crate) fn rank_items(
 
         // 11. Authoritative floor: constraints and independently confirmed
         // project-wide environment prerequisites are preserved.
-        if item.authoritative {
+        if item.kind == "environment_prerequisite" {
+            // Environment prerequisites always keep the authoritative floor
+            // and stay slightly above the generic constraint floor when
+            // authoritative, so noisy assistant notes and generic
+            // constraints never outrank them.
+            let floor = if item.authoritative {
+                AUTHORITATIVE_FLOOR + 0.1
+            } else {
+                AUTHORITATIVE_FLOOR
+            };
+            if score < floor {
+                score = floor;
+            }
+            reasons.push(
+                "project-wide environment prerequisite: independently confirmed across sessions"
+                    .to_string(),
+            );
+        } else if item.authoritative {
             if score < AUTHORITATIVE_FLOOR {
                 score = AUTHORITATIVE_FLOOR;
             }
-            if item.kind == "environment_prerequisite" {
-                reasons.push(
-                    "project-wide environment prerequisite: independently confirmed across sessions"
-                        .to_string(),
-                );
-            } else if item.kind == "constraint" {
+            if item.kind == "constraint" {
                 reasons.push(
                     "authoritative user constraint: preserved regardless of task similarity"
                         .to_string(),

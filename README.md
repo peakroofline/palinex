@@ -3,11 +3,12 @@
 **Recover coding-agent history, diagnose recurring failures, and evaluate improvements against your own development work.**
 
 ```bash
-palinex --demo          # Explore with a self-contained synthetic workspace (no API key needed)
-palinex                 # Scan local coding-agent history and launch dashboard on 127.0.0.1:8472
-palinex status          # Inspect canonical project intelligence for the current directory
-palinex resume          # Generate a deterministic, offline cross-agent handoff brief
-palinex doctor          # Diagnose truncation, repeated reads, and verification friction
+palinex --demo                         # Explore with a self-contained synthetic workspace (no API key needed)
+palinex                                # Scan local coding-agent history and launch dashboard on 127.0.0.1:8472
+palinex status                         # Inspect canonical project intelligence for the current directory
+palinex resume --task "Fix ..." --copy # Generate a task-focused offline handoff brief and copy to clipboard
+palinex recall "MSVC linker error"     # Recover previously discovered commands, fixes, and decisions offline
+palinex doctor                         # Surface actionable diagnostics with interventions and verification steps
 ```
 
 Palinex is a local-first engineering workbench for coding-agent history. It is a single Rust binary with an embedded HTML/CSS/JavaScript dashboard and bundled SQLite/FTS5. No Node.js, external database, or API key is required for local indexing, search, project intelligence, handoff briefs, diagnostics, or deterministic verification.
@@ -96,11 +97,11 @@ Everything needed to inspect and verify the result without spending API credits 
 
 ## Workspace Overview
 
-- **Home** — Decision-first overview: projects ready to continue (1-click Handoff), local configuration diagnostics, KPIs, model-colored usage timeline, and recent experiments.
-- **Projects** — Canonical project intelligence (last objective, verified commands, central files, recurring blockers), offline 10-section cross-agent Handoff generator (`compact` / `standard` / `detailed`), Context Optimizer (explicit cloud opt-in), and project sessions.
+- **Home** — Decision-first overview: projects ready to continue (1-click Handoff), actionable local remediation findings (`Worth investigating`), KPIs, model-colored usage timeline, and recent experiments.
+- **Projects** — Canonical project intelligence (last objective, verified commands, central files, recurring blockers), task-focused offline Handoff generator (`compact` / `standard` / `detailed`), durable **Project Memory** (confirmed commands, environment prerequisites, troubleshooting resolutions with confirm/reject), Context Optimizer (offline memory-backed drafting + explicit cloud opt-in), and project sessions.
 - **Activity** — Workload fingerprint, bounded active-time accounting, adoption evolution, deterministic insights, and session transcript explorer (with optional `raven-1` trajectory evidence auditing).
 - **Experiments** — Commit Replay / Environments (historical Git fail-to-pass reconstruction), Executable Python Benchmarks (`python_exec`, including mutation-killing test authoring), Live Model Arena & Context A/B, and Matched Personal Leaderboard with immutable experimental identity.
-- **Search** — Local FTS5 full-text search across all indexed agent transcripts.
+- **Search** — Offline knowledge recall (historical solutions, command recipes, and project memory) paired with local FTS5 full-text search across all indexed agent transcripts.
 - **Settings** — Source discovery, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
 
 ---
@@ -114,14 +115,18 @@ palinex --no-scan                               # Skip the background startup sc
 palinex --port <PORT>                           # Bind a specific loopback port (falls back to an OS-assigned port if busy)
 palinex --no-open                               # Start the server without opening the browser
 palinex scan                                    # Run an incremental scan and exit
-palinex status                                  # Show canonical project intelligence for the current directory
-palinex resume [--budget compact|standard|detailed]  # Print a deterministic offline cross-agent handoff brief
-palinex doctor [--all]                          # Diagnose configuration, truncation, repeated reads, and verification friction
+palinex status [--project-id <id>] [--json]     # Show canonical project intelligence for the current directory
+palinex resume [--task "<desc>"] [--session <id>] [--budget compact|standard|detailed] [--copy] [--json]
+                                                # Print a task-focused deterministic offline handoff brief
+palinex recall "<query>" [--project-id <id>] [--all] [--limit <n>] [--json]
+                                                # Recall historical fixes, compound command recipes, and decisions offline
+palinex doctor [--all] [--dismiss <id>] [--reactivate <id>] [--json]
+                                                # Surface actionable configuration and workflow remediation findings
 palinex --help                                  # Show usage, flags, and environment variables
 palinex --version                               # Print the crate version
 ```
 
-`palinex status`, `palinex resume`, and `palinex doctor` also accept `--project-id <id>` to target a specific indexed project. `palinex doctor --all` produces a global diagnostic report instead of a single-project report.
+`palinex status`, `palinex resume`, `palinex recall`, and `palinex doctor` default to the canonical project containing the current working directory (including nested subdirectories and Git worktrees) and accept `--project-id <id>` to target any indexed project explicitly. `palinex doctor --all` produces a global diagnostic report instead of a single-project report.
 
 ---
 
@@ -138,7 +143,7 @@ Palinex uses Fireworks AI inference (`FIREWORKS_API_KEY` / `FIREWORKS_MODEL`) fo
 
 Optional **OpenRouter** support (`OPENROUTER_API_KEY` or the Settings UI) enables cross-provider Arena comparisons and `langchain/raven-1:free` trajectory auditing in the session explorer.
 
-All core local features work **100% offline with zero API keys**: discovery, indexing, FTS5 search, project intelligence, `palinex status`, `palinex resume`, `palinex doctor`, the Handoff generator, workload and activity analytics, deterministic insights, and structured verifier execution.
+All core local features work **100% offline with zero API keys**: discovery, indexing, FTS5 search, project intelligence, durable project memory, `palinex status`, `palinex resume`, `palinex recall`, `palinex doctor`, the task-aware Handoff generator, offline instruction drafting, workload and activity analytics, deterministic insights, and structured verifier execution.
 
 ---
 
