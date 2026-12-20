@@ -140,6 +140,17 @@ test("the verdict names the winner and what it costs", () => {
   assert.match(ui.runVerdict(run([...good, row("a/quick", "passed", 0.01, 1000)])).note, /stopped early/);
 });
 
+test("a long command is shortened to the part that matters", () => {
+  const ui = app(null);
+  const short = (text) => ui.shortCommand(text);
+  assert.equal(short("cargo test"), "cargo test");
+  assert.equal(short('cd "C:/x y" && uv run pytest tests/a.py 2>&1 | tail -6'), "uv run pytest tests/a.py");
+  assert.equal(short("cmd /c 'call \"C:\\VC\\vcvars64.bat\" >nul && cargo clippy --all-targets'"), "cargo clippy --all-targets");
+  assert.equal(short("S=/tmp/x; npm test 2>&1"), "npm test");
+  assert.equal(short("git status"), "git status");
+  assert.equal(short(null), "—");
+});
+
 test("a replay shows each answer at its recorded time", () => {
   const ui = app(null);
   const row = (model, task_id, status, ms) => ({ model, task_id, attempt: 1, status, latency_ms: ms, cost_usd: 0.01 });

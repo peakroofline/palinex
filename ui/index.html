@@ -298,32 +298,21 @@
                   <span x-text="pluralize(selectedProjectIntel()?.session_count ?? selectedProject()?.sessions ?? 0, 'session')"></span>
                   <span aria-hidden="true">·</span>
                   <span x-text="'Last active ' + (formatRelativeShort(selectedProjectIntel()?.last_active_at) || 'unknown')"></span>
-                  <span class="project-header-tags" x-show="(selectedProjectIntel()?.active_sources || []).length > 0">
-                    <template x-for="src in (selectedProjectIntel()?.active_sources || [])" :key="'src-' + src">
-                      <span class="family-tag" x-text="src"></span>
-                    </template>
-                  </span>
-                  <span class="project-header-tags" x-show="(selectedProjectIntel()?.active_models || []).length > 0">
-                    <template x-for="model in (selectedProjectIntel()?.active_models || [])" :key="'model-' + model">
-                      <span class="family-tag mono" x-text="model"></span>
-                    </template>
-                  </span>
-                  <span class="project-header-tags" x-show="(selectedProjectIntel()?.existing_instruction_files || []).length > 0">
-                    <template x-for="file in (selectedProjectIntel()?.existing_instruction_files || [])" :key="'instr-' + file">
-                      <span class="family-tag instruction-tag" x-text="file"></span>
-                    </template>
-                  </span>
+                  <span aria-hidden="true" x-show="(selectedProjectIntel()?.active_sources || []).length">·</span>
+                  <span x-text="(selectedProjectIntel()?.active_sources || []).map((s) => sourceLabel(s)).join(', ')"></span>
+                  <span aria-hidden="true" x-show="(selectedProjectIntel()?.active_models || []).length">·</span>
+                  <span :title="(selectedProjectIntel()?.active_models || []).join(', ')" x-show="(selectedProjectIntel()?.active_models || []).length" x-text="pluralize((selectedProjectIntel()?.active_models || []).length, 'model')"></span>
                 </div>
               </div>
               <div class="project-header-actions">
                 <button class="btn btn-primary btn-sm" type="button" @click="setProjectTab('handoff')">Continue in another agent</button>
-                <button class="btn btn-danger btn-sm" type="button" @click="askRemoveProject()" title="Remove this project's indexed sessions. Files on disk are not touched."><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove from index</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="askRemoveProject()" title="Remove this project's indexed sessions. Files on disk are not touched."><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove from index</button>
               </div>
             </div>
             <div class="category-tabs project-subtabs" role="tablist" aria-label="Project sections">
-              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'intelligence' }" :aria-selected="projectTab === 'intelligence' ? 'true' : 'false'" @click="setProjectTab('intelligence')">Intelligence</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'intelligence' }" :aria-selected="projectTab === 'intelligence' ? 'true' : 'false'" @click="setProjectTab('intelligence')">Overview</button>
               <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'handoff' }" :aria-selected="projectTab === 'handoff' ? 'true' : 'false'" @click="setProjectTab('handoff')">Handoff</button>
-              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'optimizer' }" :aria-selected="projectTab === 'optimizer' ? 'true' : 'false'" @click="setProjectTab('optimizer')">Context Optimizer</button>
+              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'optimizer' }" :aria-selected="projectTab === 'optimizer' ? 'true' : 'false'" @click="setProjectTab('optimizer')">Context files</button>
               <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'sessions' }" :aria-selected="projectTab === 'sessions' ? 'true' : 'false'" @click="setProjectTab('sessions')">Sessions</button>
             </div>
         </div>
@@ -636,10 +625,6 @@
         <!-- Workload Fingerprint & Active Time -->
         <section class="view view-workload" x-show="view === 'activity' && activityTab === 'workload'" x-cloak>
           <div class="view-inner">
-            <div class="view-toolbar">
-              <h2 class="section-title">Workload</h2>
-              <span class="scope-note" x-show="workload" x-text="workload ? ('Method: ' + workloadMethodLabel(workload?.method) + ' · ' + pluralize(workload?.episodes_analyzed, 'episode') + ' from ' + pluralize(workload?.sessions_analyzed, 'session')) : ''"></span>
-            </div>
 
             <!-- Active Time & Efficiency strip -->
             <template x-if="activityError">
@@ -655,43 +640,32 @@
               <div class="workspace-stack">
                 <div class="metric-grid">
                   <div class="metric-card">
-                    <span class="metric-label">Developer active time (merged)</span>
+                    <span class="metric-label">Time with an agent at work</span>
                     <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.developer_active_secs)"></span>
-                    <span class="metric-sub" x-text="'Parallel agent activity merged into one timeline · cap ' + fmtNum(activityMetrics.cap_secs) + 's'"></span>
+                    <span class="metric-sub" x-text="'Breaks of more than ' + fmtDurationSecs(activityMetrics.cap_secs) + ' are left out'"></span>
                   </div>
                   <div class="metric-card">
-                    <span class="metric-label">Total agent activity</span>
+                    <span class="metric-label">Sum over all agents</span>
                     <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.total_agent_activity_secs)"></span>
                     <span class="metric-sub" x-text="pluralize(activityMetrics.sessions_in_scope, 'session') + ' in scope'"></span>
                   </div>
                   <div class="metric-card">
-                    <span class="metric-label">Parallel activity</span>
+                    <span class="metric-label">Agents side by side</span>
                     <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.parallel_activity_secs)"></span>
-                    <span class="metric-sub">Overlapping intervals across concurrent sessions</span>
-                  </div>
-                  <div class="metric-card">
-                    <span class="metric-label">Timestamp coverage</span>
-                    <span class="metric-value" x-text="fmtPercent(activityMetrics.timestamp_coverage)"></span>
-                    <span class="metric-sub" x-text="fmtNum(activityMetrics.sessions_with_valid_timestamps) + ' of ' + pluralize(activityMetrics.sessions_in_scope, 'session') + ' with valid timestamps'"></span>
+                    <span class="metric-sub">Two or more sessions at once</span>
                   </div>
                 </div>
-                <template x-if="activityMetrics.sensitivity_warning">
-                  <div class="sensitivity-pill" role="status">
-                    <span class="status-pill status-draft">sensitivity</span>
-                    <span x-text="'Active time differs across gap caps: 60s ' + fmtDurationSecs(activityMetrics.active_time_at_60s) + ' · 120s ' + fmtDurationSecs(activityMetrics.active_time_at_120s) + ' · 300s ' + fmtDurationSecs(activityMetrics.active_time_at_300s)"></span>
-                  </div>
-                </template>
                 <div class="efficiency-row">
                   <div class="efficiency-cell">
-                    <span class="metric-label">Median time to first edit</span>
+                    <span class="metric-label">Typical time to the first edit</span>
                     <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.median_time_to_first_edit_secs)"></span>
                   </div>
                   <div class="efficiency-cell">
-                    <span class="metric-label">Time to next successful action</span>
+                    <span class="metric-label">Typical time to recover from an error</span>
                     <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.median_recovery_after_error_secs)"></span>
                   </div>
                   <div class="efficiency-cell">
-                    <span class="metric-label">Median tools before first edit</span>
+                    <span class="metric-label">Typical tool calls before the first edit</span>
                     <span class="metric-value" x-text="Number.isFinite(Number(activityMetrics.median_tools_before_first_edit)) ? fmtNum(activityMetrics.median_tools_before_first_edit) : '—'"></span>
                   </div>
                   <div class="efficiency-cell">
@@ -715,8 +689,7 @@
             <template x-if="workload">
               <div class="workspace-stack">
                 <div class="fingerprint-head">
-                  <h3 class="subsection-title">Workload Fingerprint</h3>
-                  <span class="status-pill" :class="workload?.method === 'semantic_refined' ? 'status-validated' : 'status-draft'" x-text="workloadMethodLabel(workload?.method)"></span>
+                  <h3 class="subsection-title">What you use agents for</h3>
                   <button class="btn btn-secondary btn-sm" type="button" :disabled="workloadRefining" @click="refineWorkload()" x-text="workloadRefining ? 'Refining…' : 'Refine with Fireworks'"></button>
                 </div>
                 <template x-if="workloadRefineNotice">
@@ -729,12 +702,12 @@
                   <table class="data-table compact">
                     <thead>
                       <tr>
-                        <th scope="col">Capability</th>
-                        <th scope="col" class="num">Episodes</th>
-                        <th scope="col" class="num">Frequency</th>
+                        <th scope="col">Kind of work</th>
+                        <th scope="col" class="num">Tasks</th>
+                        <th scope="col" class="num">Share of tasks</th>
                         <th scope="col" class="num">Active time</th>
-                        <th scope="col" class="num">Cost share</th>
-                        <th scope="col" class="num">Friction</th>
+                        <th scope="col" class="num">Share of cost</th>
+                        <th scope="col" class="num" title="Tasks with errors or corrections">With problems</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -742,11 +715,7 @@
                         <tr>
                           <td class="cell-main">
                             <span x-text="cap.label"></span>
-                            <div class="cell-sub mono" x-show="cap.evidence_refs && cap.evidence_refs.length">
-                              <template x-for="(ref, ri) in (cap.evidence_refs || []).slice(0, 4)" :key="'cap-ref-' + ri">
-                                <button class="link-btn" type="button" :disabled="!canOpenEvidence(ref)" @click="openEvidence(ref)" x-text="ref"></button>
-                              </template>
-                            </div>
+                            <button class="link-btn cell-link" type="button" x-show="(cap.evidence_refs || []).some(canOpenEvidence)" @click="openEvidence(cap.evidence_refs.find(canOpenEvidence))">See an example</button>
                           </td>
                           <td class="num" x-text="fmtNum(cap.episode_count)"></td>
                           <td class="num" x-text="fmtPercent(cap.frequency_share)"></td>
@@ -758,6 +727,7 @@
                     </tbody>
                   </table>
                 </div>
+                <details class="advanced"><summary>How this is counted</summary>
                 <template x-if="(workload.notes || []).length > 0">
                   <ul class="limitations-list">
                     <template x-for="(note, ni) in workload.notes" :key="ni">
@@ -765,6 +735,7 @@
                     </template>
                   </ul>
                 </template>
+                </details>
               </div>
             </template>
 
@@ -858,11 +829,11 @@
                     <th scope="col" :aria-sort="ariaSort('primary_language')"><button class="th-sort" type="button" @click="sortProjects('primary_language')">Language<span class="sort-mark" x-text="sortMark('primary_language')"></span></button></th>
                     <th scope="col" class="num" :aria-sort="ariaSort('sessions')"><button class="th-sort" type="button" @click="sortProjects('sessions')">Sessions<span class="sort-mark" x-text="sortMark('sessions')"></span></button></th>
                     <th scope="col" class="num" :aria-sort="ariaSort('total_tokens')"><button class="th-sort" type="button" @click="sortProjects('total_tokens')">Tokens<span class="sort-mark" x-text="sortMark('total_tokens')"></span></button></th>
-                    <th scope="col" class="num" :aria-sort="ariaSort('estimated_cost_usd')"><button class="th-sort" type="button" @click="sortProjects('estimated_cost_usd')">Est. API-equiv cost<span class="sort-mark" x-text="sortMark('estimated_cost_usd')"></span></button></th>
+                    <th scope="col" class="num" :aria-sort="ariaSort('estimated_cost_usd')"><button class="th-sort" type="button" @click="sortProjects('estimated_cost_usd')">Est. cost<span class="sort-mark" x-text="sortMark('estimated_cost_usd')"></span></button></th>
                   </tr>
                 </thead>
                 <tbody>
-                  <template x-for="p in (filteredProjects() || [])" :key="p.id">
+                  <template x-for="p in firstOf(filteredProjects(), 'projects', 12)" :key="p.id">
                     <tr class="clickable" @click="openProjectDetail(p.id)">
                       <td class="cell-main">
                         <div class="project-cell">
@@ -885,6 +856,7 @@
                 </tbody>
               </table>
             </div>
+            <button class="link-btn show-more" type="button" x-show="(filteredProjects() || []).length > 12" @click="openLists['projects'] = !openLists['projects']" x-text="openLists['projects'] ? 'Show fewer' : 'Show all ' + (filteredProjects() || []).length"></button>
             <div class="project-search" x-show="searchQuery.trim()">
             <template x-if="searchState === 'searching'">
               <div class="state">Searching…</div>
@@ -961,17 +933,16 @@
             <div class="workspace-stack" x-show="selectedProjectIntel()">
                 <section class="section intel-card">
                   <div class="section-header">
-                    <h2 class="section-title">Last objective</h2>
-                    <span class="scope-note" x-text="selectedProjectIntel()?.last_session_id ? 'Last session ' + selectedProjectIntel()?.last_session_id : ''"></span>
+                    <h2 class="section-title">Where you stopped</h2>
+                    <button class="btn btn-secondary btn-sm" type="button" x-show="selectedProjectIntel()?.last_session_id" @click="openProjectSession(selectedProjectIntel()?.last_session_id)">Open the last session</button>
                   </div>
-                  <p class="intel-objective" x-text="selectedProjectIntel()?.last_objective || 'No last objective recorded for this project yet.'"></p>
+                  <p class="intel-objective clamp-3" x-text="lastObjective(selectedProjectIntel()) || 'The last request was not recorded. Open the last session to see it.'"></p>
                 </section>
 
                 <div class="intel-grid">
                   <section class="section intel-card">
                     <div class="section-header">
-                      <h2 class="section-title">Verified commands</h2>
-                      <span class="scope-note">Observed passing build/test/lint commands</span>
+                      <h2 class="section-title">Commands that work</h2>
                     </div>
                     <div class="state state-sm" x-show="(selectedProjectIntel()?.verified_commands || []).length === 0">No verified commands observed yet.</div>
                     <div class="table-scroll" x-show="(selectedProjectIntel()?.verified_commands || []).length > 0">
@@ -984,9 +955,9 @@
                           </tr>
                         </thead>
                         <tbody>
-                          <template x-for="(cmd, ci) in (selectedProjectIntel()?.verified_commands || [])" :key="'cmd-' + ci + '-' + cmd.command">
+                          <template x-for="(cmd, ci) in firstOf(selectedProjectIntel()?.verified_commands, 'cmds', 6)" :key="'cmd-' + ci + '-' + cmd.command">
                             <tr>
-                              <td class="cell-main mono" x-text="cmd.command"></td>
+                              <td class="cell-main mono one-line" :title="cmd.command" x-text="shortCommand(cmd.command)"></td>
                               <td class="num" x-text="fmtNum(cmd.success_count)"></td>
                               <td class="num" x-text="fmtNum(cmd.failure_count)"></td>
                             </tr>
@@ -994,12 +965,12 @@
                         </tbody>
                       </table>
                     </div>
+                    <button class="link-btn show-more" type="button" x-show="(selectedProjectIntel()?.verified_commands || []).length > 6" @click="openLists['cmds'] = !openLists['cmds']" x-text="openLists['cmds'] ? 'Show fewer' : 'Show all ' + (selectedProjectIntel()?.verified_commands || []).length"></button>
                   </section>
 
                   <section class="section intel-card">
                     <div class="section-header">
-                      <h2 class="section-title">Central files</h2>
-                      <span class="scope-note">Frequently read/edited hotspots</span>
+                      <h2 class="section-title">Most used files</h2>
                     </div>
                     <div class="state state-sm" x-show="(selectedProjectIntel()?.central_files || []).length === 0">No central files observed yet.</div>
                     <div class="table-scroll" x-show="(selectedProjectIntel()?.central_files || []).length > 0">
@@ -1013,9 +984,9 @@
                           </tr>
                         </thead>
                         <tbody>
-                          <template x-for="(file, fi) in (selectedProjectIntel()?.central_files || [])" :key="'file-' + fi + '-' + file.path">
+                          <template x-for="(file, fi) in firstOf(selectedProjectIntel()?.central_files, 'files', 6)" :key="'file-' + fi + '-' + file.path">
                             <tr>
-                              <td class="cell-main mono" x-text="file.path"></td>
+                              <td class="cell-main mono one-line" :title="file.path" x-text="file.path"></td>
                               <td class="num" x-text="fmtNum(file.read_count)"></td>
                               <td class="num" x-text="fmtNum(file.edit_count)"></td>
                               <td class="num" x-text="fmtNum(file.session_count)"></td>
@@ -1024,56 +995,57 @@
                         </tbody>
                       </table>
                     </div>
+                    <button class="link-btn show-more" type="button" x-show="(selectedProjectIntel()?.central_files || []).length > 6" @click="openLists['files'] = !openLists['files']" x-text="openLists['files'] ? 'Show fewer' : 'Show all ' + (selectedProjectIntel()?.central_files || []).length"></button>
                   </section>
                 </div>
 
                 <div class="intel-grid">
                   <section class="section intel-card">
                     <div class="section-header">
-                      <h2 class="section-title">Known blockers</h2>
+                      <h2 class="section-title">What went wrong before</h2>
                     </div>
                     <div class="state state-sm" x-show="(selectedProjectIntel()?.known_blockers || []).length === 0 && (selectedProjectIntel()?.unresolved_work || []).length === 0">No recurring blockers observed.</div>
                     <div class="intel-list" x-show="(selectedProjectIntel()?.known_blockers || []).length > 0">
-                      <template x-for="(blocker, bi) in (selectedProjectIntel()?.known_blockers || [])" :key="'blocker-' + blocker.signature + '-' + bi">
+                      <template x-for="(blocker, bi) in firstOf(selectedProjectIntel()?.known_blockers, 'blockers', 4)" :key="'blocker-' + blocker.signature + '-' + bi">
                         <div class="intel-list-row">
                           <div class="intel-list-head">
                             <strong class="mono" x-text="blocker.signature"></strong>
-                            <span class="family-tag" x-text="fmtNum(blocker.occurrences) + '× · ' + pluralize(blocker.session_count, 'session')"></span>
+                            <span class="scope-note" x-text="pluralize(blocker.occurrences, 'time') + ' in ' + pluralize(blocker.session_count, 'session')"></span>
                           </div>
-                          <p class="scope-note" x-text="blocker.sample"></p>
+                          <p class="scope-note clamp-2" x-text="blocker.sample"></p>
                         </div>
                       </template>
+                      <button class="link-btn show-more" type="button" x-show="(selectedProjectIntel()?.known_blockers || []).length > 4" @click="openLists['blockers'] = !openLists['blockers']" x-text="openLists['blockers'] ? 'Show fewer' : 'Show all ' + (selectedProjectIntel()?.known_blockers || []).length"></button>
                     </div>
                     <div class="intel-list" x-show="(selectedProjectIntel()?.unresolved_work || []).length > 0">
                       <h3 class="subsection-title">Unresolved work</h3>
-                      <template x-for="(item, ui) in (selectedProjectIntel()?.unresolved_work || [])" :key="'unresolved-' + ui">
+                      <template x-for="(item, ui) in firstOf(selectedProjectIntel()?.unresolved_work, 'unresolved', 3)" :key="'unresolved-' + ui">
                         <div class="intel-list-row">
-                          <p class="scope-note" x-text="item"></p>
+                          <p class="scope-note clamp-2" x-text="item"></p>
                         </div>
                       </template>
+                      <button class="link-btn show-more" type="button" x-show="(selectedProjectIntel()?.unresolved_work || []).length > 3" @click="openLists['unresolved'] = !openLists['unresolved']" x-text="openLists['unresolved'] ? 'Show fewer' : 'Show all ' + (selectedProjectIntel()?.unresolved_work || []).length"></button>
                     </div>
                   </section>
 
                   <section class="section intel-card">
                     <div class="section-header">
-                      <h2 class="section-title">Unresolved / Abandoned work</h2>
+                      <h2 class="section-title">Work you did not finish</h2>
                     </div>
                     <div class="state state-sm" x-show="projectAbandonedLoading">Loading unresolved work…</div>
                     <div class="state state-error state-sm" role="alert" x-text="projectAbandonedError" x-show="projectAbandonedError"></div>
                     <div class="state state-sm" x-show="!projectAbandonedLoading && !projectAbandonedError && (projectAbandoned || []).length === 0">No abandoned work detected for this project.</div>
                     <div class="intel-list" x-show="(projectAbandoned || []).length > 0">
-                      <template x-for="(item, ai) in (projectAbandoned || [])" :key="'abandoned-' + ai + '-' + item.project_id + '-' + item.session_id">
+                      <template x-for="(item, ai) in firstOf(projectAbandoned, 'abandoned', 4)" :key="'abandoned-' + ai + '-' + item.project_id + '-' + item.session_id">
                         <div class="intel-list-row">
                           <div class="intel-list-head">
-                            <strong x-text="item.objective || 'Unfinished session'"></strong>
+                            <strong class="clamp-2" x-text="lastObjective({ last_objective: item.objective }) || 'Unfinished session'"></strong>
                             <span class="family-tag" x-text="'Last active ' + (formatRelativeShort(item.last_active_at) || 'unknown')"></span>
-                            <span class="status-pill" :class="item.repo_exists_on_disk === false ? 'status-failed' : item.repo_exists_on_disk === true ? 'status-completed' : 'status-draft'" x-text="item.repo_exists_on_disk === false ? 'repo missing' : item.repo_exists_on_disk === true ? 'repo on disk' : 'repo unknown'"></span>
                           </div>
-                          <p class="scope-note" x-show="(item.observed_blockers || []).length > 0" x-text="'Blockers: ' + (item.observed_blockers || []).join(' · ')"></p>
-                          <p class="scope-note" x-show="item.suggested_restart_plan" x-text="'Restart plan: ' + (item.suggested_restart_plan || '')"></p>
                           <button class="link-btn" type="button" @click="openProjectSession(item.session_id)">Open session →</button>
                         </div>
                       </template>
+                      <button class="link-btn show-more" type="button" x-show="(projectAbandoned || []).length > 4" @click="openLists['abandoned'] = !openLists['abandoned']" x-text="openLists['abandoned'] ? 'Show fewer' : 'Show all ' + (projectAbandoned || []).length"></button>
                     </div>
                   </section>
                 </div>
@@ -1086,21 +1058,21 @@
           <div class="view-inner">
             <div class="handoff-task-row">
               <label class="inline-field handoff-task-field">
-                <span>Task focus (optional)</span>
+                <span>Next task</span>
                 <input
                   class="input"
                   type="text"
-                  placeholder="Describe the upcoming task to focus retrieval"
+                  placeholder="What should the next agent do? Leave empty for a general handoff."
                   aria-label="Task focus (optional)"
                   x-model="handoffTask"
                   @keydown.enter="loadProjectHandoff(selectedProjectId, handoffBudget)"
                 />
               </label>
-              <span class="scope-note">Leave empty for a project-level handoff</span>
+              
             </div>
             <div class="handoff-toolbar">
               <div class="generator-group">
-                <span class="inline-label">Budget</span>
+                <span class="inline-label">Length</span>
                 <div class="segmented" role="group" aria-label="Handoff budget">
                   <button class="seg-btn" type="button" :class="{ active: handoffBudget === 'compact' }" :aria-pressed="handoffBudget === 'compact' ? 'true' : 'false'" @click="setHandoffBudget('compact')">Compact</button>
                   <button class="seg-btn" type="button" :class="{ active: handoffBudget === 'standard' }" :aria-pressed="handoffBudget === 'standard' ? 'true' : 'false'" @click="setHandoffBudget('standard')">Standard</button>
@@ -1108,16 +1080,34 @@
                 </div>
               </div>
               <div class="handoff-actions">
-                <span class="scope-badge" x-show="projectHandoff && projectHandoff.fallback_used !== undefined" x-text="projectHandoff?.fallback_used ? 'project-level fallback' : 'task-aware retrieval'"></span>
                 <span class="scope-note" x-show="projectHandoff" x-text="'~' + fmtNum(projectHandoff?.estimated_tokens || projectHandoff?.stats?.estimated_tokens || 0) + ' tokens'"></span>
                 <button class="btn btn-secondary btn-sm" type="button" :disabled="projectHandoffLoading || !selectedProjectId" @click="loadProjectHandoff(selectedProjectId, handoffBudget)" x-text="projectHandoffLoading ? 'Generating…' : 'Regenerate'"></button>
-                <button class="btn btn-primary btn-sm" type="button" :disabled="!projectHandoff?.markdown" @click="copyHandoffMarkdown()" x-text="handoffCopied ? 'Copied!' : 'Copy Handoff Markdown'"></button>
+                <button class="btn btn-primary btn-sm" type="button" :disabled="!projectHandoff?.markdown" @click="copyHandoffMarkdown()" x-text="handoffCopied ? 'Copied!' : 'Copy handoff'"></button>
               </div>
+            </div>
+
+
+            <div class="caveat-banner handoff-stale" role="status" x-show="projectHandoff && (projectHandoff?.stale_warnings || []).length > 0">
+              <span class="status-pill status-draft">stale files</span>
+              <span x-text="(projectHandoff?.stale_warnings || []).join(' · ')"></span>
+            </div>
+
+            <div class="state" x-show="projectHandoffLoading">Generating handoff…</div>
+            <div class="state state-error" role="alert" x-show="projectHandoffError">
+              <span x-text="projectHandoffError"></span>
+              <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectHandoff(selectedProjectId, handoffBudget)">Retry</button>
+            </div>
+            <div class="workspace-stack" x-show="projectHandoff && !projectHandoffLoading">
+              <div class="handoff-meta">
+                <span class="scope-note" x-text="'Generated ' + (formatRelativeShort(projectHandoff?.generated_at) || 'just now')"></span>
+                <span class="scope-note" x-show="projectHandoff?.suggested_next_action" x-text="'Next: ' + (projectHandoff?.suggested_next_action || '')"></span>
+              </div>
+              <pre class="handoff-preview" x-text="projectHandoff?.markdown || ''"></pre>
             </div>
 
             <section class="memory-card" aria-label="Project memory">
               <div class="memory-card-head">
-                <h2 class="subsection-title">Project Memory</h2>
+                <h2 class="subsection-title">What Palinex remembers about this project</h2>
                 <span class="scope-note" x-text="pluralize((projectMemory || []).length, 'record')"></span>
               </div>
               <div class="state state-sm" x-show="projectMemoryLoading">Refreshing project memory…</div>
@@ -1143,25 +1133,6 @@
                 </template>
               </div>
             </section>
-
-            <div class="caveat-banner handoff-stale" role="status" x-show="projectHandoff && (projectHandoff?.stale_warnings || []).length > 0">
-              <span class="status-pill status-draft">stale files</span>
-              <span x-text="(projectHandoff?.stale_warnings || []).join(' · ')"></span>
-            </div>
-
-            <div class="state" x-show="projectHandoffLoading">Generating handoff…</div>
-            <div class="state state-error" role="alert" x-show="projectHandoffError">
-              <span x-text="projectHandoffError"></span>
-              <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectHandoff(selectedProjectId, handoffBudget)">Retry</button>
-            </div>
-            <div class="workspace-stack" x-show="projectHandoff && !projectHandoffLoading">
-              <div class="handoff-meta">
-                <span class="scope-badge" x-text="'Budget: ' + (projectHandoff?.budget || handoffBudget)"></span>
-                <span class="scope-note" x-text="'Generated ' + (formatRelativeShort(projectHandoff?.generated_at) || 'just now')"></span>
-                <span class="scope-note" x-show="projectHandoff?.suggested_next_action" x-text="'Next: ' + (projectHandoff?.suggested_next_action || '')"></span>
-              </div>
-              <pre class="handoff-preview" x-text="projectHandoff?.markdown || ''"></pre>
-            </div>
           </div>
         </section>
 
@@ -1678,7 +1649,7 @@
 
                 <section class="section">
                   <div class="section-header">
-                    <h2 class="section-title">Agent adoption history</h2>
+                    <h2 class="section-title">When you used each agent</h2>
                   </div>
                   <div class="table-scroll">
                     <table class="data-table compact">
@@ -1720,7 +1691,7 @@
 
                 <section class="section">
                   <div class="section-header">
-                    <h2 class="section-title">Model evolution</h2>
+                    <h2 class="section-title">When you used each model</h2>
                     <span class="scope-note" x-text="pluralize(evolution.multi_model_sessions, 'multi-model session') + ' in range'"></span>
                   </div>
                   <div class="table-scroll">
@@ -1738,7 +1709,7 @@
                         </tr>
                       </thead>
                       <tbody>
-                        <template x-for="m in evolution.models" :key="m.model">
+                        <template x-for="m in firstOf(evolution.models, 'evo-models', 8)" :key="m.model">
                           <tr class="clickable" :class="{ selected: selectedEvolutionModel === m.model }" @click="selectEvolutionModel(m.model)">
                             <td class="cell-main">
                               <div class="model-cell">
@@ -1759,6 +1730,7 @@
                       </tbody>
                     </table>
                   </div>
+                    <button class="link-btn show-more" type="button" x-show="(evolution.models || []).length > 8" @click="openLists['evo-models'] = !openLists['evo-models']" x-text="openLists['evo-models'] ? 'Show fewer' : 'Show all ' + (evolution.models || []).length"></button>
                   <template x-if="selectedModelHistory()">
                     <div class="model-monthly">
                       <h3 class="subsection-title">Monthly usage: <span class="mono" x-text="selectedModelHistory().model"></span></h3>
@@ -1818,7 +1790,7 @@
 
                 <section class="section">
                   <div class="section-header">
-                    <h2 class="section-title">Project lifecycle</h2>
+                    <h2 class="section-title">When you worked on each project</h2>
                     <div class="models-controls">
                       <label class="inline-field">
                         <span>Filter</span>
@@ -1858,7 +1830,7 @@
                           </tr>
                         </thead>
                         <tbody>
-                          <template x-for="p in filteredEvolutionProjects()" :key="p.id">
+                          <template x-for="p in firstOf(filteredEvolutionProjects(), 'evo-projects', 8)" :key="p.id">
                             <tr class="clickable" @click="openProjectSessions(p.id)">
                               <td class="cell-main">
                                 <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
@@ -1880,6 +1852,7 @@
                         </tbody>
                       </table>
                     </div>
+                    <button class="link-btn show-more" type="button" x-show="(filteredEvolutionProjects() || []).length > 8" @click="openLists['evo-projects'] = !openLists['evo-projects']" x-text="openLists['evo-projects'] ? 'Show fewer' : 'Show all ' + (filteredEvolutionProjects() || []).length"></button>
                   </template>
                 </section>
 
@@ -1891,14 +1864,9 @@
         <!-- Attribution -->
         <section class="view view-attribution" x-show="view === 'activity' && activityTab === 'attribution'" x-cloak>
           <div class="view-inner">
-            <div class="view-toolbar">
-              <h2 class="section-title">Harness Attribution</h2>
-              <span class="scope-note">Condensed 7-column harness × model table with deterministic SQLite aggregation.</span>
-            </div>
                 <section class="section" id="harness-attribution">
                   <div class="section-header">
-                    <h2 class="section-title">Harness × Model Attribution</h2>
-                    <span class="scope-note">Deterministic SQLite aggregation; cohorts below 80% telemetry coverage or minimum sessions are marked non-comparable.</span>
+                    <h2 class="section-title">Which agent and model you used most</h2>
                   </div>
                   <template x-if="harnessAttributionError">
                     <div class="state state-error" role="alert">
@@ -1918,54 +1886,36 @@
                         <table class="data-table compact attribution-table">
                           <thead>
                             <tr>
-                              <th scope="col">Harness / Model</th>
-                              <th scope="col">Archetype</th>
+                              <th scope="col">Agent</th>
+                              <th scope="col">Model</th>
                               <th scope="col" class="num">Sessions</th>
-                              <th scope="col" class="num">Calls / Err</th>
-                              <th scope="col" class="num">Cost / Tok</th>
-                              <th scope="col">Coverage</th>
-                              <th scope="col">Envs</th>
+                              <th scope="col" class="num">Tool calls</th>
+                              <th scope="col" class="num">Errors per 100 calls</th>
+                              <th scope="col" class="num">Est. cost</th>
                             </tr>
                           </thead>
                           <tbody>
-                            <template x-for="cell in harnessAttribution.cells" :key="cell.harness + '|' + cell.model + '|' + cell.archetype">
-                              <tr>
-                                <td class="cell-main attribution-harness-cell">
-                                  <span class="family-tag" x-text="cell.harness"></span>
-                                  <div class="mono cell-sub" x-text="cell.model"></div>
-                                </td>
-                                <td><span class="family-tag" x-text="cell.archetype"></span></td>
-                                <td class="num">
-                                  <div x-text="fmtNum(cell.sessions)"></div>
-                                  <div class="cell-sub" x-text="fmtNum(cell.repeat_edit_or_retry_sessions) + ' repeat/retry'"></div>
-                                </td>
-                                <td class="num">
-                                  <div x-text="pluralize(cell.tool_calls, 'call')"></div>
-                                  <div class="cell-sub" x-text="Number(cell.errors_per_100_tool_calls || 0).toFixed(1) + ' err / 100'"></div>
-                                </td>
-                                <td class="num">
-                                  <div x-text="fmtUsd(cell.estimated_cost_usd)"></div>
-                                  <div class="cell-sub" x-text="fmtCompact(cell.median_tokens_per_session) + ' med. tokens'"></div>
-                                </td>
-                                <td class="attribution-coverage-cell">
-                                  <span class="coverage-badge" :class="cell.telemetry_coverage >= 0.8 ? 'coverage-ok' : 'coverage-low'" x-text="Math.round((cell.telemetry_coverage || 0) * 100) + '% coverage'"></span>
-                                  <span class="coverage-badge" :class="cell.comparable ? 'coverage-ok' : 'coverage-low'" x-text="cell.comparable ? 'comparable' : 'not comparable'"></span>
-                                  <div class="cell-sub" x-show="cell.caveat" x-text="cell.caveat"></div>
-                                </td>
-                                <td>
-                                  <button class="btn btn-secondary btn-sm" type="button" x-show="(cell.linked_environment_ids || []).length > 0" @click="openAttributionEnvironments(cell)" x-text="'Inspect (' + cell.linked_environment_ids.length + ')'"></button>
-                                  <span class="muted" x-show="(cell.linked_environment_ids || []).length === 0">-</span>
-                                </td>
+                            <template x-for="cell in firstOf(attributionRows(), 'attribution', 12)" :key="cell.harness + '|' + cell.model + '|' + cell.archetype">
+                              <tr :title="cell.comparable ? null : plainText(cell.caveat)">
+                                <td x-text="sourceLabel(cell.harness)"></td>
+                                <td class="mono" x-text="cell.model"></td>
+                                <td class="num" x-text="fmtNum(cell.sessions)"></td>
+                                <td class="num" x-text="fmtNum(cell.tool_calls)"></td>
+                                <td class="num" x-text="cell.tool_calls ? Number(cell.errors_per_100_tool_calls || 0).toFixed(1) : '—'"></td>
+                                <td class="num" x-text="fmtUsd(cell.estimated_cost_usd)"></td>
                               </tr>
                             </template>
                           </tbody>
                         </table>
                       </div>
+                      <button class="link-btn show-more" type="button" x-show="(harnessAttribution.cells || []).length > 12" @click="openLists['attribution'] = !openLists['attribution']" x-text="openLists['attribution'] ? 'Show fewer' : 'Show all ' + (harnessAttribution.cells || []).length"></button>
+                      <details class="advanced"><summary>How this is counted</summary>
                       <ul class="limitations-list" x-show="(harnessAttribution.notes || []).length > 0">
                         <template x-for="(note, ni) in harnessAttribution.notes" :key="ni">
                           <li x-text="note"></li>
                         </template>
                       </ul>
+                      </details>
                     </div>
                   </template>
                 </section>
@@ -2025,25 +1975,16 @@
               <div class="state">No deterministic insights match these filters for the selected period.</div>
             </template>
             <div class="insight-list">
-              <template x-for="finding in insights" :key="finding.id">
+              <template x-for="finding in firstOf(insights, 'insights', 8)" :key="finding.id">
                 <article class="insight-item">
                   <div class="insight-head">
                     <div class="insight-title-row">
                       <h3 class="insight-title" x-text="headingText(finding.title)"></h3>
-                      <span class="family-tag" x-text="finding.category"></span>
-                      <span class="classification-badge" :class="classificationClass(finding.classification)" x-text="classificationLabel(finding.classification)"></span>
-                      <span class="scope-badge" x-text="insightScopeLabel(finding)"></span>
-                      <span class="composition-badge" x-show="finding.composition_effect">Possible composition effect</span>
                     </div>
-                    <div class="insight-metrics" x-text="insightMetricLine(finding)"></div>
-                    <div class="insight-period" x-text="'Period ' + insightPeriodLabel(finding) + (finding.comparison_from ? ' · comparison ' + insightComparisonLabel(finding) : '')"></div>
                   </div>
-                  <p class="insight-summary" x-text="finding.summary"></p>
+                  <p class="insight-summary" x-text="plainText(finding.summary)"></p>
                   <div class="insight-actions">
-                    <button class="btn btn-secondary btn-sm" type="button" @click="inspectInsight(finding)">Inspect evidence</button>
-                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionProjectId(finding)" @click="openOptimizerForProject(insightActionProjectId(finding), 'agents_md')">Generate context</button>
-                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionSessionId(finding)" @click="openBenchmarkFromSession(insightActionSessionId(finding))">Make a task</button>
-                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionProjectId(finding)" @click="openEnvironmentLab(insightActionProjectId(finding))">Inspect environment</button>
+                    <button class="btn btn-secondary btn-sm" type="button" @click="inspectInsight(finding)">See the sessions</button>
                     <button class="link-btn" type="button" @click="toggleInsight(finding.id)" x-text="isInsightExpanded(finding.id) ? 'Hide details' : 'View details'"></button>
                   </div>
                   <template x-if="isInsightExpanded(finding.id)">
@@ -2115,6 +2056,7 @@
                 </article>
               </template>
             </div>
+            <button class="link-btn show-more" type="button" x-show="(insights || []).length > 8" @click="openLists['insights'] = !openLists['insights']" x-text="openLists['insights'] ? 'Show fewer' : 'Show all ' + (insights || []).length"></button>
           </div>
 
           <div class="view-inner insight-detail" x-show="selectedInsightId">
@@ -2377,10 +2319,6 @@
                       <span aria-hidden="true">·</span>
                       <span x-text="opp.last_observed || 'date unknown'"></span>
                     </span>
-                    <span class="opportunity-row-tags">
-                      <span class="family-tag" x-text="opp.section_label"></span>
-                      <span class="classification-badge" :class="classificationClass(opp.classification)" x-text="classificationLabel(opp.classification)"></span>
-                    </span>
                   </button>
                 </template>
               </div>
@@ -2410,7 +2348,6 @@
                       <span aria-hidden="true">·</span>
                       <span x-text="'Last observed ' + (selectedOpportunity().last_observed || 'unknown')"></span>
                     </div>
-                    <div class="scope-note" x-show="(opportunities?.scope_projects || 0) > 0" x-text="'Scope contains ' + pluralize(opportunities?.scope_projects || 0, 'project') + '. Repeated activity is a candidate, not an automatic waste finding.'"></div>
                     <div class="workbench-actions" role="group" aria-label="Workbench actions for this opportunity">
                       <button class="btn btn-secondary btn-sm" type="button" x-show="selectedOpportunity().project_id" @click="openOptimizerForProject(selectedOpportunity().project_id, 'agents_md')">Generate context</button>
                       <button class="btn btn-secondary btn-sm" type="button" x-show="(selectedOpportunity().evidence || []).some(e => e.session_id)" @click="openBenchmarkFromSession((selectedOpportunity().evidence || []).find(e => e.session_id).session_id)">Make a task</button>
@@ -2423,16 +2360,16 @@
                       <p x-text="selectedOpportunity().why_it_matters"></p>
                     </div>
                     <div class="opportunity-block">
-                      <h3 class="subsection-title">Suggested intervention</h3>
+                      <h3 class="subsection-title">What to try</h3>
                       <p x-text="selectedOpportunity().suggested_intervention"></p>
                     </div>
                     <div class="opportunity-block">
-                      <h3 class="subsection-title">Verification approach</h3>
+                      <h3 class="subsection-title">How to check</h3>
                       <p x-text="selectedOpportunity().verification_approach"></p>
                     </div>
                     <div class="opportunity-block" x-show="(selectedOpportunity().projects_affected || []).length > 0">
-                      <h3 class="subsection-title">Project coverage</h3>
-                      <p x-text="(selectedOpportunity().projects_affected || []).join(', ')"></p>
+                      <h3 class="subsection-title">Projects</h3>
+                      <p class="clamp-2" x-text="(selectedOpportunity().projects_affected || []).join(', ')"></p>
                     </div>
                     <div class="opportunity-block" x-show="(selectedOpportunity().limitations || []).length > 0">
                       <h3 class="subsection-title">Limitations</h3>
@@ -2474,7 +2411,7 @@
           <div class="view-inner">
             <div class="view-toolbar">
               <div class="toolbar-group">
-                <span class="scope-note" x-text="'Optimizer scoped to ' + (selectedProject()?.name || ('Project #' + selectedProjectId))"></span>
+                <span class="scope-note">Files such as AGENTS.md tell every new agent what it needs to know. Palinex drafts them from your history.</span>
               </div>
             </div>
             <div class="optimizer-artifact-links" role="group" aria-label="Optimizer artifacts">
@@ -2511,7 +2448,6 @@
                 </template>
                 <template x-if="optimizerAnalysis">
                   <div class="workspace-stack">
-                    <div class="scope-note" x-text="'Project ' + optimizerAnalysis.project.name + ' · ' + optimizerAnalysis.project.root_path + ' · analyzed ' + formatFullDate(optimizerAnalysis.generated_at)"></div>
                     <div class="summary-strip counter-strip" aria-label="Evidence counts">
                       <div class="summary-item">
                         <div class="summary-label">Sessions scoped</div>
@@ -2543,7 +2479,7 @@
                     </div>
 
                     <section class="detail-section">
-                      <h3 class="subsection-title">Ranked recommendations</h3>
+                      <h3 class="subsection-title">Suggested files</h3>
                       <template x-if="(optimizerAnalysis.recommendations || []).length === 0">
                         <div class="state state-sm">No recommendations yet. Index more sessions for this project to collect evidence.</div>
                       </template>
@@ -2553,29 +2489,19 @@
                             <div class="recommendation-head">
                               <span class="rank-badge" x-text="'#' + rec.rank"></span>
                               <strong x-text="rec.title"></strong>
-                              <span class="family-tag" x-text="rec.priority"></span>
-                              <span class="family-tag" x-text="rec.artifact_type"></span>
                             </div>
-                            <p class="scope-note" x-text="rec.reason"></p>
-                            <div class="detail-meta">
-                              <span class="mono" x-text="rec.target_path"></span>
-                              <span aria-hidden="true">·</span>
-                              <span x-text="'budget ' + rec.recommended_token_budget"></span>
-                              <span aria-hidden="true">·</span>
-                              <span x-text="'~' + fmtNum(rec.estimated_token_overhead) + ' token overhead'"></span>
-                              <span aria-hidden="true">·</span>
-                              <span x-text="'cites ' + ((rec.evidence_refs || []).join(', ') || 'no refs')"></span>
-                            </div>
+                            <p class="scope-note clamp-2" x-text="plainText(rec.reason)"></p>
                             <div class="insight-actions">
-                              <button class="btn btn-secondary btn-sm" type="button" @click="applyOptimizerRecommendation(rec)">Use recommendation</button>
+                              <button class="btn btn-secondary btn-sm" type="button" @click="applyOptimizerRecommendation(rec)">Draft this file</button>
                             </div>
                           </article>
                         </template>
                       </div>
                     </section>
 
+                    <details class="advanced">
+                      <summary>The evidence behind these suggestions</summary>
                     <section class="detail-section">
-                      <h3 class="subsection-title">Evidence items</h3>
                       <template x-if="(optimizerAnalysis.evidence?.items || []).length === 0">
                         <div class="state state-sm">No evidence items were selected for this project.</div>
                       </template>
@@ -2590,6 +2516,7 @@
                         </template>
                       </div>
                     </section>
+                    </details>
                   </div>
                 </template>
               </div>
@@ -2844,13 +2771,15 @@
                             <p class="scope-note" x-show="benchmarkDescriptionText()" x-text="benchmarkDescriptionText()"></p>
                           </div>
                           <div class="insight-actions">
-                            <button class="btn btn-primary btn-sm" type="button" :disabled="benchValidateBusy" @click="validateBenchmark()" x-text="benchValidateBusy ? 'Validating…' : 'Validate tasks'"></button>
-                            <button class="btn btn-secondary btn-sm" type="button" :disabled="benchAuditBusy" @click="runBenchmarkAudit()" x-text="benchAuditBusy ? 'Auditing…' : 'Run Spec Audit'"></button>
+                            <button class="btn btn-primary btn-sm" type="button" @click="setBenchTab('runs')">Run a test with it</button>
+                            <details class="advanced inline-tools"><summary>More</summary><div class="insight-actions">
+                            <button class="btn btn-secondary btn-sm" type="button" :disabled="benchValidateBusy" @click="validateBenchmark()" x-text="benchValidateBusy ? 'Validating…' : 'Check the tasks'"></button>
+                            <button class="btn btn-secondary btn-sm" type="button" :disabled="benchAuditBusy" @click="runBenchmarkAudit()" x-text="benchAuditBusy ? 'Auditing…' : 'Look for unclear tasks'"></button>
                             <button class="btn btn-secondary btn-sm" type="button" @click="toggleBenchTaskEdit()" x-text="benchEditingTasks ? 'Cancel edit' : 'Edit tasks'"></button>
                             <button class="btn btn-secondary btn-sm" type="button" x-show="benchEditingTasks" :disabled="benchSaveBusy" @click="saveBenchTaskEdits()" x-text="benchSaveBusy ? 'Saving…' : 'Save as new benchmark'"></button>
                             <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=json'" target="_blank" rel="noopener"><svg class="icon icon-sm"><use href="#i-external-link"></use></svg>Export JSON</a>
                             <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=jsonl'" target="_blank" rel="noopener"><svg class="icon icon-sm"><use href="#i-external-link"></use></svg>Export JSONL</a>
-                            <button class="btn btn-secondary btn-sm" type="button" @click="setBenchTab('runs')">Run a test with it</button>
+                            </div></details>
                           </div>
                         </div>
                         <template x-if="benchValidateNotice">
@@ -2911,16 +2840,13 @@
                                   <input class="input task-title-input" type="text" aria-label="Task title" x-model="benchTaskDrafts[task.id].title" />
                                 </template>
                                 <span class="validation-badge" :class="validationBadgeClass(task.validation_status)" x-text="validationLabel(task.validation_status)"></span>
-                                <span class="family-tag" x-text="task.origin"></span>
-                                <span class="family-tag executable-badge" x-show="taskVerificationType(task) === 'git_patch_test'">Executable Patch</span>
-                                <span class="family-tag capability-badge" :class="taskCapabilityInfo(task).cls" x-text="taskCapabilityInfo(task).label"></span>
-                                <span class="family-tag" x-show="taskParametricInfo(task)" :title="taskParametricTitle(task)" x-text="taskParametricLabel(task)"></span>
-                                <span class="family-tag" x-show="task.category" x-text="task.category"></span>
-                                <span class="family-tag" x-show="task.difficulty" x-text="task.difficulty"></span>
+                                <span class="scope-note" x-text="[task.category, task.difficulty].filter(Boolean).join(' · ').replace(/_/g, ' ')"></span>
                                 <span class="audit-badge" x-show="auditForTask(task.id)" :class="auditBadgeClass(auditForTask(task.id))" x-text="auditBadgeLabel(auditForTask(task.id))"></span>
                               </div>
                               <template x-if="!benchEditingTasks">
                                 <div>
+                                  <p class="scope-note clamp-2" x-text="plainText(task.prompt)"></p>
+                                  <details class="advanced"><summary>Read the whole task</summary>
                                   <pre class="task-prompt" x-text="task.prompt"></pre>
                                   <div class="task-meta">
                                     <span x-show="task.source_session_id" x-text="'session ' + task.source_session_id"></span>
@@ -2929,6 +2855,7 @@
                                     <span x-show="taskWhyGenerated(task)" x-text="'why: ' + (taskWhyGenerated(task)?.capability || '') + ' · ' + (taskWhyGenerated(task)?.fingerprint_method || '')"></span>
                                     <span x-show="taskValidationSummary(task)" x-text="taskValidationSummary(task)"></span>
                                   </div>
+                                  </details>
                                   <template x-if="task.validation_status === 'failed_validation' && taskValidationIssues(task).length > 0">
                                     <div class="validation-issue-box" role="note">
                                       <div class="validation-issue-title">Validation errors</div>
@@ -3234,7 +3161,7 @@
                         <option :value="art.id" x-text="art.title + ' (~' + fmtNum(art.token_estimate) + ' tokens)'"></option>
                       </template>
                     </select>
-                    <p class="scope-note" x-show="abArtifacts.length === 0">There is no context file yet. Open a project, then <strong>Context Optimizer</strong>, to create one.</p>
+                    <p class="scope-note" x-show="abArtifacts.length === 0">There is no context file yet. Open a project, then <strong>Context files</strong>, to create one.</p>
                   </div>
                 </section>
 
@@ -3879,34 +3806,29 @@
                     <thead>
                       <tr>
                         <th scope="col">Commit task</th>
-                        <th scope="col">Origin</th>
+                        <th scope="col">Project</th>
                         <th scope="col">Language</th>
                         <th scope="col">Status</th>
-                        <th scope="col">Base commit</th>
                         <th scope="col">Test command</th>
-                        <th scope="col" class="num">Docker</th>
                       </tr>
                     </thead>
                     <tbody>
-                      <template x-for="env in filteredEnvironments()" :key="env.id">
+                      <template x-for="env in firstOf(filteredEnvironments(), 'envs', 10)" :key="env.id">
                         <tr class="clickable" @click="openEnvironmentDetail(env.id)">
-                          <td class="cell-main">
-                            <span x-text="headingText(env.name)"></span>
-                            <div class="cell-sub" x-text="env.project_name || env.source_session_id || ''"></div>
-                          </td>
-                          <td><span class="origin-badge" :class="'origin-' + env.origin" :title="env.origin_description" x-text="env.origin_label"></span></td>
+                          <td class="cell-main clamp-cell" :title="env.name" x-text="environmentTitle(env)"></td>
+                          <td x-text="env.project_name || '—'"></td>
                           <td x-text="env.language || '—'"></td>
-                          <td><span class="status-pill" :class="'status-' + env.status" x-text="env.status"></span></td>
-                          <td class="mono" x-text="env.base_commit ? env.base_commit.slice(0, 10) : '—'"></td>
-                          <td class="mono" x-text="env.verify_cmd || '—'"></td>
-                          <td class="num" x-text="env.docker_available ? 'yes' : 'no'"></td>
+                          <td x-text="environmentStatus(env)"></td>
+                          <td class="mono one-line" :title="env.verify_cmd" x-text="shortCommand(env.verify_cmd)"></td>
                         </tr>
                       </template>
                     </tbody>
                   </table>
                 </div>
+                <button class="link-btn show-more" type="button" x-show="(filteredEnvironments() || []).length > 10" @click="openLists['envs'] = !openLists['envs']" x-text="openLists['envs'] ? 'Show fewer' : 'Show all ' + (filteredEnvironments() || []).length"></button>
               </div>
             </template>
+            <details class="advanced"><summary>Where the tests run</summary>
             <template x-if="envBackends">
               <div class="backend-status-strip" role="status">
                 <span class="inline-label">Where tests can run</span>
@@ -3919,6 +3841,7 @@
                 <span class="scope-note" x-text="'Default: ' + envExecutionModeLabel(envBackends.default_backend)"></span>
               </div>
             </template>
+            </details>
           </div>
         </section>
 
@@ -4089,6 +4012,8 @@
               </div>
             </div>
 
+            <details class="advanced settings-fold">
+              <summary>Data quality: what the logs do not contain</summary>
             <div class="settings-section">
               <div class="section-header">
                 <h2 class="section-title">Data quality</h2>
@@ -4214,7 +4139,10 @@
                 </div>
               </template>
             </div>
+            </details>
 
+            <details class="advanced settings-fold">
+              <summary>Semantic analysis of old sessions with a cloud model (optional)</summary>
             <div class="settings-section" id="semantic-analysis">
               <div class="section-header">
                 <h2 class="section-title">Semantic analysis</h2>
@@ -4609,6 +4537,7 @@
                 </div>
               </template>
             </div>
+            </details>
 
             <div class="settings-section">
               <h2 class="section-title">Application</h2>

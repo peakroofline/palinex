@@ -29,7 +29,7 @@ function splitBenchmarkDescription(raw) {
 }
 
 function cleanBenchmarkDescription(raw) {
-  return splitBenchmarkDescription(raw).description;
+  return splitBenchmarkDescription(raw).description.replace("Executable Python stdlib capability benchmark (capability_executable); separate from structured JSON reasoning suites.", "Five small Python tasks. Unit tests check every answer.");
 }
 
 let hourlyReq = 0;
@@ -659,6 +659,8 @@ function palinexApp() {
     homeDetailSessionsError: "",
     nowTick: Date.now(),
     nextCardsOn: initialNextCards,
+    // Long lists that the user opened, by name.
+    openLists: {},
     doctorCount: null,
     doctorTop: "",
     doctorShowAll: false,
@@ -1364,7 +1366,39 @@ function palinexApp() {
     // Some agents record their own notifications as the last request.
     lastObjective(intel = this.homeIntel) {
       const text = this.headingText(intel?.last_objective || "").trim();
-      return /^[<{[]/.test(text) ? "" : text;
+      return /^([<{[]|Base directory for this skill)/.test(text) ? "" : text;
+    },
+
+    firstOf(list, name, count) {
+      const all = list || [];
+      return this.openLists[name] ? all : all.slice(0, count);
+    },
+
+    // The part of a command that says what it does. The tooltip has all of it.
+    shortCommand(command) {
+      const text = String(command || "").replace(/\s+/g, " ").trim();
+      if (!text) return "—";
+      const setup = /^(cd|call|set|export|echo|git|source)\s|vcvars|^\$?\w+=/i;
+      const parts = text
+        .split(/\s*(?:&&|;)\s*/)
+        .map((part) => part.replace(/\s*(?:2>&1)?\s*\|.*$/, "").replace(/\s*2>&1.*$/, "").replace(/^[\s'"`(]+|[\s'"`)]+$/g, ""))
+        .filter((part) => part && !setup.test(part));
+      return parts.find((part) => /\b(test|pytest|check|build|lint|clippy)\b/i.test(part)) || parts[0] || text;
+    },
+
+    attributionRows() {
+      const cells = this.harnessAttribution?.cells || [];
+      return cells.slice().sort((a, b) => b.sessions - a.sessions);
+    },
+
+    environmentTitle(env) {
+      const spec = this.safeJsonParse(env?.spec_json) || {};
+      return this.lastObjective({ last_objective: spec.session_title || spec.objective }) || this.headingText(env?.name || "");
+    },
+
+    environmentStatus(env) {
+      const labels = { candidate: "Not checked yet", draft: "Not checked yet", ready: "Ready to check", verified: "Checked", failed: "Check failed" };
+      return labels[env?.status] || env?.status || "—";
     },
 
     // Ranking counts only complete answers, so a model that is cut off often
@@ -4458,7 +4492,7 @@ function palinexApp() {
         .toLowerCase();
       const hasPythonExecTask = verificationTypes.some((t) => /python|py_exec|exec_python/i.test(t));
       const hasPatchTask =
-        verificationTypes.some((t) => /git_patch_test/i.test(t)) || Boolean(benchmark?.has_executable_tasks);
+        verificationTypes.some((t) => /git_patch_test/i.test(t));
       if (/capability_executable|python_exec|executable python|python executable/.test(metaText) || hasPythonExecTask) {
         return {
           label: "Runs Python tests",
@@ -4474,6 +4508,9 @@ function palinexApp() {
           code: "capability_executable",
           cls: "capability-executable",
         };
+      }
+      if (benchmark?.has_executable_tasks) {
+        return { label: "Runs real tests", shortLabel: "Runs real tests", code: "capability_executable", cls: "capability-executable" };
       }
       return {
         label: "Compares the answer",
@@ -8500,9 +8537,10 @@ function palinexApp() {
       const hours = Math.floor(total / 3600);
       const minutes = Math.floor((total % 3600) / 60);
       const seconds = total % 60;
-      if (hours > 0) return hours + "h " + minutes + "m " + seconds + "s";
-      if (minutes > 0) return minutes + "m " + seconds + "s";
-      return seconds + "s";
+      if (hours >= 10) return this.fmtNum(Math.round(total / 3600)) + " h";
+      if (hours > 0) return hours + " h " + minutes + " min";
+      if (minutes > 0) return minutes + " min" + (seconds ? " " + seconds + " s" : "");
+      return seconds + " s";
     },
 
     recommendedTaskCountFor(suiteType) {

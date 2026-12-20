@@ -7789,3 +7789,60 @@ button.home-detail-row:hover {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ===== Reading comfort: short lines, few capitals, long text on demand ===== */
+
+.family-tag,
+.scope-badge,
+.classification-badge {
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.clamp-3 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.data-table td.one-line,
+.data-table td.clamp-cell {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.data-table td.one-line {
+  width: 60%;
+}
+
+.view-environments .data-table td.one-line,
+.data-table td.clamp-cell {
+  width: 34%;
+}
+
+.show-more {
+  width: fit-content;
+  margin-top: 8px;
+}
+
+.cell-link {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.settings-fold {
+  margin-bottom: var(--space-5);
+}
+
+.inline-tools[open] > summary {
+  margin-bottom: 8px;
+}
+
+.memory-card {
+  margin-top: var(--space-5);
+}
