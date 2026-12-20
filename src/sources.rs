@@ -182,6 +182,9 @@ pub fn remove_data(conn: &mut Connection, name: &str) -> Result<usize> {
     let removed = delete_sessions(&tx, "source_name = ?1", &[&name])?;
     // Without this, a later scan would skip the files as unchanged.
     tx.execute("DELETE FROM file_index WHERE source_name = ?1", [name])?;
+    if name == "antigravity" {
+        tx.execute("DELETE FROM usage_cache", [])?;
+    }
     tx.commit()?;
     forget_derived(conn)?;
     Ok(removed)

@@ -1,11 +1,15 @@
 pub mod antigravity;
+pub mod antigravity_usage;
 pub mod claude;
+pub mod claude_recovered;
 pub mod codex;
+pub mod codex_usage;
 pub mod copilot_cli;
 pub mod cursor;
 pub mod deepseek_dsh;
 pub mod gemini;
 pub mod hermes;
+pub mod mistral_vibe;
 pub mod opencode;
 pub mod pi;
 
@@ -31,13 +35,14 @@ pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
 /// currently share [`PARSER_VERSION`]; source-specific overrides can be added
 /// here later without breaking existing callers.
 pub fn source_parser_version(source_name: &str) -> i64 {
-    // 6: a response copied into a resumed session is counted once; Cursor
-    // bubbles read ISO dates and ignore monotonic timing values.
-    if source_name == "claude_code" || source_name == "cursor" {
-        return 6;
+    match source_name {
+        // 7: a response copied into a resumed session is counted once; Cursor
+        // bubbles read ISO dates and ignore monotonic timing values.
+        "claude_code" | "cursor" => 7,
+        // 8: usage is read the way T3 Code reads it.
+        "codex_cli" | "opencode" | "antigravity" | "gemini_cli" => 8,
+        _ => PARSER_VERSION,
     }
-    let _ = source_name;
-    PARSER_VERSION
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -94,6 +99,14 @@ pub struct ParsedEvent {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    /// Part of `cache_write_tokens` stored for one hour, which costs more.
+    pub cache_write_1h_tokens: i64,
+    /// Name to price this request under, when `model` is a variant of it.
+    pub rate_model: Option<String>,
+    /// Service speed, when it was not standard.
+    pub speed: Option<String>,
+    /// Cost recorded by the agent.
+    pub reported_cost_usd: Option<f64>,
 }
 
 impl ParsedEvent {
@@ -113,7 +126,18 @@ impl ParsedEvent {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            rate_model: None,
+            speed: None,
+            reported_cost_usd: None,
         }
+    }
+
+    pub fn has_tokens(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_write_tokens > 0
     }
 }
 
@@ -174,7 +198,11 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         let started = std::time::Instant::now();
 
         let result = match src.name.as_str() {
-            "claude_code" => claude::index_claude_dir(conn, &src.root_path, &mut summary),
+            "claude_code" => {
+                claude::index_claude_dir(conn, &src.root_path, &mut summary).and_then(|_| {
+                    claude_recovered::index_recovered_usage(conn, &src.root_path, &mut summary)
+                })
+            }
             "codex_cli" => codex::index_codex_dir(conn, &src.root_path, &mut summary),
             "opencode" => opencode::index_opencode_dir(conn, &src.root_path, &mut summary),
             "gemini_cli" => gemini::index_gemini_dir(conn, &src.root_path, &mut summary),
@@ -184,6 +212,7 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
             "copilot_cli" => copilot_cli::index_copilot_dir(conn, &src.root_path, &mut summary),
             "hermes" => hermes::index_hermes_dir(conn, &src.root_path, &mut summary),
             "cursor" => cursor::index_cursor_dir(conn, &src.root_path, &mut summary),
+            "mistral_vibe" => mistral_vibe::index_vibe_dir(conn, &src.root_path, &mut summary),
             _ => Ok(()),
         };
         let elapsed = started.elapsed();
@@ -262,7 +291,10 @@ pub fn persist_parsed_session(
         .iter()
         .map(|ev| ev.model.as_deref().and_then(normalize_model_name))
         .collect();
-    type UsageRollup = (i64, i64, i64, i64, i64, f64);
+    // Input, output, cache read, cache write, turns, 1-hour cache write, cost, priced.
+    type UsageRollup = (i64, i64, i64, i64, i64, i64, f64, bool);
+    const NO_USAGE: UsageRollup = (0, 0, 0, 0, 0, 0, 0.0, false);
+    let mut event_costs: Vec<Option<f64>> = vec![None; session.events.len()];
     let mut usage_by_model_day: HashMap<(String, String), UsageRollup> = HashMap::new();
 
     for (idx, ev) in session.events.iter().enumerate() {
@@ -301,10 +333,7 @@ pub fn persist_parsed_session(
         total_cache_r += ev.cache_read_tokens;
         total_cache_w += ev.cache_write_tokens;
 
-        let has_tokens = ev.input_tokens > 0
-            || ev.output_tokens > 0
-            || ev.cache_read_tokens > 0
-            || ev.cache_write_tokens > 0;
+        let has_tokens = ev.has_tokens();
         let model_for_usage = ev_model.clone().or_else(|| primary_model.clone());
         if has_tokens || (is_assistant_turn && model_for_usage.is_some()) {
             let model_name = model_for_usage.unwrap_or_else(|| "unknown".to_string());
@@ -313,26 +342,34 @@ pub fn persist_parsed_session(
                 .or_else(|| valid_usage_day(ended_at.as_deref()))
                 .or_else(|| valid_usage_day(session.started_at.as_deref()))
                 .or_else(|| valid_usage_day(session.ended_at.as_deref()));
-            let cost = pricing::estimate_cost_usd(
-                &model_name,
-                ev.input_tokens,
-                ev.output_tokens,
-                ev.cache_read_tokens,
-                ev.cache_write_tokens,
-            )
-            .cost_usd
-            .unwrap_or(0.0);
-            total_cost += cost;
+            let cost = pricing::estimate_usage(&crate::rates::Usage {
+                model: &model_name,
+                rate_model: ev.rate_model.as_deref(),
+                input: ev.input_tokens,
+                output: ev.output_tokens,
+                cache_read: ev.cache_read_tokens,
+                cache_write: ev.cache_write_tokens,
+                cache_write_1h: ev.cache_write_1h_tokens,
+                speed: ev.speed.as_deref(),
+                reported_cost: ev.reported_cost_usd,
+            })
+            .cost_usd;
+            if has_tokens {
+                event_costs[idx] = cost;
+            }
+            total_cost += cost.unwrap_or(0.0);
             if let Some(day) = day {
                 let entry = usage_by_model_day
                     .entry((model_name, day))
-                    .or_insert((0, 0, 0, 0, 0, 0.0));
+                    .or_insert(NO_USAGE);
                 entry.0 += ev.input_tokens;
                 entry.1 += ev.output_tokens;
                 entry.2 += ev.cache_read_tokens;
                 entry.3 += ev.cache_write_tokens;
                 entry.4 += 1;
-                entry.5 += cost;
+                entry.5 += ev.cache_write_1h_tokens;
+                entry.6 += cost.unwrap_or(0.0);
+                entry.7 |= cost.is_some();
             }
         }
     }
@@ -347,7 +384,7 @@ pub fn persist_parsed_session(
             if let Some(session_day) = session_day {
                 let entry = usage_by_model_day
                     .entry((model.clone(), session_day))
-                    .or_insert((0, 0, 0, 0, 0, 0.0));
+                    .or_insert(NO_USAGE);
                 entry.4 = entry.4.max(assistant_turns.max(1));
             }
         }
@@ -467,7 +504,11 @@ pub fn persist_parsed_session(
             model_value,
             started_at,
             ended_at,
-            session.events.len() as i64,
+            session
+                .events
+                .iter()
+                .filter(|e| e.event_type != "usage")
+                .count() as i64,
             user_turns,
             assistant_turns,
             tool_call_count,
@@ -490,8 +531,9 @@ pub fn persist_parsed_session(
         tx.execute(
             "INSERT INTO events (
                 session_id, seq, timestamp, role, event_type, model, content,
-                tool_name, is_error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                tool_name, is_error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                cache_write_1h_tokens, rate_model, speed, reported_cost_usd, cost_usd
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 session.id,
                 ev.seq,
@@ -505,7 +547,12 @@ pub fn persist_parsed_session(
                 ev.input_tokens,
                 ev.output_tokens,
                 ev.cache_read_tokens,
-                ev.cache_write_tokens
+                ev.cache_write_tokens,
+                ev.cache_write_1h_tokens,
+                ev.rate_model,
+                ev.speed,
+                ev.reported_cost_usd,
+                event_costs[idx]
             ],
         )?;
         event_ids.push(tx.last_insert_rowid());
@@ -540,14 +587,13 @@ pub fn persist_parsed_session(
         }
     }
 
-    for ((model, day), (in_t, out_t, cr, cw, turns, _cost)) in usage_by_model_day {
-        let estimate = pricing::estimate_cost_usd(&model, in_t, out_t, cr, cw);
+    for ((model, day), (in_t, out_t, cr, cw, turns, cw_1h, cost, priced)) in usage_by_model_day {
         tx.execute(
             "INSERT INTO model_usage (
                 session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, turns, estimated_cost_usd, pricing_source,
-                pricing_version, pricing_status, pricing_coverage
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                pricing_version, pricing_status, pricing_coverage, cache_write_1h_tokens
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 session.id,
                 model,
@@ -557,11 +603,12 @@ pub fn persist_parsed_session(
                 cr,
                 cw,
                 turns,
-                estimate.cost_usd.unwrap_or(0.0),
-                estimate.pricing_source,
-                estimate.pricing_version,
-                estimate.pricing_status,
-                estimate.pricing_coverage
+                cost,
+                pricing::USAGE_PRICING_SOURCE,
+                pricing::usage_pricing_version(),
+                pricing::usage_status(priced),
+                if priced { 1.0 } else { 0.0 },
+                cw_1h
             ],
         )?;
     }
@@ -1101,6 +1148,7 @@ pub mod test_support {
             EXECUTABLE_BENCHMARKS_MIGRATION,
             PERF_INDEXES_MIGRATION,
             include_str!("../../migrations/015_claude_usage_owners.sql"),
+            include_str!("../../migrations/017_usage_cache.sql"),
         ] {
             conn.execute_batch(migration).expect("apply schema");
         }
@@ -1110,7 +1158,13 @@ pub mod test_support {
              ALTER TABLE model_usage ADD COLUMN pricing_source TEXT;
              ALTER TABLE model_usage ADD COLUMN pricing_version TEXT;
              ALTER TABLE model_usage ADD COLUMN pricing_status TEXT;
-             ALTER TABLE model_usage ADD COLUMN pricing_coverage REAL NOT NULL DEFAULT 1.0;",
+             ALTER TABLE model_usage ADD COLUMN pricing_coverage REAL NOT NULL DEFAULT 1.0;
+             ALTER TABLE model_usage ADD COLUMN cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE events ADD COLUMN cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE events ADD COLUMN rate_model TEXT;
+             ALTER TABLE events ADD COLUMN speed TEXT;
+             ALTER TABLE events ADD COLUMN reported_cost_usd REAL;
+             ALTER TABLE events ADD COLUMN cost_usd REAL;",
         )
         .expect("apply session attribution and pricing columns");
         conn
@@ -1221,7 +1275,10 @@ mod tests {
 
     #[test]
     fn usage_never_gets_a_1970_day() {
-        assert_eq!(valid_usage_day(Some("2026-08-26T05:10:40Z")), Some("2026-08-26".to_string()));
+        assert_eq!(
+            valid_usage_day(Some("2026-08-26T05:10:40Z")),
+            Some("2026-08-26".to_string())
+        );
         assert_eq!(valid_usage_day(Some("1970-01-01T00:00:00Z")), None);
         assert_eq!(valid_usage_day(Some("1969-12-31")), None);
         assert_eq!(valid_usage_day(Some("")), None);

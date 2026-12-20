@@ -9,7 +9,7 @@ use crate::date_range::DateRange;
 use crate::evolution::RETURNING_GAP_DAYS;
 
 pub const ANALYSIS_VERSION: &str = "2";
-const INSIGHTS_SCHEMA: &str = "insights_v2";
+const INSIGHTS_SCHEMA: &str = "insights_v2-all-tokens";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceRef {
@@ -332,7 +332,7 @@ struct UsageStats {
 fn period_usage_stats(conn: &Connection, ctx: &ScopeCtx) -> Result<UsageStats> {
     let clause = usage_scope_clause("mu", "s");
     let sql = format!(
-        "SELECT COALESCE(SUM(mu.input_tokens + mu.output_tokens),0),
+        "SELECT COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens),0),
                 COALESCE(SUM(mu.cache_read_tokens),0),
                 COALESCE(SUM(mu.cache_write_tokens),0),
                 COALESCE(SUM(mu.estimated_cost_usd),0.0)
@@ -1176,7 +1176,7 @@ fn compute_drafts(
         let grouped_by_project = ctx.project_id.is_none();
         if grouped_by_project {
             let sql = "SELECT s.project_id, p.name,
-                    COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0) AS tokens,
+                    COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens), 0) AS tokens,
                     COALESCE(SUM(mu.estimated_cost_usd), 0.0) AS cost,
                     COUNT(DISTINCT s.id) AS sessions
                  FROM model_usage mu
@@ -1209,7 +1209,7 @@ fn compute_drafts(
         } else {
             let sql = format!(
                 "SELECT mu.model,
-                    COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0) AS tokens,
+                    COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens), 0) AS tokens,
                     COALESCE(SUM(mu.estimated_cost_usd), 0.0) AS cost,
                     COUNT(DISTINCT s.id) AS sessions
                  FROM model_usage mu
@@ -2087,7 +2087,7 @@ fn compute_drafts(
                 let load_model_tokens = |c: &ScopeCtx| -> Result<HashMap<String, i64>> {
                     let clause = usage_scope_clause("mu", "s");
                     let sql = format!(
-                        "SELECT mu.model, COALESCE(SUM(mu.input_tokens + mu.output_tokens),0)
+                        "SELECT mu.model, COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens),0)
                          FROM model_usage mu JOIN sessions s ON s.id = mu.session_id
                          WHERE {clause} GROUP BY mu.model"
                     );

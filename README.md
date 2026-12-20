@@ -1,6 +1,6 @@
 # Palinex
 
-**Recover coding-agent history, diagnose recurring failures, and evaluate improvements against your own development work.**
+**See what your coding agents did, what they cost, and hand the work to the next one.**
 
 ```bash
 palinex --demo                         # Explore with a self-contained synthetic workspace (no API key needed)
@@ -13,7 +13,23 @@ palinex init                           # Show what is known about this project a
 palinex mcp                            # Local MCP server: agents fetch project context themselves
 ```
 
-Palinex is a local-first engineering workbench for coding-agent history. It is a single Rust binary with an embedded HTML/CSS/JavaScript dashboard and bundled SQLite/FTS5. No Node.js, external database, or API key is required for local indexing, search, project intelligence, handoff briefs, diagnostics, or deterministic verification.
+Palinex reads the session logs that coding agents already keep on your computer. It puts 11 agents into one searchable history, shows tokens and cost for each, and writes handoff briefs so a new agent can continue where the last one stopped.
+
+It is a single Rust binary with a built-in dashboard and SQLite. Indexing, search, usage, handoffs and diagnostics work offline and need no API key.
+
+## Quick Start
+
+Requires [Rust](https://rustup.rs) 1.85 or later.
+
+```bash
+git clone https://github.com/peakroofline/palinex.git
+cd palinex
+cargo build --release
+./target/release/palinex --demo   # synthetic data, nothing of yours is read
+./target/release/palinex          # your own history, at http://127.0.0.1:8472
+```
+
+The first scan reads all logs and can take several minutes for a long history. Later scans read only what changed.
 
 ---
 
@@ -21,7 +37,7 @@ Palinex is a local-first engineering workbench for coding-agent history. It is a
 
 **Recover previous work → Diagnose failures → Extract a reproducible task → Evaluate an alternative → Continue development**
 
-1. **Recover previous work** — Index local sessions from 10 coding-agent adapters into one normalized schema, then inspect canonical project intelligence and generate an offline cross-agent handoff.
+1. **Recover previous work** — Index local sessions from 11 coding agents into one schema, then inspect canonical project intelligence and generate an offline cross-agent handoff.
 2. **Diagnose failures** — Surface truncation, repeated reads, verification friction, recurring blockers, and workflow inefficiencies from your own history.
 3. **Extract a reproducible task** — Turn a historical session, commit, or synthetic specification into a deterministic benchmark task with an executable verification gate.
 4. **Evaluate an alternative** — Compare models, context artifacts, and execution budgets in the Live Model Arena and inspect matched outcomes on your own tasks.
@@ -117,12 +133,25 @@ Everything needed to inspect and verify the result without spending API credits 
 
 ## Workspace Overview
 
-- **Home** — Decision-first overview: projects ready to continue (1-click Handoff), actionable local remediation findings (`Worth investigating`), KPIs, model-colored usage timeline, and recent experiments.
-- **Projects** — Canonical project intelligence (last objective, verified commands, central files, recurring blockers), task-focused offline Handoff generator (`compact` / `standard` / `detailed`), durable **Project Memory** (confirmed commands, environment prerequisites, troubleshooting resolutions with confirm/reject), Context Optimizer (offline memory-backed drafting + explicit cloud opt-in), and project sessions.
+- **Home** — Cost and tokens for the last 24 hours, 7, 30 or 90 days, a year, or all time. Charts show bars or lines, grouped by agent or by model.
+- **Projects** — One search box for projects, sessions, and known fixes. Each project has its last objective, verified commands, central files and blockers, a handoff generator (`compact` / `standard` / `detailed`), **Project Memory** that you confirm or reject, a Context Optimizer, and its sessions.
 - **Activity** — Workload fingerprint, bounded active-time accounting, adoption evolution, deterministic insights, and session transcript explorer (with optional `raven-1` trajectory evidence auditing).
 - **Experiments** — Commit Replay / Environments (historical Git fail-to-pass reconstruction), Executable Python Benchmarks (`python_exec`, including mutation-killing test authoring), Live Model Arena & Context A/B, and Matched Personal Leaderboard with immutable experimental identity.
-- **Search** — Offline knowledge recall (historical solutions, command recipes, and project memory) paired with local FTS5 full-text search across all indexed agent transcripts.
-- **Settings** — Source discovery, switching a coding agent off or removing its indexed data, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
+- **Doctor** — Recurring failures in your own history, each with evidence and a suggested fix.
+- **Settings** — Switch a coding agent off, remove its indexed data, remove or restore projects, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
+
+---
+
+## How Usage and Cost Are Counted
+
+- **Tokens** come from what each agent recorded per request: new input, cached input, cache writes and output. Output includes thinking. A request that was copied into a resumed or forked session counts once.
+- **Prices** come from LiteLLM's public price list. Each request is priced on its own, because long prompts and fast service cost more on some models. If the agent recorded a cost, that cost is used.
+- **The result is an estimate at API prices, not your bill.** Subscriptions are not considered.
+- **No price, no guess.** A model that is not on the list counts as $0 and its tokens are reported as unpriced.
+
+A copy of the price list is built in. If T3 Code is installed, Palinex uses its newer copy of the list, and its records of Claude Code sessions whose logs were deleted.
+
+GitHub Copilot CLI and Hermes sessions are indexed, but the logs we tested contain no token counts, so their usage shows as zero.
 
 ---
 
@@ -205,15 +234,16 @@ Additional local privacy controls:
 | Source ID | Coding Agent | Local Storage Format |
 | --- | --- | --- |
 | `claude_code` | Claude Code | JSONL |
-| `codex_cli` | Codex CLI | JSONL |
+| `codex_cli` | Codex CLI | JSONL, also compressed and archived |
 | `opencode` | OpenCode | SQLite (`opencode.db`) |
 | `gemini_cli` | Gemini CLI | JSON / JSONL |
-| `antigravity` | Antigravity (Gemini) | `transcript.jsonl` |
+| `antigravity` | Antigravity app, CLI and IDE | `transcript.jsonl`; token usage from the conversation databases |
 | `pi` | Pi Coding Agent | Tree JSONL (`id` / `parentId`) |
 | `deepseek_dsh` | DeepSeek Harness (`dsh`) | JSONL, `.jsonl.zstd`, SQLite (`session-query.sqlite`) |
 | `copilot_cli` | GitHub Copilot CLI | JSONL + `workspace.yaml` |
 | `hermes` | Hermes Agent | SQLite (`state.db`) / JSONL |
 | `cursor` | Cursor IDE | SQLite (`state.vscdb`) |
+| `mistral_vibe` | Mistral Vibe | JSON snapshots and JSONL journals (`~/.vibe/logs/session`) |
 
 ---
 
@@ -244,6 +274,7 @@ Paths in `config.toml` support `~` home-directory expansion and override default
 | `PALINEX_DB_PATH` | Override the local SQLite database path |
 | `PALINEX_CONFIG_PATH` | Override the `config.toml` file path |
 | `ANTIGRAVITY_BRAIN_DIR` | Override the Antigravity brain directory |
+| `VIBE_HOME` | Override the Mistral Vibe data directory (default `~/.vibe`) |
 
 See `.env.example` and `config.example.toml` for templates.
 
@@ -251,6 +282,8 @@ See `.env.example` and `config.example.toml` for templates.
 
 ## Known Limitations
 
+- **Deleted logs cannot be read.** Agents delete old sessions. Palinex keeps what it indexed, but cannot recover what was deleted before its first scan.
+- **Some request times are estimated.** Mistral Vibe keeps details only for recent requests. Its totals are exact, but older requests are spread evenly over their session.
 - **Host execution is opt-in, not an OS sandbox.** `python_exec` and local Git worktree replay run on the host after explicit opt-in. They use temporary directories, stripped environments, scope checks, and timeouts, but they do not provide the isolation boundary of a container or virtual machine. Use Docker or the remote sandbox server when that boundary is required.
 - **Git reconstruction depends on local repository and dependency availability.** Commit Replay / Environments reconstruct historical fail-to-pass tasks from local Git objects and must run the project's `verify_cmd`; missing checkouts, commits, or installed dependencies prevent verification.
 - **`raven-1` scores are uncalibrated model assessments.** Trajectory auditing scores and labels are model-generated and best used to locate evidence spans for human review, not as calibrated ground truth.
@@ -273,6 +306,6 @@ Python and Docker are optional and are only needed for executable benchmark mode
 
 ---
 
-## License
+## License and Credits
 
-MIT. See [LICENSE](LICENSE). Vendored frontend library licenses and notices are in `ui/vendor/LICENSES.txt`.
+MIT. See [LICENSE](LICENSE). The usage page design, the pricing rules, and the usage readers for Antigravity, Codex and OpenCode are adapted from [T3 Code](https://github.com/pingdotgg/t3code) (MIT). Prices come from [LiteLLM](https://github.com/BerriAI/litellm) (MIT). See [NOTICE](NOTICE). Vendored frontend library licenses and notices are in `ui/vendor/LICENSES.txt`.

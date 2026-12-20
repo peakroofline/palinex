@@ -21,6 +21,7 @@ const REMEDIATION_MIGRATION: &str = include_str!("../migrations/013_remediation.
 const PREPARED_FACTS_MIGRATION: &str = include_str!("../migrations/014_prepared_facts.sql");
 const CLAUDE_USAGE_MIGRATION: &str = include_str!("../migrations/015_claude_usage_owners.sql");
 const REMOVED_PROJECTS_MIGRATION: &str = include_str!("../migrations/016_removed_projects.sql");
+const USAGE_CACHE_MIGRATION: &str = include_str!("../migrations/017_usage_cache.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -59,6 +60,22 @@ impl Database {
             "pricing_coverage",
             "REAL NOT NULL DEFAULT 1.0",
         )?;
+        for table in ["events", "model_usage"] {
+            ensure_column(
+                &conn,
+                table,
+                "cache_write_1h_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        for (column, kind) in [
+            ("rate_model", "TEXT"),
+            ("speed", "TEXT"),
+            ("reported_cost_usd", "REAL"),
+            ("cost_usd", "REAL"),
+        ] {
+            ensure_column(&conn, "events", column, kind)?;
+        }
         ensure_column(&conn, "sources", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_environment_execution_columns(&conn)?;
         // Full-table repair: needed once per database, and again after a scan
@@ -132,7 +149,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to create schema_migrations table")?;
 
-    let migrations: [(&str, &str); 16] = [
+    let migrations: [(&str, &str); 17] = [
         ("001_initial", INITIAL_MIGRATION),
         ("002_analytics", ANALYTICS_MIGRATION),
         ("003_analytics_indexes", ANALYTICS_INDEX_MIGRATION),
@@ -149,6 +166,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         ("014_prepared_facts", PREPARED_FACTS_MIGRATION),
         ("015_claude_usage_owners", CLAUDE_USAGE_MIGRATION),
         ("016_removed_projects", REMOVED_PROJECTS_MIGRATION),
+        ("017_usage_cache", USAGE_CACHE_MIGRATION),
     ];
     for (version, sql) in migrations {
         let applied: Option<i64> = conn
@@ -341,7 +359,7 @@ mod tests {
             let applied: i64 = conn
                 .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(applied, 16);
+            assert_eq!(applied, 17);
             assert!(crate::adapters::table_exists(&conn, "project_memory").unwrap());
             assert!(crate::adapters::table_exists(&conn, "project_memory_evidence").unwrap());
             assert!(crate::adapters::table_exists(&conn, "project_memory_watermarks").unwrap());

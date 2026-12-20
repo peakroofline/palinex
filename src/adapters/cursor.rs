@@ -128,7 +128,13 @@ pub fn index_cursor_dir(
         // them (or after them, when none precedes), so events keep one timeline.
         let known_ts: Vec<Option<String>> = list
             .iter()
-            .map(|(created, _, _)| if *created > 0 { ms_to_iso(*created) } else { None })
+            .map(|(created, _, _)| {
+                if *created > 0 {
+                    ms_to_iso(*created)
+                } else {
+                    None
+                }
+            })
             .collect();
         let mut previous_ts: Vec<Option<String>> = vec![None; list.len()];
         let mut cursor_ts = session.started_at.clone();
@@ -527,10 +533,8 @@ mod tests {
 
     #[test]
     fn reads_iso_dates_and_ignores_monotonic_timing_values() {
-        let dir = std::env::temp_dir().join(format!(
-            "palinex_cursor_dates_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("palinex_cursor_dates_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let global = dir.join("globalStorage");
         std::fs::create_dir_all(&global).unwrap();

@@ -98,6 +98,8 @@ pub struct PeriodComparison {
 #[derive(Debug, Serialize)]
 pub struct DailyUsagePoint {
     pub day: String,
+    /// Agent the usage came from.
+    pub source: String,
     pub model: String,
     pub tokens: i64,
     pub cost_usd: f64,
@@ -255,6 +257,8 @@ fn normalize_day(value: Option<&str>) -> Option<String> {
 pub struct HourlyUsagePoint {
     /// Start of the hour, UTC.
     pub hour: String,
+    /// Agent the usage came from.
+    pub source: String,
     pub model: String,
     pub tokens: i64,
     pub cost_usd: f64,
@@ -344,7 +348,8 @@ pub fn get_hourly_usage(conn: &Connection, range: &DateRange) -> Result<HourlyUs
     };
     let mut stmt = conn.prepare(
         "SELECT substr(e.timestamp, 1, 13), COALESCE(e.model, s.primary_model, 'unknown'),
-                e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens
+                e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens,
+                e.cache_write_1h_tokens, e.cost_usd, s.source_name
          FROM events e JOIN sessions s ON s.id = e.session_id
          WHERE (e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens) > 0
            AND length(e.timestamp) >= 13
@@ -352,7 +357,8 @@ pub fn get_hourly_usage(conn: &Connection, range: &DateRange) -> Result<HourlyUs
            AND (?1 IS NULL OR e.timestamp >= ?1)
            AND (?2 IS NULL OR substr(e.timestamp, 1, 10) <= ?2)",
     )?;
-    let mut totals: std::collections::BTreeMap<(String, String), (i64, f64, i64)> = Default::default();
+    let mut totals: std::collections::BTreeMap<(String, String, String), (i64, f64, i64)> =
+        Default::default();
     let mut rows = stmt.query(params![from, range.to])?;
     while let Some(r) = rows.next()? {
         let raw: String = r.get(1)?;
@@ -361,13 +367,24 @@ pub fn get_hourly_usage(conn: &Connection, range: &DateRange) -> Result<HourlyUs
             continue;
         }
         let (input, output): (i64, i64) = (r.get(2)?, r.get(3)?);
-        let cost = crate::pricing::estimate_cost_usd(&model, input, output, r.get(4)?, r.get(5)?)
-            .cost_usd
-            .unwrap_or(0.0);
+        let cost = match r.get::<_, Option<f64>>(7)? {
+            Some(cost) => cost,
+            None => crate::rates::table()
+                .cost(&crate::rates::Usage {
+                    model: &model,
+                    input,
+                    output,
+                    cache_read: r.get(4)?,
+                    cache_write: r.get(5)?,
+                    cache_write_1h: r.get(6)?,
+                    ..Default::default()
+                })
+                .unwrap_or(0.0),
+        };
         let cached: i64 = r.get::<_, i64>(4)? + r.get::<_, i64>(5)?;
         let hour: String = r.get(0)?;
         let total = totals
-            .entry((hour.replace(' ', "T") + ":00:00Z", model))
+            .entry((hour.replace(' ', "T") + ":00:00Z", r.get(8)?, model))
             .or_default();
         total.0 += input + output;
         total.1 += cost;
@@ -392,13 +409,16 @@ pub fn get_hourly_usage(conn: &Connection, range: &DateRange) -> Result<HourlyUs
     Ok(HourlyUsage {
         rows: totals
             .into_iter()
-            .map(|((hour, model), (tokens, cost_usd, cache_tokens))| HourlyUsagePoint {
-                hour,
-                model,
-                tokens,
-                cost_usd,
-                cache_tokens,
-            })
+            .map(
+                |((hour, source, model), (tokens, cost_usd, cache_tokens))| HourlyUsagePoint {
+                    hour,
+                    source,
+                    model,
+                    tokens,
+                    cost_usd,
+                    cache_tokens,
+                },
+            )
             .collect(),
         shortened_to: from.filter(|_| shortened),
         untimed_tokens: (daily_tokens - timed).max(0),
@@ -730,15 +750,16 @@ fn get_overview_for_range(
     // `tokens` is input_tokens + output_tokens, matching the summary token cards.
     // Cache-read tokens are reported separately in model breakdowns.
     let mut daily_stmt = conn.prepare(
-        "SELECT day, model, SUM(input_tokens + output_tokens) AS toks, SUM(estimated_cost_usd) AS cost,
-                SUM(cache_read_tokens + cache_write_tokens)
-         FROM model_usage
-         WHERE day >= '2020-01-01'
-           AND model != '<synthetic>'
-           AND (?1 IS NULL OR day >= ?1)
-           AND (?2 IS NULL OR day <= ?2)
-         GROUP BY day, model
-         ORDER BY day ASC, model ASC",
+        "SELECT mu.day, mu.model, SUM(mu.input_tokens + mu.output_tokens),
+                SUM(mu.estimated_cost_usd), SUM(mu.cache_read_tokens + mu.cache_write_tokens),
+                COALESCE(s.source_name, 'unknown') AS source
+         FROM model_usage mu LEFT JOIN sessions s ON s.id = mu.session_id
+         WHERE mu.day >= '2020-01-01'
+           AND mu.model != '<synthetic>'
+           AND (?1 IS NULL OR mu.day >= ?1)
+           AND (?2 IS NULL OR mu.day <= ?2)
+         GROUP BY mu.day, mu.model, source
+         ORDER BY mu.day ASC, mu.model ASC, source ASC",
     )?;
     let daily_usage = daily_stmt
         .query_map(params![from, to], |r| {
@@ -748,6 +769,7 @@ fn get_overview_for_range(
                 tokens: r.get(2)?,
                 cost_usd: r.get(3)?,
                 cache_tokens: r.get(4)?,
+                source: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -896,7 +918,7 @@ pub fn list_projects_range(
         "SELECT
             cp.id, cp.name, cp.root_path, cp.primary_language, cp.has_agents_md, cp.has_claude_md,
             COUNT(DISTINCT s.id) AS sessions,
-            COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS toks,
+            COALESCE(SUM(s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens), 0) AS toks,
             COALESCE(SUM(s.estimated_cost_usd), 0.0) AS cost,
             COALESCE(SUM(s.correction_signals), 0) AS corr,
             COALESCE(SUM(s.error_signals), 0) AS errs,
@@ -1130,7 +1152,7 @@ pub fn get_session_detail_paginated(
     };
 
     let event_total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type != 'usage'",
         params![session_id],
         |r| r.get(0),
     )?;
@@ -1138,7 +1160,7 @@ pub fn get_session_detail_paginated(
     let mut ev_stmt = conn.prepare(
         "SELECT seq, timestamp, role, event_type, model, content, tool_name, is_error, input_tokens, output_tokens
          FROM events
-         WHERE session_id = ?1
+         WHERE session_id = ?1 AND event_type != 'usage'
          ORDER BY seq ASC
          LIMIT ?2 OFFSET ?3",
     )?;

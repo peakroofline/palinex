@@ -324,6 +324,68 @@ function formatBucketLabel(start, granularity) {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 }
 
+// Colors of the agents, the same ones T3 Code uses where it has the agent.
+const AGENT_COLORS = {
+  claude_code: "#d97757",
+  antigravity: "#8c7bd1",
+  opencode: "#5b9bbd",
+  pi: "#4d9f8a",
+  cursor: "#8b8b8b",
+  gemini_cli: "#c9a03a",
+  deepseek_dsh: "#4f74d9",
+  copilot_cli: "#b3609b",
+  hermes: "#7f8f3f",
+  mistral_vibe: "#e5484d",
+};
+
+function agentColor(source) {
+  return source === "codex_cli" ? cssVar("--text") : AGENT_COLORS[source] || "#738499";
+}
+
+function savedChartStyle() {
+  try {
+    return localStorage.getItem("palinex-chart-style") === "lines" ? "lines" : "bars";
+  } catch {
+    return "bars";
+  }
+}
+
+// Time step for a period: short ones by day, long ones by week or month.
+function stepForDays(days) {
+  if (!Array.isArray(days) || days.length < 2) return "daily";
+  const span = (new Date(days[days.length - 1]) - new Date(days[0])) / 86400000 + 1;
+  if (!(span > 92)) return "daily";
+  return span <= 400 ? "weekly" : "monthly";
+}
+
+// One series of a usage chart. Bars stack, so their height is the total.
+// Lines each start at zero, as in T3 Code; only shares of 100% stack.
+function chartSeries(style, { name, color, data, share = false }) {
+  const common = { name, data, itemStyle: { color }, emphasis: { disabled: true } };
+  if (style === "bars") {
+    return { ...common, type: "bar", stack: "usage", barMaxWidth: 36, barCategoryGap: "22%" };
+  }
+  return {
+    ...common,
+    type: "line",
+    stack: share ? "usage" : undefined,
+    smooth: 0.35,
+    smoothMonotone: "x",
+    symbol: "circle",
+    // A single point has no line, so show the point itself.
+    showSymbol: data.length === 1,
+    symbolSize: 6,
+    lineStyle: { width: 2, color },
+    areaStyle: { opacity: share ? 0.34 : 0.12, color },
+  };
+}
+
+function chartPointer(style, color) {
+  return style === "bars"
+    ? { type: "shadow", shadowStyle: { color, opacity: 0.12 } }
+    : { type: "line", lineStyle: { color, type: "solid" } };
+}
+
 function bucketMetricValue(bucket, metric) {
   if (!bucket) return 0;
   if (metric === "sessions") return Number(bucket.sessions || 0);
@@ -533,12 +595,9 @@ function palinexApp() {
     if (savedTheme === "light" || savedTheme === "dark") initialTheme = savedTheme;
     initialCollapsed = localStorage.getItem("palinex-sidebar") === "collapsed";
     const savedRange = JSON.parse(localStorage.getItem("palinex-date-range") || "null");
-    if (savedRange && typeof savedRange === "object") {
-      initialDateRange = {
-        kind: normalizeDateRangeKind(savedRange.kind),
-        from: savedRange.from || "",
-        to: savedRange.to || "",
-      };
+    // Only periods that have a button; older versions offered more.
+    if (["24h", "7d", "30d", "90d", "365d"].includes(savedRange?.kind)) {
+      initialDateRange.kind = savedRange.kind;
     }
     const savedCompare = localStorage.getItem("palinex-compare");
     if (["none", "previous", "previous_month", "previous_year"].includes(savedCompare)) {
@@ -611,15 +670,15 @@ function palinexApp() {
     overviewError: "",
     overviewKey: "",
     dateRange: initialDateRange,
-    rangePopoverOpen: false,
-    customRangeOpen: false,
     customFrom: initialDateRange.from || "",
     customTo: initialDateRange.to || "",
     compareMode: initialCompareMode,
-    usageMetric: "tokens",
+    usageMetric: "cost",
+    usageBreakdown: "model",
+    overviewKey: "",
     chartMode: "total",
-    chartGrouping: "family",
-    usageGranularity: "auto",
+    chartGrouping: "agent",
+    chartStyle: savedChartStyle(),
     hourlyUsage: null,
     hourlyLoading: false,
     hourlyError: "",
@@ -635,7 +694,6 @@ function palinexApp() {
     projectsLoaded: false,
     projectsLoading: false,
     projectsError: "",
-    projectFilterQuery: "",
     projectsExpanded: false,
     sidebarProjectLimit: 6,
     projectSortKey: "estimated_cost_usd",
@@ -705,7 +763,6 @@ function palinexApp() {
     lastSearchQuery: "",
     searchResults: [],
     searchSelectedIndex: 0,
-    searchProjectResults: [],
 
     searchPaletteOpen: false,
     paletteQuery: "",
@@ -726,10 +783,9 @@ function palinexApp() {
     evolution: null,
     evolutionLoading: false,
     evolutionError: "",
-    evolutionMetric: "tokens",
+    evolutionMetric: "tokens_with_cache",
     evolutionBreakdown: "family",
     evolutionMode: "stacked",
-    evolutionGranularity: "auto",
     harnessAttribution: null,
     harnessAttributionLoading: false,
     harnessAttributionError: "",
@@ -1167,10 +1223,6 @@ function palinexApp() {
         if (this.searchPaletteOpen) {
           event.preventDefault();
           this.closePalette();
-        } else if (this.rangePopoverOpen) {
-          event.preventDefault();
-          this.rangePopoverOpen = false;
-          this.customRangeOpen = false;
         } else if (this.homeDetailKey) {
           event.preventDefault();
           this.closeHomeDetail();
@@ -1293,6 +1345,7 @@ function palinexApp() {
         }
       } else if (this.view === "projects") {
         if (this.selectedProjectId) await this.loadProjectDetailData(this.selectedProjectId);
+        else if (this.searchQuery.trim()) await this.runSearch();
       } else if (this.view === "experiments") {
         if (this.experimentsTab === "benchmarks" || this.experimentsTab === "runs") {
           await this.loadBenchmarks();
@@ -1310,9 +1363,7 @@ function palinexApp() {
         await this.loadRemovedProjects();
         this.loadOpenRouterSettings();
       } else if (this.view === "doctor") {
-        await this.loadDiagnostics();
-      } else if (this.view === "search" && this.searchQuery.trim()) {
-        await this.runSearch();
+        await Promise.all([this.loadHomeRemediation(), this.loadDiagnostics()]);
       }
       if (this.view === "home" || (this.view === "activity" && this.activityTab === "timeline")) {
         await this.$nextTick(() => {
@@ -1410,8 +1461,13 @@ function palinexApp() {
       return !!rec?.recommendation_id && this.expandedHomeRemediation === rec.recommendation_id;
     },
 
+    currentOverviewKey() {
+      return dateRangeParamsFromState(this.dateRange).toString() + "|" + (this.compareMode || "none");
+    },
+
     async loadOverview() {
       const token = ++overviewReq;
+      this.overviewKey = this.currentOverviewKey();
       this.overviewLoading = true;
       this.overviewError = "";
       const params = dateRangeParamsFromState(this.dateRange);
@@ -1424,7 +1480,7 @@ function palinexApp() {
         if (token !== overviewReq) return;
         this.overview = data;
         this.overviewKey = params.toString();
-        if (this.usageGranularity === "hourly") this.loadHourlyUsage();
+        if (this.isHourlyChart()) this.loadHourlyUsage();
         if (this.homeDetailKey && this.homeDetailNeedsSessions(this.homeDetailKey)) {
           this.loadHomeDetailSessions();
         }
@@ -1534,30 +1590,6 @@ function palinexApp() {
         from: normalized === "custom" ? this.customFrom : "",
         to: normalized === "custom" ? this.customTo : "",
       };
-      this.rangePopoverOpen = false;
-      this.customRangeOpen = false;
-      this.persistDateRange();
-      this.updateUrlWithDateRange();
-      this.reloadCurrentAnalyticsView();
-    },
-
-    toggleRangePopover() {
-      this.rangePopoverOpen = !this.rangePopoverOpen;
-      if (!this.rangePopoverOpen) this.customRangeOpen = false;
-    },
-
-    openCustomRange() {
-      const resolved = this.dateRangeResolved();
-      this.customFrom = this.dateRange.from || resolved.from || "";
-      this.customTo = this.dateRange.to || resolved.to || "";
-      this.customRangeOpen = true;
-    },
-
-    applyCustomDateRange() {
-      if (!this.customFrom || !this.customTo) return;
-      this.dateRange = { kind: "custom", from: this.customFrom, to: this.customTo };
-      this.rangePopoverOpen = false;
-      this.customRangeOpen = false;
       this.persistDateRange();
       this.updateUrlWithDateRange();
       this.reloadCurrentAnalyticsView();
@@ -2323,6 +2355,8 @@ function palinexApp() {
         projectTab = ["intelligence", "handoff", "optimizer", "sessions"].includes(tabParam)
           ? tabParam
           : "intelligence";
+        // Set before anything loads, so that it cannot undo what is typed.
+        if (!selectedProjectId) this.openSearch(params.get("q"));
       } else if (seg0 === "activity") {
         view = "activity";
         const tabParam = params.get("tab");
@@ -2415,7 +2449,10 @@ function palinexApp() {
           selectedProjectId = this.projects[0].id;
         }
       } else if (seg0 === "search") {
-        view = "search";
+        // Search is part of the Projects page.
+        view = "projects";
+        selectedProjectId = null;
+        this.openSearch(params.get("q"));
       } else if (seg0 === "doctor") {
         view = "doctor";
       } else if (seg0 === "settings") {
@@ -2521,7 +2558,8 @@ function palinexApp() {
           this.projectAbandonedError = "";
           this.projectHandoff = null;
           this.projectHandoffError = "";
-          if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
+          if (this.searchQuery.trim()) this.runSearch();
+          await this.loadResumeCard();
         }
       } else if (view === "activity") {
         if (activityTab === "timeline") {
@@ -2661,20 +2699,7 @@ function palinexApp() {
       } else if (view === "doctor") {
         const projectParam = params.get("project_id");
         this.diagnosticsProjectId = projectParam && /^\d+$/.test(projectParam) ? projectParam : "";
-        await this.loadDiagnostics(this.diagnosticsProjectId);
-      } else if (view === "search") {
-        const q = params.get("q") || "";
-        this.searchQuery = q;
-        if (q.trim()) {
-          await this.runSearch();
-        } else {
-          searchReq++;
-          this.searchResults = [];
-          this.searchState = "initial";
-          this.searchError = "";
-          this.lastSearchQuery = "";
-          this.searchSelectedIndex = 0;
-        }
+        await Promise.all([this.loadHomeRemediation(), this.loadDiagnostics(this.diagnosticsProjectId)]);
       }
     },
 
@@ -3334,22 +3359,12 @@ function palinexApp() {
 
     async loadHomeData() {
       if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
+    },
+
+    async loadResumeCard() {
+      if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
       const project = this.homeProject();
-      if (project) {
-        await this.loadHomeIntelligence(project.id);
-      } else {
-        this.homeIntel = null;
-        this.homeIntelProjectId = null;
-        this.homeIntelError = "";
-      }
-      if (!this.diagnosticsLoading) {
-        await this.loadDiagnostics("");
-      }
-      await Promise.allSettled([
-        this.loadHomeRemediation(),
-        this.loadArenaRuns(),
-        this.loadAbRuns(),
-      ]);
+      if (project) await this.loadHomeIntelligence(project.id);
     },
 
     remediationStateClass(state) {
@@ -3877,7 +3892,7 @@ function palinexApp() {
     },
 
     filteredProjects() {
-      const q = this.projectFilterQuery.trim().toLowerCase();
+      const q = this.searchQuery.trim().toLowerCase();
       let list = this.projects.slice();
       if (q) {
         list = list.filter((p) => {
@@ -4055,30 +4070,174 @@ function palinexApp() {
       return vars.map((name, idx) => cssVar(name) || fallback[idx]);
     },
 
+    formatUsageValue(value) {
+      return this.usageMetric === "cost" ? formatUsd(value) : formatCompact(value);
+    },
+
+    formatShare(value, total) {
+      const percent = total > 0 ? (Number(value || 0) / total) * 100 : 0;
+      return percent > 0 && percent < 0.1 ? "<0.1%" : percent.toFixed(1) + "%";
+    },
+
+    // Models of the period with every processed token counted.
+    usageModels() {
+      return this.overviewModels().map((m) => {
+        const all =
+          Number(m.input_tokens || 0) +
+          Number(m.output_tokens || 0) +
+          Number(m.cache_read_tokens || 0) +
+          Number(m.cache_write_tokens || 0);
+        const cost = Number(m.estimated_cost_usd || 0);
+        return { ...m, all_tokens: all, value: this.usageMetric === "cost" ? cost : all };
+      });
+    },
+
+    usageTotal() {
+      return this.usageModels().reduce((sum, m) => sum + m.value, 0);
+    },
+
+    // Usage per agent, largest first.
+    usageAgents() {
+      const agents = new Map();
+      for (const row of this.dailyUsageRows()) {
+        const a = agents.get(row.source) || {
+          source: row.source,
+          label: this.sourceLabel(row.source),
+          color: agentColor(row.source),
+          value: 0,
+          tokens: 0,
+          cost: 0,
+          names: new Set(),
+        };
+        a.value += this.usageMetricValue(row);
+        a.tokens += Number(row.tokens || 0) + Number(row.cache_tokens || 0);
+        a.cost += Number(row.cost_usd || 0);
+        a.names.add(row.model);
+        agents.set(row.source, a);
+      }
+      return Array.from(agents.values())
+        .map((a) => ({ ...a, models: a.names.size }))
+        .filter((a) => a.tokens > 0 || a.cost > 0)
+        .sort((x, y) => y.value - x.value);
+    },
+
+    toggleUsageAgent(source) {
+      if (this.chartGrouping !== "agent") this.setChartGrouping("agent");
+      else this.toggleChartModel(source);
+    },
+
+    usageModelRows() {
+      const rows = this.usageModels().sort((x, y) => y.value - x.value || y.all_tokens - x.all_tokens);
+      const peak = rows.length ? rows[0].value : 0;
+      return rows.slice(0, this.modelsExpanded ? rows.length : 10).map((m) => ({
+        ...m,
+        bar: peak > 0 && m.value > 0 ? Math.max(2, (m.value / peak) * 100) : 0,
+      }));
+    },
+
+    usageTotals() {
+      const o = this.overview || {};
+      const input = Number(o.total_input_tokens || 0);
+      const output = Number(o.total_output_tokens || 0);
+      const read = Number(o.total_cache_read_tokens || 0);
+      const write = Number(o.total_cache_write_tokens || 0);
+      return [
+        { key: "tokens", label: "Processed tokens", value: formatCompact(input + output + read + write) },
+        { key: "cache-reads", label: "Cached input", value: formatCompact(read) },
+        { key: "cache-writes", label: "Cache writes", value: formatCompact(write) },
+        { key: "input-tokens", label: "Uncached input", value: formatCompact(input) },
+        { key: "output-tokens", label: "Output", value: formatCompact(output) },
+        { key: "tool-calls", label: "Tool calls", value: formatNumber(o.total_tool_calls) },
+      ];
+    },
+
+    usageShare() {
+      const o = this.overview || {};
+      const parts =
+        this.usageMetric === "cost"
+          ? this.usageAgents()
+          : [
+              { label: "Cached input", value: Number(o.total_cache_read_tokens || 0), color: "#5b9bbd" },
+              { label: "Cache writes", value: Number(o.total_cache_write_tokens || 0), color: "#8c7bd1" },
+              { label: "Uncached input", value: Number(o.total_input_tokens || 0), color: "#4d9f8a" },
+              { label: "Output", value: Number(o.total_output_tokens || 0), color: "#d97757" },
+            ];
+      const total = parts.reduce((sum, p) => sum + p.value, 0);
+      if (total <= 0) return [];
+      return parts.filter((p) => p.value > 0).map((p) => ({ ...p, percent: (p.value / total) * 100 }));
+    },
+
+    // The past 24 hours only make sense by the hour.
+    isHourlyChart() {
+      return normalizeDateRangeKind(this.dateRange.kind) === "24h";
+    },
+
+    usageStep() {
+      if (this.isHourlyChart()) return "hourly";
+      return stepForDays(Array.from(new Set(this.dailyUsageRows().map((r) => r.day))).sort());
+    },
+
+    usageStepLabel() {
+      return { hourly: "Hour", daily: "Day", weekly: "Week", monthly: "Month" }[this.usageStep()];
+    },
+
+    usageChartTitle() {
+      const step = { hourly: "Hourly", daily: "Daily", weekly: "Weekly", monthly: "Monthly" }[this.usageStep()];
+      return step + (this.usageMetric === "cost" ? " cost" : " processed tokens");
+    },
+
+    usageTimeRows() {
+      const step = this.usageStep();
+      const rows = new Map();
+      for (const row of this.chartUsageRows(step)) {
+        const key = this.usageBucketKey(row.day, step);
+        const entry = rows.get(key) || { key, label: this.formatUsageBucketLabel(key, step), agents: {}, cost: 0, tokens: 0 };
+        entry.agents[row.source] = (entry.agents[row.source] || 0) + this.usageMetricValue(row);
+        entry.cost += Number(row.cost_usd || 0);
+        entry.tokens += Number(row.tokens || 0) + Number(row.cache_tokens || 0);
+        rows.set(key, entry);
+      }
+      return Array.from(rows.values()).sort((x, y) => y.key.localeCompare(x.key));
+    },
+
+    // Every step between the first and last, so idle time shows as zero.
+    filledBuckets(buckets, step) {
+      if (buckets.length < 2 || step === "hourly") return buckets;
+      const out = [];
+      const day = (key) => new Date((key.length === 7 ? key + "-01" : key) + "T00:00:00Z");
+      const last = day(buckets[buckets.length - 1]);
+      for (const d = day(buckets[0]); d <= last && out.length < 5000; ) {
+        const iso = d.toISOString();
+        out.push(step === "monthly" ? iso.slice(0, 7) : iso.slice(0, 10));
+        if (step === "monthly") d.setUTCMonth(d.getUTCMonth() + 1);
+        else d.setUTCDate(d.getUTCDate() + (step === "weekly" ? 7 : 1));
+      }
+      return out;
+    },
+
     // Value of the selected metric for one usage row.
     usageMetricValue(row) {
       if (this.usageMetric === "cost") return Number(row.cost_usd || 0);
-      if (this.usageMetric === "tokens_with_cache") {
-        return Number(row.tokens || 0) + Number(row.cache_tokens || 0);
-      }
-      return Number(row.tokens || 0);
+      // Every token the model processed. Cache reads are most of the work of a
+      // long agent session, so leaving them out hides whole providers.
+      return Number(row.tokens || 0) + Number(row.cache_tokens || 0);
     },
 
     chartModelNames() {
       // Derive the legend from the same rows being charted (hourly rows come
       // from a different table than daily rows), so no series is silently
       // dropped or misbucketed in any granularity mode.
-      const rows = this.chartUsageRows(this.usageGranularity);
-      const familyMode = this.chartGrouping === "family";
+      const rows = this.chartUsageRows(this.usageStep());
+      const byAgent = this.chartGrouping === "agent";
       const totals = new Map();
       for (const row of rows) {
         const key = this.chartSeriesKey(row);
         totals.set(key, (totals.get(key) || 0) + this.usageMetricValue(row));
       }
       const sorted = Array.from(totals.entries()).sort((a, b) => b[1] - a[1]).map(([name]) => name);
-      // Families are few (~6); never truncate them. Individual models keep a
-      // top-N cap so the legend stays readable.
-      if (familyMode) return sorted;
+      // Agents are few, so all are shown. Models keep a cap so the legend
+      // stays readable.
+      if (byAgent) return sorted;
       if (sorted.length <= 15) return sorted;
       return [...sorted.slice(0, 15), "Other"];
     },
@@ -4121,44 +4280,42 @@ function palinexApp() {
     },
 
     setChartGrouping(grouping) {
-      if (grouping !== "family" && grouping !== "model") return;
+      if (grouping !== "agent" && grouping !== "model") return;
       if (this.chartGrouping === grouping) return;
       this.chartGrouping = grouping;
       this.hiddenChartModels = {};
       this.$nextTick(() => this.renderCharts());
     },
 
-    // Series key for a usage row: the model family when grouping by family,
-    // otherwise the raw model name. Families keep every provider visible
-    // regardless of which metric is selected.
     chartSeriesKey(row) {
-      if (this.chartGrouping === "family") return modelFamily(row.model);
-      return row.model;
+      return this.chartGrouping === "agent" ? row.source : row.model;
     },
 
     chartSeriesLabel(key) {
-      if (this.chartGrouping === "family") return familyLabel(key);
-      return key;
+      return this.chartGrouping === "agent" ? this.sourceLabel(key) : key;
     },
 
     chartSeriesColor(key) {
-      if (this.chartGrouping === "family") return familyColor(key);
-      return this.modelColor(key);
+      return this.chartGrouping === "agent" ? agentColor(key) : this.modelColor(key);
     },
 
     setUsageMetric(metric) {
-      if (!["tokens", "tokens_with_cache", "cost"].includes(metric)) return;
+      if (!["tokens", "cost"].includes(metric)) return;
       if (this.usageMetric === metric) return;
       this.usageMetric = metric;
       this.$nextTick(() => this.renderCharts());
     },
 
-    setUsageGranularity(granularity) {
-      if (!["auto", "hourly", "daily", "weekly", "monthly"].includes(granularity)) return;
-      if (this.usageGranularity === granularity) return;
-      this.usageGranularity = granularity;
-      if (granularity === "hourly") this.loadHourlyUsage();
-      this.$nextTick(() => this.renderCharts());
+    setChartStyle(style) {
+      if (!["bars", "lines"].includes(style) || this.chartStyle === style) return;
+      this.chartStyle = style;
+      try {
+        localStorage.setItem("palinex-chart-style", style);
+      } catch {}
+      this.$nextTick(() => {
+        this.renderCharts();
+        this.renderEvolutionChart();
+      });
     },
 
     async loadHourlyUsage() {
@@ -4202,7 +4359,7 @@ function palinexApp() {
     },
 
     hourlyNote() {
-      if (this.usageGranularity !== "hourly") return "";
+      if (!this.isHourlyChart()) return "";
       if (this.hourlyError) return this.hourlyError;
       if (this.hourlyLoading && !this.hourlyUsage) return "Loading hourly usage…";
       if (!this.hourlyUsage) return "";
@@ -4214,22 +4371,6 @@ function palinexApp() {
         notes.push(`${formatCompact(this.hourlyUsage.untimed_tokens)} tokens have no recorded time and are not shown.`);
       }
       return notes.join(" ");
-    },
-
-    resolvedUsageGranularity(days) {
-      if (this.usageGranularity !== "auto") return this.usageGranularity;
-      // Use the calendar span (last - first + 1), not the count of days that
-      // have data, so sparse ranges still get sensible buckets. Thresholds
-      // match the backend in evolution.rs: <=45 daily, <=180 weekly, else monthly.
-      if (!Array.isArray(days) || days.length === 0) return "daily";
-      if (days.length === 1) return "daily";
-      const first = new Date(days[0] + "T00:00:00Z");
-      const last = new Date(days[days.length - 1] + "T00:00:00Z");
-      if (Number.isNaN(first.getTime()) || Number.isNaN(last.getTime())) return "daily";
-      const spanDays = Math.round((last - first) / 86400000) + 1;
-      if (spanDays <= 45) return "daily";
-      if (spanDays <= 180) return "weekly";
-      return "monthly";
     },
 
     usageBucketKey(day, granularity) {
@@ -4281,8 +4422,8 @@ function palinexApp() {
       if (!this.overview || typeof echarts === "undefined") return;
       const el = document.getElementById("chart-daily");
       if (!el || el.clientWidth === 0) return;
-      const hourly = this.usageGranularity === "hourly";
-      const rows = this.chartUsageRows(this.usageGranularity);
+      const hourly = this.isHourlyChart();
+      const rows = this.chartUsageRows(this.usageStep());
       if (rows.length === 0) {
         if (hourly && charts.daily && !charts.daily.isDisposed()) charts.daily.clear();
         return;
@@ -4294,7 +4435,7 @@ function palinexApp() {
       }
 
       const rawDays = Array.from(new Set(rows.map((r) => r.day))).sort();
-      const granularity = this.resolvedUsageGranularity(rawDays);
+      const granularity = hourly ? "hourly" : stepForDays(rawDays);
       const legend = this.chartLegend();
       const palette = this.chartPalette();
       const metric = this.usageMetric;
@@ -4319,56 +4460,15 @@ function palinexApp() {
       const windowTo = hourly ? this.hourlyUsage?.window_to : null;
       const buckets = hourly
         ? hourRange(bucketSet, windowFrom, windowTo)
-        : Array.from(bucketSet).sort();
+        : this.filledBuckets(Array.from(bucketSet).sort(), granularity);
       const colorByName = new Map(legend.map((item) => [item.name, item.color]));
       const visibleNames = allNames.filter((name) => this.isChartModelVisible(name));
-      const useStackedBars = this.chartMode === "total" && buckets.length <= (hourly ? 200 : 90);
 
-      let series;
-      if (this.chartMode === "total") {
-        series = visibleNames.map((name) => {
-          const color = colorByName.get(name) || primaryColor;
-          if (useStackedBars) {
-            return {
-              name,
-              type: "bar",
-              stack: "usage",
-              barMaxWidth: 28,
-              itemStyle: { color },
-              emphasis: { focus: "series" },
-              data: buckets.map((bucket) => values.get(bucket + "|" + name) || 0),
-            };
-          }
-          return {
-            name,
-            type: "line",
-            stack: "usage",
-            smooth: false,
-            symbol: "none",
-            showSymbol: false,
-            lineStyle: { width: 1.25, color },
-            itemStyle: { color },
-            areaStyle: { opacity: 0.38, color },
-            emphasis: { focus: "series" },
-            data: buckets.map((bucket) => values.get(bucket + "|" + name) || 0),
-          };
-        });
-      } else {
-        series = visibleNames.map((name) => {
-          const color = colorByName.get(name) || primaryColor;
-          return {
-            name,
-            type: "line",
-            smooth: false,
-            symbol: "none",
-            showSymbol: false,
-            lineStyle: { width: 1.85, color },
-            itemStyle: { color },
-            emphasis: { focus: "series" },
-            data: buckets.map((bucket) => values.get(bucket + "|" + name) || 0),
-          };
-        });
-      }
+      const series = visibleNames.map((name) => {
+        const color = colorByName.get(name) || primaryColor;
+        const data = buckets.map((bucket) => values.get(bucket + "|" + name) || 0);
+        return chartSeries(this.chartStyle, { name, color, data });
+      });
 
       const text = cssVar("--text");
       const muted = cssVar("--text-muted");
@@ -4386,12 +4486,13 @@ function palinexApp() {
         tooltip: {
           trigger: "axis",
           confine: true,
+          className: "usage-tooltip",
           backgroundColor: surface,
           borderColor: border,
           borderWidth: 1,
           padding: [8, 10],
           textStyle: { color: text, fontSize: 12 },
-          axisPointer: { type: useStackedBars ? "shadow" : "line", lineStyle: { color: border } },
+          axisPointer: chartPointer(this.chartStyle, muted),
           formatter: (params) => {
             if (!Array.isArray(params) || params.length === 0) return "";
             const rawBucket = String(params[0].axisValue ?? "");
@@ -4414,18 +4515,13 @@ function palinexApp() {
                 `<div style="display:flex;justify-content:space-between;gap:14px"><span>${item.marker}${escapeHtml(item.name)}</span><span style="font-variant-numeric:tabular-nums">${formatValue(item.value)} <span style="color:${escapeHtml(muted)};font-size:11px">(${pct})</span></span></div>`
               );
             }
-            if (metric === "tokens") {
-              lines.push(
-                `<div style="color:${escapeHtml(muted)};font-size:11px;margin-top:4px">Tokens = input + output (cache reads excluded)</div>`
-              );
-            }
             return lines.join("");
           },
         },
         xAxis: {
           type: "category",
           data: buckets,
-          boundaryGap: useStackedBars,
+          boundaryGap: this.chartStyle === "bars",
           axisLine: { lineStyle: { color: grid } },
           axisTick: { show: false },
           axisLabel: {
@@ -4443,7 +4539,7 @@ function palinexApp() {
           axisLabel: {
             color: muted,
             fontSize: 11,
-            formatter: (value) => (metric === "cost" ? "$" + Number(value).toFixed(2) : formatCompact(value)),
+            formatter: (value) => (value === 0 ? "0" : metric === "cost" ? "$" + formatCompact(value) : formatCompact(value)),
           },
           splitLine: { lineStyle: { color: grid } },
         },
@@ -4454,7 +4550,7 @@ function palinexApp() {
     },
 
     // Projects whose name or folder matches the query. Shown above session
-    // hits because "open that project" is usually the intent.
+    // hits in the palette because "open that project" is usually the intent.
     searchProjectMatches(q) {
       const needle = String(q || "").trim().toLowerCase();
       if (!needle) return [];
@@ -4471,9 +4567,8 @@ function palinexApp() {
       if (searchDebounce) clearTimeout(searchDebounce);
       const q = this.searchQuery.trim();
       if (history.replaceState) {
-        history.replaceState(null, "", q ? "#/search?q=" + encodeURIComponent(q) : "#/search");
+        history.replaceState(null, "", q ? "#/projects?q=" + encodeURIComponent(q) : "#/projects");
       }
-      this.searchProjectResults = this.searchProjectMatches(q);
       if (!q) {
         searchReq++;
         this.searchResults = [];
@@ -4491,7 +4586,6 @@ function palinexApp() {
     async runSearch() {
       const q = this.searchQuery.trim();
       if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
-      this.searchProjectResults = this.searchProjectMatches(q);
       if (!q) {
         this.searchResults = [];
         this.recallResults = [];
@@ -4520,18 +4614,21 @@ function palinexApp() {
       }
     },
 
+    openSearch(query) {
+      this.clearSearch();
+      this.searchQuery = query || "";
+    },
+
     clearSearch() {
       if (searchDebounce) clearTimeout(searchDebounce);
       searchReq++;
       this.searchQuery = "";
       this.searchResults = [];
-      this.searchProjectResults = [];
       this.recallResults = [];
       this.searchState = "initial";
       this.searchError = "";
       this.lastSearchQuery = "";
       this.searchSelectedIndex = 0;
-      if (history.replaceState) history.replaceState(null, "", "#/search");
     },
 
     moveSearchSelection(delta) {
@@ -4549,11 +4646,6 @@ function palinexApp() {
         const idx = Math.min(Math.max(this.searchSelectedIndex, 0), this.searchResults.length - 1);
         this.jumpToSession(this.searchResults[idx].session_id);
       }
-    },
-
-    openSearchProject(projectId) {
-      this.closeMobileSidebar();
-      this.navigate("#/projects?id=" + encodeURIComponent(projectId));
     },
 
     jumpToSession(sessionId) {
@@ -4669,7 +4761,7 @@ function palinexApp() {
     openSearchViewFromPalette() {
       const q = this.paletteQuery.trim();
       this.closePalette();
-      this.navigate(q ? "#/search?q=" + encodeURIComponent(q) : "#/search");
+      this.navigate(q ? "#/projects?q=" + encodeURIComponent(q) : "#/projects");
     },
 
     async rescan() {
@@ -4762,7 +4854,7 @@ function palinexApp() {
       const params = dateRangeParamsFromState(this.dateRange);
       params.set("metric", this.evolutionMetric);
       params.set("breakdown", this.evolutionBreakdown);
-      params.set("granularity", this.evolutionGranularity);
+      params.set("granularity", "auto");
       try {
         const data = await this.cachedApiJson("/api/evolution", params);
         if (token !== evolutionReq) return;
@@ -4914,7 +5006,7 @@ function palinexApp() {
         corrections: "Correction signals",
         errors: "Error signals",
       };
-      metricLabels.tokens_with_cache = "Tokens + cache";
+      metricLabels.tokens_with_cache = "Processed tokens";
       const range =
         this.evolution.range_from || this.evolution.range_to
           ? `${this.evolution.range_from || "…"} → ${this.evolution.range_to || "…"}`
@@ -4939,23 +5031,12 @@ function palinexApp() {
       const isBreakdown = breakdown !== "none" && mode !== "total";
       const totals = (ev.buckets || []).map((b) => bucketMetricValue(b, ev.metric));
       const visible = display.filter((item) => this.isEvolutionSeriesVisible(item.key));
-      const useEvolutionBars = isBreakdown && mode === "stacked" && labels.length <= 90;
+      const share = mode === "percentage";
       let series;
       if (!isBreakdown) {
         const item = display[0] || { values: totals, color: cssVar("--chart-primary") };
         series = [
-          {
-            name: "Total",
-            type: "line",
-            smooth: false,
-            symbol: "none",
-            showSymbol: false,
-            lineStyle: { width: 1.75, color: item.color },
-            itemStyle: { color: item.color },
-            areaStyle: { opacity: 0.14, color: item.color },
-            emphasis: { disabled: true },
-            data: item.values,
-          },
+          chartSeries(this.chartStyle, { name: "Total", color: item.color, data: item.values }),
         ];
       } else {
         series = visible.map((item) => {
@@ -4963,30 +5044,7 @@ function palinexApp() {
             mode === "percentage"
               ? item.values.map((v, idx) => (totals[idx] > 0 ? (v / totals[idx]) * 100 : 0))
               : item.values;
-          if (useEvolutionBars) {
-            return {
-              name: item.label,
-              type: "bar",
-              stack: "evolution",
-              barMaxWidth: 28,
-              itemStyle: { color: item.color },
-              emphasis: { focus: "series" },
-              data: values,
-            };
-          }
-          return {
-            name: item.label,
-            type: "line",
-            stack: "evolution",
-            smooth: false,
-            symbol: "none",
-            showSymbol: false,
-            lineStyle: { width: 1.5, color: item.color },
-            itemStyle: { color: item.color },
-            areaStyle: { opacity: mode === "percentage" ? 0.34 : 0.35, color: item.color },
-            emphasis: { focus: "series" },
-            data: values,
-          };
+          return chartSeries(this.chartStyle, { name: item.label, color: item.color, data: values, share });
         });
       }
       const text = cssVar("--text");
@@ -5011,7 +5069,7 @@ function palinexApp() {
           borderWidth: 1,
           padding: [8, 10],
           textStyle: { color: text, fontSize: 12 },
-          axisPointer: { type: useEvolutionBars ? "shadow" : "line", lineStyle: { color: border } },
+          axisPointer: chartPointer(this.chartStyle, muted),
           formatter: (params) => {
             if (!Array.isArray(params) || params.length === 0) return "";
             const head = escapeHtml(String(params[0].axisValue ?? ""));
@@ -5044,7 +5102,7 @@ function palinexApp() {
         xAxis: {
           type: "category",
           data: labels,
-          boundaryGap: useEvolutionBars,
+          boundaryGap: this.chartStyle === "bars",
           axisLine: { lineStyle: { color: grid } },
           axisTick: { show: false },
           axisLabel: { color: muted, fontSize: 11, hideOverlap: true },

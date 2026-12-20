@@ -26,6 +26,7 @@ pub const SOURCE_NAMES: &[(&str, &str)] = &[
     ("copilot_cli", "GitHub Copilot CLI"),
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor IDE"),
+    ("mistral_vibe", "Mistral Vibe"),
 ];
 
 pub fn display_name_for(name: &str) -> String {
@@ -130,6 +131,12 @@ fn default_candidates(name: &str, home: &Path) -> Vec<PathBuf> {
         }
         "copilot_cli" => {
             push_unique(&mut out, home.join(".copilot").join("session-state"));
+        }
+        "mistral_vibe" => {
+            if let Some(h) = env_path("VIBE_HOME") {
+                push_unique(&mut out, h.join("logs").join("session"));
+            }
+            push_unique(&mut out, home.join(".vibe").join("logs").join("session"));
         }
         "hermes" => {
             if let Some(h) = env_path("HERMES_HOME") {

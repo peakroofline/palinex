@@ -2,17 +2,29 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
-use walkdir::WalkDir;
+use std::path::{Path, PathBuf};
 
+use super::antigravity_usage::{self, Conversation, Request};
 use super::{
-    file_needs_indexing, mark_file_indexed, normalize_model_name, persist_parsed_session,
-    ParsedEvent, ParsedSession, ScanSummary,
+    file_needs_indexing, fingerprint_changed, mark_file_indexed, mark_fingerprint_indexed,
+    normalize_model_name, open_external_sqlite_readonly, persist_parsed_session, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
+/// The apps that keep conversations in this format, side by side in
+/// `~/.gemini`.
+const APPS: [&str; 4] = [
+    "antigravity",
+    "antigravity-cli",
+    "antigravity-ide",
+    "antigravity-backup",
+];
+
+/// Index every conversation of the Antigravity app and its command-line and
+/// IDE versions. `root` is the `brain` folder of the app.
 pub fn index_antigravity_dir(
     conn: &mut Connection,
     root: &Path,
@@ -21,74 +33,189 @@ pub fn index_antigravity_dir(
     if !root.exists() {
         return Ok(());
     }
-    for entry in WalkDir::new(root)
-        .max_depth(4)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if !path.is_file() || path.file_name().and_then(|s| s.to_str()) != Some("transcript.jsonl")
-        {
-            continue;
-        }
-        let is_logs = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            == Some("logs");
-        let is_system_generated = path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            == Some(".system_generated");
-        if !is_logs || !is_system_generated {
-            continue;
-        }
+    let home = root
+        .parent()
+        .filter(|_| root.ends_with("brain"))
+        .and_then(Path::parent);
+    let apps = home.map(app_folders).unwrap_or_default();
+    let mut usage = antigravity_usage::read_all(conn, &apps, &mut summary.errors)?;
+    let details = conversation_details(&apps);
 
-        let (needs, size, mtime) = match file_needs_indexing(conn, path) {
-            Ok(v) => v,
-            Err(_) => continue,
+    let brains = if apps.is_empty() {
+        vec![root.to_path_buf()]
+    } else {
+        apps.iter().map(|app| app.join("brain")).collect()
+    };
+    for brain in brains {
+        let Ok(folders) = std::fs::read_dir(&brain) else {
+            continue;
         };
-        if !needs {
+        let mut folders: Vec<PathBuf> = folders.filter_map(|e| Some(e.ok()?.path())).collect();
+        folders.sort();
+        for folder in folders {
+            let path = &folder
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if !path.is_file() {
+                continue;
+            }
+            let id = folder
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let conversation = usage.remove(&id);
+            let (changed, size, mtime) = match file_needs_indexing(conn, path) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if !changed && !usage_changed(conn, conversation.as_ref())? {
+                summary.files_skipped += 1;
+                continue;
+            }
+            let requests = conversation.as_ref().map(|c| &c.requests[..]);
+            if let Err(e) =
+                index_antigravity_file(conn, &id, path, requests, details.get(&id), summary)
+            {
+                summary.errors.push(format!("{}: {}", path.display(), e));
+                continue;
+            }
+            mark_file_indexed(conn, path, "antigravity", size, mtime)?;
+            mark_usage_indexed(conn, conversation.as_ref())?;
+            summary.files_scanned += 1;
+        }
+    }
+
+    // Conversations whose transcript was deleted, or never written.
+    for (id, conversation) in usage {
+        if conversation.requests.is_empty() || !usage_changed(conn, Some(&conversation))? {
             summary.files_skipped += 1;
             continue;
         }
-        if let Err(e) = index_antigravity_file(conn, root, path, summary) {
-            summary.errors.push(format!("{}: {}", path.display(), e));
+        let session_id = format!("antigravity:{id}");
+        let has_messages: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND event_type != 'usage')",
+            [&session_id],
+            |r| r.get(0),
+        )?;
+        if has_messages {
+            // Keep the messages that were indexed while the transcript existed.
             continue;
         }
-        mark_file_indexed(conn, path, "antigravity", size, mtime)?;
+        let mut session = ParsedSession::new(session_id, "antigravity");
+        session.file_path = Some(conversation.database.to_string_lossy().to_string());
+        let detail = details.get(&id);
+        session.title = detail
+            .and_then(|d| d.title.clone())
+            .or_else(|| Some(format!("Antigravity {id}")));
+        session.cwd = detail.and_then(|d| d.workspace.clone());
+        session.events = antigravity_usage::attach(Vec::new(), &conversation.requests);
+        persist_parsed_session(conn, session, summary)?;
+        mark_usage_indexed(conn, Some(&conversation))?;
         summary.files_scanned += 1;
     }
     Ok(())
 }
 
-fn conversation_id_for(root: &Path, path: &Path) -> String {
-    if let Ok(relative) = path.strip_prefix(root) {
-        if let Some(first) = relative.components().next() {
-            let value = first.as_os_str().to_string_lossy().to_string();
-            if !value.is_empty() {
-                return value;
-            }
+/// Data folders of all Antigravity apps, given `~/.gemini`. T3 Code runs the
+/// agent with folders of its own.
+fn app_folders(gemini: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = APPS.iter().map(|app| gemini.join(app)).collect();
+    let managed = [".t3", "userdata", "providers", "antigravity"]
+        .iter()
+        .fold(gemini.with_file_name(""), |path, name| path.join(name));
+    if let Ok(profiles) = std::fs::read_dir(managed) {
+        folders.extend(profiles.filter_map(|p| Some(p.ok()?.path().join("antigravity-acp"))));
+    }
+    folders.retain(|folder| folder.is_dir());
+    folders
+}
+
+fn usage_changed(conn: &Connection, conversation: Option<&Conversation>) -> Result<bool> {
+    let Some(c) = conversation else {
+        return Ok(false);
+    };
+    let count = c.requests.len() as i64;
+    fingerprint_changed(conn, &c.database.to_string_lossy(), count, c.digest())
+}
+
+fn mark_usage_indexed(conn: &Connection, conversation: Option<&Conversation>) -> Result<()> {
+    let Some(c) = conversation else {
+        return Ok(());
+    };
+    let count = c.requests.len() as i64;
+    let key = c.database.to_string_lossy();
+    mark_fingerprint_indexed(conn, &key, "antigravity", count, c.digest())
+}
+
+struct ConversationDetail {
+    title: Option<String>,
+    workspace: Option<String>,
+}
+
+/// Titles and workspaces from the apps' own conversation lists. Transcripts
+/// rarely name the workspace.
+fn conversation_details(apps: &[PathBuf]) -> HashMap<String, ConversationDetail> {
+    let mut details = HashMap::new();
+    for app in apps {
+        let path = app.join("conversation_summaries.db");
+        if !path.is_file() {
+            continue;
+        }
+        let read = || -> Result<Vec<(String, String, String, String)>> {
+            let db = open_external_sqlite_readonly(&path)?;
+            let mut stmt = db.prepare(
+                "SELECT conversation_id, title, preview, workspace_uris FROM conversation_summaries",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        // Optional information: an unknown layout only loses the titles.
+        for (id, title, preview, uris) in read().unwrap_or_default() {
+            let title = [title, preview]
+                .into_iter()
+                .find(|t| !t.trim().is_empty())
+                .map(|t| t.trim().chars().take(120).collect());
+            let workspace = serde_json::from_str::<Vec<String>>(&uris)
+                .unwrap_or_default()
+                .first()
+                .and_then(|uri| path_from_uri(uri));
+            details.insert(id, ConversationDetail { title, workspace });
         }
     }
-    path.parent()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+    details
+}
+
+/// `file:///c%3A/work/my%20app` to `c:/work/my app`.
+fn path_from_uri(uri: &str) -> Option<String> {
+    let encoded = uri.strip_prefix("file://")?.as_bytes();
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        let hex = encoded
+            .get(i + 1..i + 3)
+            .filter(|_| encoded[i] == b'%')
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        bytes.push(hex.unwrap_or(encoded[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    let drive = path.as_bytes().get(2) == Some(&b':');
+    let path = if drive { &path[1..] } else { &path };
+    (path.len() > 1).then(|| path.to_string())
 }
 
 fn index_antigravity_file(
     conn: &mut Connection,
-    root: &Path,
+    conversation_id: &str,
     path: &Path,
+    requests: Option<&[Request]>,
+    detail: Option<&ConversationDetail>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
-    let conversation_id = conversation_id_for(root, path);
     let session_id = format!("antigravity:{conversation_id}");
 
     let mut title: Option<String> = None;
@@ -303,14 +430,27 @@ fn index_antigravity_file(
         }
     }
 
+    // The conversation's database has the exact counts.
+    if let Some(requests) = requests {
+        events = antigravity_usage::attach(events, requests);
+        primary_model = requests.last().map(|r| r.model.clone()).or(primary_model);
+    } else {
+        for event in &mut events {
+            if let Some(model) = event.model.clone() {
+                antigravity_usage::set_model(event, &model);
+            }
+        }
+    }
     if events.is_empty() {
         return Ok(());
     }
 
     let mut session = ParsedSession::new(session_id, "antigravity");
     session.file_path = Some(path.to_string_lossy().to_string());
-    session.title = title.or_else(|| Some(format!("Antigravity {conversation_id}")));
-    session.cwd = cwd;
+    session.title = title
+        .or_else(|| detail.and_then(|d| d.title.clone()))
+        .or_else(|| Some(format!("Antigravity {conversation_id}")));
+    session.cwd = cwd.or_else(|| detail.and_then(|d| d.workspace.clone()));
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;
@@ -481,6 +621,17 @@ fn clean_user_request(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::adapters::test_support::{count, memory_db};
+
+    #[test]
+    fn reads_workspace_addresses() {
+        let path = |uri| path_from_uri(uri);
+        assert_eq!(
+            path("file:///c%3A/work/my%20app").as_deref(),
+            Some("c:/work/my app")
+        );
+        assert_eq!(path("file:///home/me/app").as_deref(), Some("/home/me/app"));
+        assert_eq!(path("vscode-remote://x"), None);
+    }
 
     #[test]
     fn parses_nested_workspace_and_pairs_multiple_pending_tool_results_fifo() {

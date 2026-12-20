@@ -26,6 +26,7 @@ struct Usage {
     cache_write: i64,
     turns: i64,
     cost: f64,
+    priced: bool,
 }
 
 /// Limit this connection to events at or after `since`. Switched-off sources
@@ -58,7 +59,8 @@ pub fn apply(conn: &Connection, since: &str) -> Result<()> {
             "SELECT e.session_id, COALESCE(e.model, s.primary_model, 'unknown'),
                     substr(e.timestamp, 1, 10), e.input_tokens, e.output_tokens,
                     e.cache_read_tokens, e.cache_write_tokens,
-                    CASE WHEN e.role = 'user' AND e.event_type = 'message' THEN e.content END
+                    CASE WHEN e.role = 'user' AND e.event_type = 'message' THEN e.content END,
+                    e.cache_write_1h_tokens, e.cost_usd
              FROM events e JOIN sessions s ON s.id = e.session_id",
         )?;
         let mut rows = stmt.query([])?;
@@ -75,31 +77,36 @@ pub fn apply(conn: &Connection, since: &str) -> Result<()> {
             }
             let raw: String = r.get(1)?;
             let model = crate::adapters::normalize_model_name(&raw).unwrap_or(raw);
-            let cost = crate::pricing::estimate_cost_usd(
-                &model, tokens[0], tokens[1], tokens[2], tokens[3],
-            )
-            .cost_usd
-            .unwrap_or(0.0);
+            let one_hour: i64 = r.get(8)?;
+            let cost = r.get::<_, Option<f64>>(9)?.or_else(|| {
+                crate::rates::table().cost(&crate::rates::Usage {
+                    model: &model,
+                    input: tokens[0],
+                    output: tokens[1],
+                    cache_read: tokens[2],
+                    cache_write: tokens[3],
+                    cache_write_1h: one_hour,
+                    ..Default::default()
+                })
+            });
             let total = usage.entry((session, model, r.get(2)?)).or_default();
             total.input += tokens[0];
             total.output += tokens[1];
             total.cache_read += tokens[2];
             total.cache_write += tokens[3];
             total.turns += 1;
-            total.cost += cost;
+            total.cost += cost.unwrap_or(0.0);
+            total.priced |= cost.is_some();
         }
     }
     {
         let mut insert = conn.prepare(
             "INSERT INTO temp.model_usage (id, session_id, model, day, input_tokens,
                 output_tokens, cache_read_tokens, cache_write_tokens, turns,
-                estimated_cost_usd, pricing_status, pricing_coverage)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1.0)",
+                estimated_cost_usd, pricing_status, pricing_coverage, cache_write_1h_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1.0, 0)",
         )?;
         for (n, ((session, model, day), u)) in usage.iter().enumerate() {
-            let priced = crate::pricing::estimate_cost_usd(model, 1, 1, 0, 0)
-                .cost_usd
-                .is_some();
             insert.execute(params![
                 n as i64 + 1,
                 session,
@@ -111,7 +118,7 @@ pub fn apply(conn: &Connection, since: &str) -> Result<()> {
                 u.cache_write,
                 u.turns,
                 u.cost,
-                if priced { "estimated" } else { "unknown_model" }
+                crate::pricing::usage_status(u.priced)
             ])?;
         }
     }

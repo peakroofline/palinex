@@ -2,11 +2,16 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+use crate::rates;
+
 pub const PRICING_SOURCE: &str = "palinex_static_list_price";
-pub const PRICING_VERSION: &str = "2026-12-20.1";
+pub const PRICING_VERSION: &str = "2026-12-20.2";
+/// Source of the prices for recorded usage. The table in this file prices
+/// Palinex's own benchmark runs before they start.
+pub const USAGE_PRICING_SOURCE: &str = "litellm_list_price";
 /// Calendar date of the per-version list-price table below.
 #[allow(dead_code)]
-pub const PRICE_TABLE_DATE: &str = "2026-12-19";
+pub const PRICE_TABLE_DATE: &str = "2026-12-20";
 
 /// Provider/vendor prefixes (OpenRouter, Fireworks accounts, etc.) stripped
 /// before matching so prefixed IDs price identically to bare model IDs.
@@ -111,6 +116,40 @@ fn free_tier_estimate() -> PriceEstimate {
     }
 }
 
+/// Price recorded usage from the LiteLLM list (see `rates`). Callers pass one
+/// request at a time where they can, because long prompts cost more.
+pub fn estimate_usage(usage: &rates::Usage) -> PriceEstimate {
+    let cost_usd = rates::table().cost(usage);
+    PriceEstimate {
+        cost_usd,
+        pricing_source: usage_price_source(usage.reported_cost),
+        pricing_version: usage_pricing_version(),
+        pricing_status: usage_status(cost_usd.is_some()),
+        pricing_coverage: if cost_usd.is_some() { 1.0 } else { 0.0 },
+        matched_rule: "litellm",
+    }
+}
+
+pub fn usage_pricing_version() -> &'static str {
+    rates::table().version()
+}
+
+pub fn usage_status(priced: bool) -> &'static str {
+    if priced {
+        "estimated"
+    } else {
+        "unknown_model"
+    }
+}
+
+fn usage_price_source(reported: Option<f64>) -> &'static str {
+    if reported.is_some() {
+        "agent_reported"
+    } else {
+        USAGE_PRICING_SOURCE
+    }
+}
+
 /// Estimate API-equivalent list-price cost from recorded token counts.
 /// Unknown or placeholder model labels return `cost_usd = None` instead of an
 /// arbitrary fallback price. Raw token counts are never modified.
@@ -182,43 +221,51 @@ pub fn estimate_cost_usd(
         };
     }
 
-    // Claude per-version list prices (USD per 1M tokens), PRICE_TABLE_DATE.
-    if m.contains("fable") {
-        return priced(6.0, 30.0, 0.60, "claude_fable");
+    // Claude list prices, USD per 1M tokens: input, output, cache read.
+    let has = |versions: &[&str]| {
+        versions.iter().any(|v| {
+            m.contains(v) || m.contains(&v.replace('-', ".")) || m.contains(&v.replace('-', " "))
+        })
+    };
+    if m.contains("fable") || m.contains("mythos") {
+        return if has(&["5-2"]) {
+            priced(8.0, 40.0, 0.20, "claude_fable_5_2")
+        } else if has(&["5-1"]) {
+            priced(10.0, 50.0, 0.25, "claude_fable_5_1")
+        } else {
+            priced(10.0, 50.0, 1.0, "claude_fable_5")
+        };
     }
     if m.contains("opus") {
-        if m.contains("opus-5-5") || m.contains("opus-5.5") || m.contains("opus 5.5") {
-            return priced(4.0, 20.0, 0.40, "claude_opus_5_5");
-        }
-        if m.contains("opus-5")
+        return if has(&["5-5"]) {
+            priced(4.0, 20.0, 0.20, "claude_opus_5_5")
+        } else if m.contains("opus-5")
             || m.contains("opus 5")
-            || m.contains("opus-4-9")
-            || m.contains("opus-4.9")
-            || m.contains("opus-4-8")
-            || m.contains("opus-4.8")
-            || m.contains("opus-4-7")
-            || m.contains("opus-4.7")
-            || m.contains("opus-4-6")
-            || m.contains("opus-4.6")
-            || m.contains("opus-4-5")
-            || m.contains("opus-4.5")
+            || has(&["4-5", "4-6", "4-7", "4-8", "4-9"])
         {
-            return priced(5.0, 25.0, 0.50, "claude_opus_5");
-        }
-        return priced(15.0, 75.0, 1.50, "claude_opus_legacy");
+            priced(5.0, 25.0, 0.50, "claude_opus_5")
+        } else {
+            priced(15.0, 75.0, 1.50, "claude_opus_legacy")
+        };
     }
     if m.contains("sonnet") {
-        return priced(3.0, 15.0, 0.30, "claude_sonnet");
+        return if has(&["5-5"]) {
+            priced(2.0, 10.0, 0.10, "claude_sonnet_5_5")
+        } else if m.contains("sonnet-5") || m.contains("sonnet 5") {
+            priced(2.0, 10.0, 0.20, "claude_sonnet_5")
+        } else {
+            priced(3.0, 15.0, 0.30, "claude_sonnet_4")
+        };
     }
     if m.contains("haiku") {
-        if m.contains("haiku-5")
-            || m.contains("haiku 5")
-            || m.contains("haiku-4-5")
-            || m.contains("haiku-4.5")
-        {
-            return priced(1.0, 5.0, 0.10, "claude_haiku_5");
-        }
-        return priced(0.8, 4.0, 0.08, "claude_haiku_legacy");
+        return if has(&["5-5"]) {
+            // Rate for prompts up to 100K tokens; longer prompts cost more.
+            priced(0.10, 0.50, 0.01, "claude_haiku_5_5")
+        } else if has(&["4-5"]) {
+            priced(1.0, 5.0, 0.10, "claude_haiku_4_5")
+        } else {
+            priced(0.8, 4.0, 0.08, "claude_haiku_legacy")
+        };
     }
     if m.contains("glm") {
         if m.contains("flash") {
@@ -270,26 +317,90 @@ pub struct PricingRecomputeSummary {
     pub difference_usd: f64,
 }
 
-pub fn recompute_pricing(conn: &mut Connection) -> Result<PricingRecomputeSummary> {
-    type UsageRow = (i64, String, String, i64, i64, i64, i64, f64);
-    let rows: Vec<UsageRow> = {
+/// Cost and token counts of the requests behind one `model_usage` row.
+#[derive(Default)]
+struct EventUsage {
+    tokens: [i64; 4],
+    cost: f64,
+    priced: bool,
+}
+
+type UsageKey = (String, String, String);
+
+/// Price every recorded request again and add the results up per session,
+/// model and day.
+fn reprice_events(conn: &Connection) -> Result<std::collections::HashMap<UsageKey, EventUsage>> {
+    let mut totals: std::collections::HashMap<UsageKey, EventUsage> = Default::default();
+    let mut changed = Vec::new();
+    {
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, model, input_tokens, output_tokens,
-                    cache_read_tokens, cache_write_tokens, estimated_cost_usd
+            "SELECT e.id, e.session_id, COALESCE(e.model, s.primary_model, 'unknown'),
+                    COALESCE(substr(e.timestamp, 1, 10), substr(s.started_at, 1, 10), ''),
+                    e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens,
+                    e.cache_write_1h_tokens, e.rate_model, e.speed, e.reported_cost_usd, e.cost_usd
+             FROM events e JOIN sessions s ON s.id = e.session_id
+             WHERE (e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens) > 0",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let model: String = r.get(2)?;
+            let tokens: [i64; 4] = [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
+            let (rate_model, speed): (Option<String>, Option<String>) = (r.get(9)?, r.get(10)?);
+            let cost = rates::table().cost(&rates::Usage {
+                model: &model,
+                rate_model: rate_model.as_deref(),
+                input: tokens[0],
+                output: tokens[1],
+                cache_read: tokens[2],
+                cache_write: tokens[3],
+                cache_write_1h: r.get(8)?,
+                speed: speed.as_deref(),
+                reported_cost: r.get(11)?,
+            });
+            if cost != r.get::<_, Option<f64>>(12)? {
+                changed.push((r.get::<_, i64>(0)?, cost));
+            }
+            let total = totals.entry((r.get(1)?, model, r.get(3)?)).or_default();
+            for (sum, value) in total.tokens.iter_mut().zip(tokens) {
+                *sum += value;
+            }
+            total.cost += cost.unwrap_or(0.0);
+            total.priced |= cost.is_some();
+        }
+    }
+    let mut update = conn.prepare("UPDATE events SET cost_usd = ?2 WHERE id = ?1")?;
+    for (id, cost) in changed {
+        update.execute(params![id, cost])?;
+    }
+    Ok(totals)
+}
+
+pub fn recompute_pricing(conn: &mut Connection) -> Result<PricingRecomputeSummary> {
+    struct UsageRow {
+        id: i64,
+        key: UsageKey,
+        tokens: [i64; 4],
+        cache_write_1h: i64,
+        existing: f64,
+    }
+    let tx = conn.transaction()?;
+    let from_events = reprice_events(&tx)?;
+    let rows: Vec<UsageRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, session_id, model, day, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                    estimated_cost_usd
              FROM model_usage",
         )?;
         let collected = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
+                Ok(UsageRow {
+                    id: r.get(0)?,
+                    key: (r.get(1)?, r.get(2)?, r.get(3)?),
+                    tokens: [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?],
+                    cache_write_1h: r.get(8)?,
+                    existing: r.get(9)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         collected
@@ -304,19 +415,34 @@ pub fn recompute_pricing(conn: &mut Connection) -> Result<PricingRecomputeSummar
         corrected_total_cost_usd: 0.0,
         difference_usd: 0.0,
     };
-    let tx = conn.transaction()?;
-    for (id, _sid, model, in_tok, out_tok, cache_r, cache_w, existing) in rows {
-        let estimate = estimate_cost_usd(&model, in_tok, out_tok, cache_r, cache_w);
-        let corrected = estimate.cost_usd.unwrap_or(0.0);
-        summary.existing_total_cost_usd += existing;
+    for row in rows {
+        // The sum over requests is exact. A row without matching requests is
+        // priced as a whole.
+        let (corrected, priced) = match from_events.get(&row.key) {
+            Some(events) if events.tokens == row.tokens => (events.cost, events.priced),
+            // Nothing to price.
+            _ if row.tokens == [0; 4] => (0.0, true),
+            _ => {
+                let cost = rates::table().cost(&rates::Usage {
+                    model: &row.key.1,
+                    input: row.tokens[0],
+                    output: row.tokens[1],
+                    cache_read: row.tokens[2],
+                    cache_write: row.tokens[3],
+                    cache_write_1h: row.cache_write_1h,
+                    ..Default::default()
+                });
+                (cost.unwrap_or(0.0), cost.is_some())
+            }
+        };
+        summary.existing_total_cost_usd += row.existing;
         summary.corrected_total_cost_usd += corrected;
-        if estimate.cost_usd.is_some() {
+        if priced {
             summary.priced_rows += 1;
         } else {
             summary.unknown_model_rows += 1;
         }
-        let changed = (existing - corrected).abs() > 1e-12;
-        if changed {
+        if (row.existing - corrected).abs() > 1e-12 {
             summary.rows_updated += 1;
         }
         tx.execute(
@@ -326,11 +452,11 @@ pub fn recompute_pricing(conn: &mut Connection) -> Result<PricingRecomputeSummar
              WHERE id = ?6",
             params![
                 corrected,
-                estimate.pricing_source,
-                estimate.pricing_version,
-                estimate.pricing_status,
-                estimate.pricing_coverage,
-                id
+                USAGE_PRICING_SOURCE,
+                usage_pricing_version(),
+                usage_status(priced),
+                if priced { 1.0 } else { 0.0 },
+                row.id
             ],
         )?;
     }
@@ -370,7 +496,7 @@ pub fn refresh_stale_pricing(conn: &mut Connection) -> Result<Option<PricingReco
     let stale: i64 = conn.query_row(
         "SELECT COUNT(*) FROM model_usage
          WHERE pricing_status IS NULL OR pricing_version IS NULL OR pricing_version != ?1",
-        params![PRICING_VERSION],
+        params![usage_pricing_version()],
         |r| r.get(0),
     )?;
     if stale == 0 {
@@ -418,12 +544,13 @@ pub fn get_pricing_reconciliation(conn: &Connection) -> Result<PricingReconcilia
     let mut stmt = conn.prepare(
         "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
                 COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-                COALESCE(SUM(estimated_cost_usd),0.0)
+                COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(cache_write_1h_tokens),0),
+                COALESCE(SUM(pricing_version = ?1),0), MAX(pricing_status = 'estimated')
          FROM model_usage
          GROUP BY model
          ORDER BY COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens),0) DESC, model ASC",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([usage_pricing_version()])?;
     let mut models = Vec::new();
     let mut totals = (
         0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0.0f64, 0.0f64, 0i64,
@@ -436,7 +563,21 @@ pub fn get_pricing_reconciliation(conn: &Connection) -> Result<PricingReconcilia
         let cache_r: i64 = r.get(4)?;
         let cache_w: i64 = r.get(5)?;
         let existing: f64 = r.get(6)?;
-        let estimate = estimate_cost_usd(&model, in_tok, out_tok, cache_r, cache_w);
+        let mut estimate = estimate_usage(&rates::Usage {
+            model: &model,
+            input: in_tok,
+            output: out_tok,
+            cache_read: cache_r,
+            cache_write: cache_w,
+            cache_write_1h: r.get(7)?,
+            ..Default::default()
+        });
+        if r.get::<_, i64>(8)? == count {
+            // Already at current prices, request by request.
+            let priced = r.get::<_, Option<i64>>(9)? == Some(1);
+            estimate.cost_usd = priced.then_some(existing);
+            estimate.pricing_status = usage_status(priced);
+        }
         let corrected = estimate.cost_usd.unwrap_or(0.0);
         let tokens_total = in_tok + out_tok + cache_r + cache_w;
         if estimate.cost_usd.is_some() {
@@ -475,8 +616,8 @@ pub fn get_pricing_reconciliation(conn: &Connection) -> Result<PricingReconcilia
         1.0
     };
     Ok(PricingReconciliation {
-        pricing_source: PRICING_SOURCE.to_string(),
-        pricing_version: PRICING_VERSION.to_string(),
+        pricing_source: USAGE_PRICING_SOURCE.to_string(),
+        pricing_version: usage_pricing_version().to_string(),
         rows_scanned: totals.0,
         priced_rows: totals.1,
         unknown_model_rows: totals.2,
@@ -496,11 +637,28 @@ pub fn get_pricing_reconciliation(conn: &Connection) -> Result<PricingReconcilia
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Token counts and cost that Claude Code itself recorded for a session.
+    #[test]
+    fn matches_a_cost_recorded_by_claude_code() {
+        let cost = estimate_usage(&rates::Usage {
+            model: "claude-opus-5-5",
+            input: 534,
+            output: 61_028,
+            cache_read: 1_678_352,
+            cache_write: 172_986,
+            cache_write_1h: 172_986,
+            ..Default::default()
+        })
+        .cost_usd
+        .unwrap();
+        assert!((cost - 2.942_254_4).abs() < 1e-3, "{cost}");
+    }
     use crate::adapters::test_support::memory_db;
 
     #[test]
     fn per_version_price_table_matches_dated_list_prices() {
-        assert_eq!(PRICE_TABLE_DATE, "2026-12-19");
+        assert_eq!(PRICE_TABLE_DATE, "2026-12-20");
 
         // claude-opus-5-5: $4 input / $20 output per 1M.
         let opus55 = estimate_cost_usd("claude-opus-5-5", 1_000_000, 1_000_000, 0, 0);
@@ -533,16 +691,16 @@ mod tests {
 
         // Other per-version rules from the dated table.
         let fable = estimate_cost_usd("claude-fable-5.2", 1_000_000, 1_000_000, 0, 0);
-        assert_eq!(fable.matched_rule, "claude_fable");
-        assert!((fable.cost_usd.unwrap() - 36.0).abs() < 1e-9);
+        assert_eq!(fable.matched_rule, "claude_fable_5_2");
+        assert!((fable.cost_usd.unwrap() - 48.0).abs() < 1e-9);
         let haiku5 = estimate_cost_usd("claude-haiku-5.5", 1_000_000, 1_000_000, 0, 0);
-        assert_eq!(haiku5.matched_rule, "claude_haiku_5");
+        assert_eq!(haiku5.matched_rule, "claude_haiku_5_5");
         let legacy_haiku = estimate_cost_usd("claude-3-haiku", 1_000_000, 1_000_000, 0, 0);
         assert_eq!(legacy_haiku.matched_rule, "claude_haiku_legacy");
         let legacy_opus = estimate_cost_usd("claude-opus-4-1", 1_000_000, 1_000_000, 0, 0);
         assert_eq!(legacy_opus.matched_rule, "claude_opus_legacy");
         let sonnet = estimate_cost_usd("claude-sonnet-5-5", 1_000_000, 1_000_000, 0, 0);
-        assert_eq!(sonnet.matched_rule, "claude_sonnet");
+        assert_eq!(sonnet.matched_rule, "claude_sonnet_5_5");
         let kimi = estimate_cost_usd("kimi-k3", 1_000_000, 1_000_000, 0, 0);
         assert_eq!(kimi.matched_rule, "kimi");
         assert!((kimi.cost_usd.unwrap() - 3.1).abs() < 1e-9);

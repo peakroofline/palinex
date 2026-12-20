@@ -7,7 +7,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::analytics::model_family;
 use crate::date_range::DateRange;
 use crate::discovery::display_name_for;
-use crate::pricing;
 
 pub const RETURNING_GAP_DAYS: i64 = 60;
 
@@ -463,9 +462,7 @@ pub fn get_evolution(
                     // The sessions path pre-maps models to families in SQL;
                     // the model_usage path passes raw model names. Accept both.
                     let fam = match model_key {
-                        "claude" | "gemini" | "openai" | "deepseek" | "open" | "other" => {
-                            model_key
-                        }
+                        "claude" | "gemini" | "openai" | "deepseek" | "open" | "other" => model_key,
                         other => model_family(other),
                     };
                     (fam.to_string(), family_display_name(fam).to_string())
@@ -532,7 +529,7 @@ pub fn get_evolution(
                    WHEN mm.c > 1 THEN 'Multiple models' \
                    ELSE COALESCE(NULLIF(s.primary_model, ''), 'unknown') \
                  END"
-                    .to_string(),
+                .to_string(),
                 "SELECT session_id, COUNT(DISTINCT model) AS c, MIN(model) AS single_model \
                  FROM model_usage WHERE model != '<synthetic>' GROUP BY session_id"
                     .to_string(),
@@ -618,14 +615,16 @@ pub fn get_evolution(
                           COALESCE(SUM(e.input_tokens), 0),
                           COALESCE(SUM(e.output_tokens), 0),
                           COALESCE(SUM(e.cache_read_tokens), 0),
-                          COALESCE(SUM(e.cache_write_tokens), 0)
+                          COALESCE(SUM(e.cache_write_tokens), 0),
+                          COALESCE(SUM(e.cache_write_1h_tokens), 0),
+                          SUM(e.cost_usd)
                    FROM events e
                    LEFT JOIN sessions s ON s.id = e.session_id
                    WHERE e.timestamp IS NOT NULL AND e.timestamp >= '2020-01-01'
                      AND (e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens) > 0
                      AND (?1 IS NULL OR substr(e.timestamp,1,10) >= ?1)
                      AND (?2 IS NULL OR substr(e.timestamp,1,10) <= ?2)
-                   GROUP BY raw_bucket, model, source_name, pid";
+                   GROUP BY raw_bucket, model, source_name, pid, e.cost_usd IS NULL";
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(params![range.from, range.to])?;
         while let Some(row) = rows.next()? {
@@ -643,9 +642,20 @@ pub fn get_evolution(
             let cache_w: i64 = row.get(7)?;
             let tokens = in_tok + out_tok;
             let cached = cache_r + cache_w;
-            let cost = pricing::estimate_cost_usd(&model, in_tok, out_tok, cache_r, cache_w)
-                .cost_usd
-                .unwrap_or(0.0);
+            let cost = match row.get::<_, Option<f64>>(9)? {
+                Some(cost) => cost,
+                None => crate::rates::table()
+                    .cost(&crate::rates::Usage {
+                        model: &model,
+                        input: in_tok,
+                        output: out_tok,
+                        cache_read: cache_r,
+                        cache_write: cache_w,
+                        cache_write_1h: row.get(8)?,
+                        ..Default::default()
+                    })
+                    .unwrap_or(0.0),
+            };
             let Some(bkey) = bucket_key(&raw, &granularity) else {
                 continue;
             };
@@ -847,12 +857,12 @@ fn build_source_history(
             "SELECT COALESCE(s.source_name, 'unknown'),
                     COALESCE(SUM(CASE WHEN (?1 IS NULL OR mu.day >= ?1)
                                        AND (?2 IS NULL OR mu.day <= ?2)
-                                      THEN mu.input_tokens + mu.output_tokens ELSE 0 END), 0),
+                                      THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN (?1 IS NULL OR mu.day >= ?1)
                                        AND (?2 IS NULL OR mu.day <= ?2)
                                       THEN mu.estimated_cost_usd ELSE 0 END), 0.0),
                     COALESCE(SUM(CASE WHEN mu.day >= ?3 AND mu.day <= ?4
-                                      THEN mu.input_tokens + mu.output_tokens ELSE 0 END), 0)
+                                      THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens ELSE 0 END), 0)
              FROM model_usage mu
              LEFT JOIN sessions s ON s.id = mu.session_id
              WHERE mu.day != '1970-01-01' AND mu.model != '<synthetic>'
@@ -918,7 +928,7 @@ fn build_model_history(conn: &Connection, range: &DateRange) -> Result<Vec<Model
         let mut stmt = conn.prepare(
             "SELECT model, substr(day,1,7) AS month,
                     COUNT(DISTINCT session_id),
-                    COALESCE(SUM(input_tokens + output_tokens), 0),
+                    COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
                     COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM model_usage
              WHERE day != '1970-01-01' AND model != '<synthetic>'
@@ -952,7 +962,7 @@ fn build_model_history(conn: &Connection, range: &DateRange) -> Result<Vec<Model
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(output_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(input_tokens + output_tokens), 0),
+                COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
                 COALESCE(SUM(estimated_cost_usd), 0.0)
          FROM model_usage
          WHERE day != '1970-01-01' AND model != '<synthetic>'
@@ -1113,7 +1123,7 @@ fn build_project_lifecycle(
     {
         let mut stmt = conn.prepare(
             "SELECT s.project_id, mu.model,
-                    COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0),
+                    COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens), 0),
                     COALESCE(SUM(mu.estimated_cost_usd), 0.0)
              FROM model_usage mu
              JOIN sessions s ON s.id = mu.session_id

@@ -6287,13 +6287,13 @@ mod tests {
 
     #[test]
     fn local_redactor_keeps_repo_paths_readable_and_redacts_secrets() {
-        let mut redactor = LocalRedactor::new("C:\\Users\\Admin\\repo");
-        let input = "Edited C:\\Users\\Admin\\repo\\src\\lib.rs and C:/Users/Admin/repo/tests/a.rs with key sk-1234567890abcdefghij, contact dev@example.com and token=supersecret123";
+        let mut redactor = LocalRedactor::new("C:\\Users\\Alice\\repo");
+        let input = "Edited C:\\Users\\Alice\\repo\\src\\lib.rs and C:/Users/Alice/repo/tests/a.rs with key sk-1234567890abcdefghij, contact dev@example.com and token=supersecret123";
         let out = redactor.redact(input);
         assert!(out.contains("src/lib.rs"));
         assert!(out.contains("tests/a.rs"));
-        assert!(!out.contains("Users\\Admin"));
-        assert!(!out.contains("Users/Admin"));
+        assert!(!out.contains("Users\\Alice"));
+        assert!(!out.contains("Users/Alice"));
         assert!(!out.contains("[REDACTED_PATH"));
         assert!(!out.contains("sk-1234567890abcdefghij"));
         assert!(!out.contains("dev@example.com"));

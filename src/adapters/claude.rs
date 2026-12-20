@@ -42,7 +42,7 @@ pub fn index_claude_dir(
     Ok(())
 }
 
-fn is_claude_subagent_path(path: &Path) -> bool {
+pub(super) fn is_claude_subagent_path(path: &Path) -> bool {
     let in_subagents_dir = path.components().any(|c| {
         c.as_os_str()
             .to_str()
@@ -58,6 +58,9 @@ struct UsageAggregate {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
+    cache_write_1h_tokens: i64,
+    fast: bool,
+    reported_cost_usd: Option<f64>,
     model: Option<String>,
     timestamp: Option<String>,
 }
@@ -159,6 +162,10 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             .and_then(|u| u.get("cache_creation_input_tokens"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        let cache_w_1h = usage
+            .and_then(|u| u.pointer("/cache_creation/ephemeral_1h_input_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
 
         // Claude Code writes one JSONL line per content block and repeats the
         // same `usage` object on every line of a response. Deduplicate usage
@@ -191,6 +198,9 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                     output_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    fast: false,
+                    reported_cost_usd: None,
                     model: None,
                     timestamp: None,
                 });
@@ -209,6 +219,12 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             agg.output_tokens = agg.output_tokens.max(out_tok);
             agg.cache_read_tokens = agg.cache_read_tokens.max(cache_r);
             agg.cache_write_tokens = agg.cache_write_tokens.max(cache_w);
+            agg.cache_write_1h_tokens = agg.cache_write_1h_tokens.max(cache_w_1h);
+            agg.fast |= usage.and_then(|u| u.get("speed")).and_then(Value::as_str) == Some("fast");
+            agg.reported_cost_usd = val
+                .get("costUSD")
+                .and_then(Value::as_f64)
+                .or(agg.reported_cost_usd);
             if improved || agg.model.is_none() {
                 if model.is_some() {
                     agg.model = model.clone();
@@ -365,6 +381,9 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         ev.output_tokens = agg.output_tokens;
         ev.cache_read_tokens = agg.cache_read_tokens;
         ev.cache_write_tokens = agg.cache_write_tokens;
+        ev.cache_write_1h_tokens = agg.cache_write_1h_tokens;
+        ev.speed = agg.fast.then(|| "fast".to_string());
+        ev.reported_cost_usd = agg.reported_cost_usd;
         if agg.model.is_some() {
             ev.model = agg.model.clone();
         }
@@ -407,7 +426,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
 
 /// Record this session as the owner of each response that has no owner yet.
 /// Returns, per response, whether a different session already owns it.
-fn claim_responses(
+pub(super) fn claim_responses(
     conn: &mut Connection,
     session_id: &str,
     response_keys: &[Option<&str>],

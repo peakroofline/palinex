@@ -1,12 +1,14 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
+    codex_usage::{self, Request},
     file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent, ParsedSession,
     ScanSummary,
 };
@@ -16,13 +18,25 @@ pub fn index_codex_dir(
     root: &Path,
     summary: &mut ScanSummary,
 ) -> Result<()> {
-    for entry in WalkDir::new(root)
-        .max_depth(5)
-        .into_iter()
+    // Codex moves old sessions to a folder next to the current ones, and
+    // compresses logs it no longer writes to.
+    let archive = root
+        .parent()
+        .filter(|_| root.ends_with("sessions"))
+        .map(|home| home.join("archived_sessions"))
+        .filter(|archive| archive.is_dir());
+    let mut seen = HashSet::new();
+    for entry in std::iter::once(root.to_path_buf())
+        .chain(archive)
+        .flat_map(|folder| WalkDir::new(folder).max_depth(5).sort_by_file_name())
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        let Some(name) = session_name(path).filter(|_| path.is_file()) else {
+            continue;
+        };
+        // While a log is moved or compressed, both copies exist.
+        if !seen.insert(name) {
             continue;
         }
 
@@ -46,14 +60,44 @@ pub fn index_codex_dir(
     Ok(())
 }
 
+/// File name without `.jsonl` or `.jsonl.zst`; `None` for other files.
+fn session_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    name.strip_suffix(".jsonl").map(str::to_string)
+}
+
+/// Put a request on the reply it produced: the newest assistant event since
+/// the previous request. Without one, it gets a hidden `usage` event.
+fn attach_usage(events: &mut Vec<ParsedEvent>, seq: i64, timestamp: &str, request: Request) {
+    let reply = events
+        .iter()
+        .rposition(|e| e.role == "assistant" || e.role == "user" || e.has_tokens())
+        .filter(|i| events[*i].role == "assistant" && !events[*i].has_tokens());
+    let index = reply.unwrap_or_else(|| {
+        let mut event = ParsedEvent::new(seq, "assistant", "usage", "");
+        event.timestamp = Some(timestamp.to_string());
+        events.push(event);
+        events.len() - 1
+    });
+    let event = &mut events[index];
+    event.input_tokens = request.input;
+    event.output_tokens = request.output;
+    event.cache_read_tokens = request.cache_read;
+    event.cache_write_tokens = request.cache_write;
+    event.model = Some(request.model);
+    event.speed = request.speed.map(str::to_string);
+}
+
 fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) -> Result<()> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "zst") {
+        Box::new(BufReader::new(zstd::Decoder::new(file)?))
+    } else {
+        Box::new(BufReader::new(file))
+    };
 
-    let file_stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let file_stem = session_name(path).unwrap_or_else(|| "unknown".to_string());
 
     let session_id = format!("codex:{file_stem}");
     let mut title: Option<String> = None;
@@ -62,7 +106,7 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
     let mut ended_at: Option<String> = None;
     let mut primary_model: Option<String> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
-    let mut cumulative_tokens = (0i64, 0i64, 0i64);
+    let mut usage = codex_usage::Reader::default();
 
     for (idx, line_res) in reader.lines().enumerate() {
         let Ok(line) = line_res else { continue };
@@ -85,6 +129,11 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
             ended_at = Some(t.clone());
         }
 
+        for request in usage.read(&val) {
+            let time = ts.as_deref().unwrap_or_default();
+            attach_usage(&mut events, (idx + 1) as i64, time, request);
+        }
+
         let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = val.get("payload").unwrap_or(&val);
 
@@ -97,58 +146,6 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
             if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
                 if !m.trim().is_empty() {
                     primary_model = Some(m.to_string());
-                }
-            }
-            continue;
-        }
-
-        if rec_type == "event_msg" {
-            let ptype = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if ptype == "token_count" {
-                let info = payload.get("info");
-                let last = info.and_then(|i| i.get("last_token_usage"));
-                let total = info.and_then(|i| i.get("total_token_usage"));
-                let token_field = |u: Option<&Value>, keys: &[&str]| -> i64 {
-                    keys.iter()
-                        .find_map(|k| u.and_then(|v| v.get(*k)).and_then(|v| v.as_i64()))
-                        .unwrap_or(0)
-                };
-                let mut in_tok = token_field(last, &["input_tokens"]);
-                let mut out_tok = token_field(last, &["output_tokens"]);
-                let mut cache_r = token_field(last, &["cached_input_tokens"]);
-                if let Some(total) = total {
-                    let t_in = token_field(Some(total), &["input_tokens"]);
-                    let t_out = token_field(Some(total), &["output_tokens"]);
-                    let t_cr = token_field(Some(total), &["cached_input_tokens"]);
-                    if last.is_none() {
-                        // Cumulative-only counters: use positive deltas only.
-                        in_tok = (t_in - cumulative_tokens.0).max(0);
-                        out_tok = (t_out - cumulative_tokens.1).max(0);
-                        cache_r = (t_cr - cumulative_tokens.2).max(0);
-                    }
-                    cumulative_tokens = (t_in, t_out, t_cr);
-                } else if last.is_some() {
-                    cumulative_tokens.0 += in_tok;
-                    cumulative_tokens.1 += out_tok;
-                    cumulative_tokens.2 += cache_r;
-                }
-                if in_tok > 0 || out_tok > 0 || cache_r > 0 {
-                    if let Some(last) = events.last_mut() {
-                        last.input_tokens += in_tok;
-                        last.output_tokens += out_tok;
-                        last.cache_read_tokens += cache_r;
-                        if last.model.is_none() {
-                            last.model = primary_model.clone();
-                        }
-                    } else {
-                        let mut ev = ParsedEvent::new((idx + 1) as i64, "system", "meta", "");
-                        ev.timestamp = ts.clone();
-                        ev.model = primary_model.clone();
-                        ev.input_tokens = in_tok;
-                        ev.output_tokens = out_tok;
-                        ev.cache_read_tokens = cache_r;
-                        events.push(ev);
-                    }
                 }
             }
             continue;
@@ -342,7 +339,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(input, 150);
+        assert_eq!(input, 135); // without the cached part
         assert_eq!(output, 30);
         assert_eq!(cache_r, 15);
         assert_eq!(errors, 1);
@@ -395,7 +392,7 @@ mod tests {
         assert_eq!(corrections, 1);
         assert_eq!(errors, 1);
         assert_eq!(tools, 1);
-        assert_eq!(tokens, 200);
+        assert_eq!(tokens, 180); // without the cached part
 
         let tool_error: i64 = conn
             .query_row(

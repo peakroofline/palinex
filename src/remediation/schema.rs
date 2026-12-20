@@ -154,7 +154,7 @@ pub struct ConfigSuggestion {
 }
 
 /// Palinex config source names from `config.example.toml` / `src/config.rs`.
-pub const KNOWN_PALINEX_SOURCES: [&str; 10] = [
+pub const KNOWN_PALINEX_SOURCES: [&str; 11] = [
     "deepseek_dsh",
     "hermes",
     "cursor",
@@ -165,6 +165,7 @@ pub const KNOWN_PALINEX_SOURCES: [&str; 10] = [
     "antigravity",
     "pi",
     "copilot_cli",
+    "mistral_vibe",
 ];
 
 /// Only Palinex-owned config keys are accepted. Third-party schemas are never
