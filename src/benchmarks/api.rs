@@ -26,6 +26,7 @@ use super::builder::{
     validate_benchmark_tasks_with_options, ExportFormat,
 };
 use super::grounded::{audit_benchmark, list_audits, AuditRequest, BenchmarkTaskAudit};
+use super::harness;
 use super::leaderboard::{get_leaderboard_with_mode, LeaderboardResponse};
 use super::model_advisor::{compute_advisor, sync_aa_api_v2, ModelAdvisorResponse};
 use super::python_exec::{
@@ -86,6 +87,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(api_harness_attribution),
         )
         .route("/api/arena/providers", get(api_arena_providers))
+        .route("/api/arena/harnesses", get(api_arena_harnesses))
         .route("/api/arena/runs", get(api_list_runs).post(api_start_run))
         .route("/api/arena/runs/{id}", get(api_get_run))
         .route("/api/arena/runs/{id}/cancel", post(api_cancel_run))
@@ -1475,10 +1477,32 @@ async fn api_arena_providers(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+/// Coding agents on this computer. Some take seconds to list their models, so
+/// this is not part of the providers.
+async fn api_arena_harnesses(State(state): State<Arc<AppState>>) -> Response {
+    let used = harness::used_by_all(&state.db.conn.lock().unwrap());
+    match tokio::task::spawn_blocking(move || harness::installed(&used)).await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// A coding agent writes files and starts programs, so it needs permission.
+fn agents_allowed(models: &[String], allow_local_exec: bool) -> Result<(), String> {
+    let agent = models.iter().any(|m| harness::Harness::parse(m).is_some());
+    if agent && !allow_local_exec {
+        return Err("coding agents run programs on this computer; allow this first".to_string());
+    }
+    Ok(())
+}
+
 async fn api_start_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartArenaRequest>,
 ) -> Response {
+    if let Err(e) = agents_allowed(&req.models, req.allow_local_exec) {
+        return err_response(StatusCode::BAD_REQUEST, e);
+    }
     let hybrid = build_hybrid_arena_provider(&state);
     if let Err(e) = validate_arena_models(&hybrid, &req.models) {
         return err_response(StatusCode::BAD_REQUEST, e);
@@ -1528,6 +1552,9 @@ async fn api_start_ab_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartContextAbRequest>,
 ) -> Response {
+    if let Err(e) = agents_allowed(&req.models, req.allow_local_exec) {
+        return err_response(StatusCode::BAD_REQUEST, e);
+    }
     let hybrid = build_hybrid_arena_provider(&state);
     if let Err(e) = validate_arena_models(&hybrid, &req.models) {
         return err_response(StatusCode::BAD_REQUEST, e);

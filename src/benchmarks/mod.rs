@@ -5,6 +5,7 @@
 //! - `verifiers`: deterministic Rust verifiers + task validation gate.
 //! - `builder`: CRUD, NL/session generation, import/export.
 //! - `runner`: concurrent multi-model arena runner + mock provider.
+//! - `harness`: tasks run by a coding agent on this computer.
 //! - `leaderboard`: aggregation, workload-weighted pass rate, recommendations.
 //! - `api`: Axum sub-router (`routes()`).
 
@@ -16,6 +17,7 @@ pub mod api;
 pub mod attribution;
 pub mod builder;
 pub mod grounded;
+pub mod harness;
 pub mod leaderboard;
 pub mod model_advisor;
 pub mod python_exec;

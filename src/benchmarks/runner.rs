@@ -25,6 +25,7 @@ use crate::pricing;
 
 use super::apply_ab_migration;
 use super::builder::get_full_tasks;
+use super::harness::Harness;
 use super::schema::{
     now_rfc3339, parse_constraints_json, BenchmarkTaskFull, StartContextAbRequest,
     StartContextAbResponse,
@@ -932,6 +933,8 @@ impl ArenaProvider for OpenRouterArenaProvider {
 pub enum ArenaProviderRoute {
     Fireworks,
     OpenRouter,
+    /// A coding agent on this computer.
+    Harness,
 }
 
 /// Routes Fireworks model IDs to Fireworks and provider-prefixed model slugs
@@ -954,6 +957,12 @@ impl HybridArenaProvider {
 
     pub fn route_model(&self, model: &str) -> std::result::Result<ArenaProviderRoute, String> {
         let trimmed = model.trim();
+        if let Some((harness, _)) = Harness::parse(trimmed) {
+            return match harness.find() {
+                Some(_) => Ok(ArenaProviderRoute::Harness),
+                None => Err(format!("the coding agent of '{trimmed}' is not installed")),
+            };
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("accounts/fireworks/") {
             return if self.fireworks.is_some() {
@@ -1019,6 +1028,7 @@ impl ArenaProvider for HybridArenaProvider {
                 .openrouter
                 .as_ref()
                 .and_then(|provider| provider.estimate_cost_usd(request)),
+            Ok(ArenaProviderRoute::Harness) => super::harness::estimate_cost_usd(&request.model),
             Err(_) => None,
         }
     }
@@ -1043,6 +1053,9 @@ impl ArenaProvider for HybridArenaProvider {
                         .as_ref()
                         .ok_or_else(|| anyhow!("OpenRouter is not configured"))?;
                     provider.generate(request, cancel).await
+                }
+                Ok(ArenaProviderRoute::Harness) => {
+                    Err(anyhow!("a coding agent needs the whole task"))
                 }
                 Err(message) => Err(anyhow!(message)),
             }
@@ -1981,7 +1994,9 @@ pub async fn execute_run_with_options(
             let system_context_clone = system_context.clone();
             let shared_spend_clone = shared_spend_micros.clone();
             join_set.spawn(async move {
-                let agentic_eligible = execution_mode_clone == "agentic"
+                let by_agent = Harness::parse(&job_for_spawn.model).is_some();
+                let agentic_eligible = !by_agent
+                    && execution_mode_clone == "agentic"
                     && job_for_spawn.task.verification_type == "git_patch_test"
                     && allow_local_exec;
                 let result = if agentic_eligible {
@@ -2004,7 +2019,13 @@ pub async fn execute_run_with_options(
                 } else {
                     // Check the answer here, so that slow tests do not hold the
                     // database and the page can follow the run.
-                    let answer = match provider_clone.generate(arena_req, &cancel_clone).await {
+                    let reply = if by_agent {
+                        let task = job_for_spawn.task.clone();
+                        super::harness::generate(arena_req, task, &cancel_clone).await
+                    } else {
+                        provider_clone.generate(arena_req, &cancel_clone).await
+                    };
+                    let answer = match reply {
                         Ok(resp) => {
                             let task = job_for_spawn.task.clone();
                             let text = resp.response_text.clone();
