@@ -10,6 +10,11 @@ Model prices (assets/model-rates.json.zst) are a reduced copy of LiteLLM's
 public price list (https://github.com/BerriAI/litellm), MIT License,
 Copyright (c) 2023 Berri AI. The license text below applies to both.
 
+Agent and model logos (ui/vendor/logos) come from @lobehub/icons-static-svg
+1.107.0 (https://github.com/lobehub/lobe-icons), MIT License.
+Model open and closed flags (assets/model-weights.json) come from the public
+models.dev list (https://github.com/sst/models.dev), MIT License.
+
 MIT License
 
 Copyright (c) 2026 T3 Tools Inc.

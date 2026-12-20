@@ -628,7 +628,10 @@ function palinexApp() {
     sidebarCollapsed: initialCollapsed,
     sidebarMobileOpen: false,
     view: "home",
-    activityTab: "timeline",
+    activityTab: "trends",
+    trendsLoading: false,
+    trendsShown: false,
+    trendsError: "",
     experimentsTab: "runs",
     settingsTab: "sources",
     insightsSection: "insights",
@@ -799,6 +802,14 @@ function palinexApp() {
     lastSearchQuery: "",
     searchResults: [],
     searchSelectedIndex: 0,
+    workProjectsResults: [],
+    workFilterSource: "",
+    workFilterModel: "",
+    workFilterProject: "",
+    workFilterFrom: "",
+    workFilterTo: "",
+    workFilters: { sources: [], models: [] },
+    workFiltersLoaded: false,
 
     searchPaletteOpen: false,
     paletteQuery: "",
@@ -807,6 +818,7 @@ function palinexApp() {
     lastPaletteQuery: "",
     paletteResults: [],
     paletteProjectResults: [],
+    paletteFixResults: [],
     paletteSelectedIndex: 0,
 
     sourcePathsOpen: {},
@@ -1321,9 +1333,10 @@ function palinexApp() {
     navSection() {
       if (this.view === "experiments") return "compare";
       if (this.view === "activity") {
-        if (this.activityTab === "sessions") return "sessions";
+        if (this.activityTab === "sessions") return "work";
         return this.activityTab === "insights" ? "doctor" : "trends";
       }
+      if (this.view === "projects") return "work";
       return this.view;
     },
 
@@ -1337,8 +1350,7 @@ function palinexApp() {
     pageTitle() {
       const titles = {
         home: "Home",
-        projects: "Projects",
-        sessions: "Sessions",
+        work: "Work",
         compare: "Compare models",
         doctor: "Doctor",
         trends: "Trends",
@@ -1350,8 +1362,7 @@ function palinexApp() {
     pageQuestion() {
       const questions = {
         home: "Your coding agents at a glance",
-        projects: "Where was I, and how do I hand it over?",
-        sessions: this.selectedSessionId ? "" : "What did the agent do?",
+        work: this.selectedSessionId ? "" : "What did I work on, and how do I hand it over?",
         compare: "Which model is best for my work?",
         doctor: "What keeps going wrong, and how do I fix it?",
         trends: "How is my usage changing?",
@@ -2334,12 +2345,8 @@ function palinexApp() {
         if (this.activityTab === "sessions") {
           await this.loadSessions(false);
           if (this.selectedSessionId) await this.loadSessionDetail(this.selectedSessionId);
-        } else if (this.activityTab === "workload") {
-          await this.loadWorkloadView();
-        } else if (this.activityTab === "timeline") {
-          await this.loadEvolution();
-        } else if (this.activityTab === "attribution") {
-          await this.loadHarnessAttribution();
+        } else if (this.activityTab === "trends") {
+          await this.loadTrends();
         } else if (this.activityTab === "insights") {
           if (this.insightsSection === "opportunities") await this.loadOpportunities();
           else await this.loadInsights();
@@ -2366,12 +2373,10 @@ function palinexApp() {
       } else if (this.view === "doctor") {
         await this.loadDoctor();
       }
-      if (this.view === "home" || (this.view === "activity" && this.activityTab === "timeline")) {
+      if (this.view === "home") {
         await this.$nextTick(() => {
           this.setupChartObserver();
           this.renderCharts();
-          this.setupEvolutionChartObserver();
-          this.renderEvolutionChart();
         });
       }
     },
@@ -2573,7 +2578,7 @@ function palinexApp() {
     viewUsesDateRange() {
       if (this.view === "home") return true;
       if (this.view === "activity") {
-        return ["timeline", "workload", "attribution", "insights"].includes(this.activityTab);
+        return ["trends", "insights"].includes(this.activityTab);
       }
       return false;
     },
@@ -2608,9 +2613,7 @@ function palinexApp() {
         await this.loadOverview();
         await this.loadHomeData();
       } else if (this.view === "activity") {
-        if (this.activityTab === "workload") this.loadWorkloadView();
-        else if (this.activityTab === "timeline") this.loadEvolution();
-        else if (this.activityTab === "attribution") this.loadHarnessAttribution();
+        if (this.activityTab === "trends") this.loadTrends();
         else if (this.activityTab === "insights") {
           if (this.insightsSection === "opportunities") this.loadOpportunities();
           else this.loadInsights();
@@ -3369,7 +3372,7 @@ function palinexApp() {
       const offset = Math.max(0, parseInt(params.get("offset") || "0", 10) || 0);
 
       let view = "home";
-      let activityTab = this.activityTab || "timeline";
+      let activityTab = this.activityTab || "trends";
       let experimentsTab = this.experimentsTab || "benchmarks";
       let settingsTab = this.settingsTab || "sources";
       let insightsSection = this.insightsSection || "insights";
@@ -3379,7 +3382,7 @@ function palinexApp() {
 
       if (seg0 === "" || seg0 === "overview" || seg0 === "home") {
         view = "home";
-      } else if (seg0 === "projects") {
+      } else if (seg0 === "projects" || seg0 === "work") {
         view = "projects";
         if (idNum) selectedProjectId = idNum;
         else if (projectId) selectedProjectId = projectId;
@@ -3389,13 +3392,12 @@ function palinexApp() {
           ? tabParam
           : "intelligence";
         // Set before anything loads, so that it cannot undo what is typed.
-        if (!selectedProjectId) this.openSearch(params.get("q"));
+        this.applyWorkQuery(params);
       } else if (seg0 === "activity") {
         view = "activity";
         const tabParam = params.get("tab");
-        activityTab = ["timeline", "workload", "sessions", "attribution", "insights"].includes(tabParam)
-          ? tabParam
-          : "timeline";
+        // The old tabs Over time, Kinds of work, and Agents and models are one page now.
+        activityTab = ["sessions", "insights"].includes(tabParam) ? tabParam : "trends";
         if (activityTab === "insights") {
           insightsSection = params.get("kind") === "opportunities" ? "opportunities" : "insights";
         }
@@ -3407,24 +3409,28 @@ function palinexApp() {
           }
         }
       } else if (seg0 === "sessions") {
-        view = "activity";
-        activityTab = "sessions";
         if (segments[1]) {
+          view = "activity";
+          activityTab = "sessions";
           try {
             id = decodeURIComponent(segments[1]);
           } catch {
             id = segments[1];
           }
+        } else if (params.get("quality")) {
+          // Quality links from Doctor still open the filtered session list.
+          view = "activity";
+          activityTab = "sessions";
+        } else {
+          // Sessions without a session id are part of Work now.
+          view = "projects";
+          selectedProjectId = projectId;
+          projectTab = projectId ? "sessions" : "intelligence";
+          this.applyWorkQuery(params);
         }
-      } else if (seg0 === "workload") {
+      } else if (["workload", "evolution", "timeline", "attribution", "trends"].includes(seg0)) {
         view = "activity";
-        activityTab = "workload";
-      } else if (seg0 === "evolution" || seg0 === "timeline") {
-        view = "activity";
-        activityTab = "timeline";
-      } else if (seg0 === "attribution") {
-        view = "activity";
-        activityTab = "attribution";
+        activityTab = "trends";
       } else if (seg0 === "insights") {
         view = "activity";
         activityTab = "insights";
@@ -3486,10 +3492,10 @@ function palinexApp() {
           selectedProjectId = this.projects[0].id;
         }
       } else if (seg0 === "search") {
-        // Search is part of the Projects page.
+        // Search is part of the Work page.
         view = "projects";
         selectedProjectId = null;
-        this.openSearch(params.get("q"));
+        this.applyWorkQuery(params);
       } else if (seg0 === "doctor") {
         view = "doctor";
       } else if (seg0 === "settings") {
@@ -3504,7 +3510,7 @@ function palinexApp() {
       }
 
       const usesDateRange =
-        view === "home" || (view === "activity" && ["timeline", "workload", "attribution", "insights"].includes(activityTab));
+        view === "home" || (view === "activity" && ["trends", "insights"].includes(activityTab));
       // URL date range takes precedence for analytical views; otherwise keep the persisted selection.
       if (usesDateRange && (params.get("range") || params.get("from") || params.get("to"))) {
         const kind = normalizeDateRangeKind(params.get("range") || "custom");
@@ -3582,6 +3588,8 @@ function palinexApp() {
           this.renderCharts();
         });
       } else if (view === "projects") {
+        if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
+        this.loadWorkFilters();
         if (this.selectedProjectId) {
           if (Number(this.optimizerProjectId) !== Number(this.selectedProjectId)) {
             this.optimizerDetail = null;
@@ -3596,23 +3604,13 @@ function palinexApp() {
           this.projectAbandonedError = "";
           this.projectHandoff = null;
           this.projectHandoffError = "";
-          if (this.searchQuery.trim()) this.runSearch();
           await this.loadResumeCard();
         }
+        if (this.workSearchActive()) this.runSearch();
       } else if (view === "activity") {
-        if (activityTab === "timeline") {
+        if (activityTab === "trends") {
           this.updateUrlWithDateRange();
-          await this.loadEvolution();
-          await this.$nextTick(() => {
-            this.setupEvolutionChartObserver();
-            this.renderEvolutionChart();
-          });
-        } else if (activityTab === "workload") {
-          this.updateUrlWithDateRange();
-          await this.loadWorkloadView();
-        } else if (activityTab === "attribution") {
-          this.updateUrlWithDateRange();
-          await this.loadHarnessAttribution();
+          await this.loadTrends();
         } else if (activityTab === "insights") {
           if (insightsSection === "opportunities") {
             this.opportunitySection = params.get("section") || "all";
@@ -3758,14 +3756,15 @@ function palinexApp() {
     openProjectDetail(id) {
       this.closeMobileSidebar();
       if (!id) {
-        this.navigate("#/projects");
+        this.navigate("#/work");
         return;
       }
-      this.navigate("#/projects?id=" + encodeURIComponent(id));
+      this.clearSearchState();
+      this.navigate("#/work?id=" + encodeURIComponent(id));
     },
 
     closeProjectDetail() {
-      this.navigate("#/projects");
+      this.navigate("#/work");
     },
 
     setProjectTab(tab) {
@@ -3776,7 +3775,7 @@ function palinexApp() {
       params.set("id", String(this.selectedProjectId));
       if (tab !== "intelligence") params.set("tab", tab);
       this.closeMobileSidebar();
-      this.navigate("#/projects?" + params.toString());
+      this.navigate("#/work?" + params.toString());
     },
 
     selectedProject() {
@@ -4003,7 +4002,7 @@ function palinexApp() {
       if (!sessionId) return;
       const params = new URLSearchParams();
       if (this.selectedProjectId) {
-        params.set("return", "#/projects?id=" + encodeURIComponent(this.selectedProjectId) + "&tab=sessions");
+        params.set("return", "#/work?id=" + encodeURIComponent(this.selectedProjectId) + "&tab=sessions");
       }
       this.closeMobileSidebar();
       this.navigate("#/sessions/" + encodeURIComponent(sessionId) + (params.toString() ? "?" + params.toString() : ""));
@@ -4730,10 +4729,10 @@ function palinexApp() {
     },
 
     setActivityTab(tab) {
-      if (!["timeline", "workload", "sessions", "attribution", "insights"].includes(tab)) return;
+      if (!["trends", "sessions", "insights"].includes(tab)) return;
       this.activityTab = tab;
       const params = new URLSearchParams();
-      if (tab !== "timeline") params.set("tab", tab);
+      if (tab !== "trends") params.set("tab", tab);
       if (tab === "insights" && this.insightsSection === "opportunities") params.set("kind", "opportunities");
       const q = params.toString();
       this.closeMobileSidebar();
@@ -4807,7 +4806,7 @@ function palinexApp() {
     },
 
     backToSessionList() {
-      this.navigate(this.sessionsHash({ id: null }));
+      this.navigate("#/work");
     },
 
     prevPage() {
@@ -4854,7 +4853,7 @@ function palinexApp() {
       if (!this.sessionReturnHash) return "";
       const hash = String(this.sessionReturnHash);
       if (hash.startsWith("#/opportunities") || hash.includes("kind=opportunities")) return "Back to opportunity";
-      if (hash.startsWith("#/projects")) return "Back to project";
+      if (hash.startsWith("#/projects") || hash.startsWith("#/work")) return "Back to project";
       return "Back to insight";
     },
 
@@ -4866,7 +4865,7 @@ function palinexApp() {
 
     openProjectSessions(projectId) {
       this.closeMobileSidebar();
-      this.navigate("#/sessions?project=" + encodeURIComponent(projectId));
+      this.navigate("#/work?id=" + encodeURIComponent(projectId) + "&tab=sessions");
     },
 
     sessionsCountLabel() {
@@ -4902,12 +4901,12 @@ function palinexApp() {
     },
 
     filteredProjects() {
-      const q = this.searchQuery.trim().toLowerCase();
+      const words = this.searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
       let list = this.projects.slice();
-      if (q) {
+      if (words.length) {
         list = list.filter((p) => {
           const haystack = [p.name, p.root_path, p.primary_language || ""].join(" ").toLowerCase();
-          return haystack.includes(q);
+          return words.every((word) => haystack.includes(word));
         });
       }
       const key = this.projectSortKey;
@@ -5562,62 +5561,152 @@ function palinexApp() {
     // Projects whose name or folder matches the query. Shown above session
     // hits in the palette because "open that project" is usually the intent.
     searchProjectMatches(q) {
-      const needle = String(q || "").trim().toLowerCase();
-      if (!needle) return [];
+      const words = String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (!words.length) return [];
       return (this.projects || [])
         .filter((p) => {
-          const name = String(p.name || "").toLowerCase();
-          const path = String(p.root_path || "").toLowerCase();
-          return name.includes(needle) || path.includes(needle);
+          const haystack = [p.name, p.root_path, p.primary_language || ""].join(" ").toLowerCase();
+          return words.every((word) => haystack.includes(word));
         })
         .slice(0, 6);
     },
 
+    async loadWorkFilters() {
+      if (this.workFiltersLoaded) return;
+      try {
+        const data = await fetchJson("/api/work/filters");
+        this.workFilters = {
+          sources: Array.isArray(data?.sources) ? data.sources : [],
+          models: Array.isArray(data?.models) ? data.models : [],
+        };
+        this.workFiltersLoaded = true;
+      } catch {
+        // The filters are a convenience; search still works without them.
+      }
+    },
+
+    workSearchActive() {
+      return Boolean(
+        this.searchQuery.trim() ||
+          this.workFilterSource ||
+          this.workFilterModel ||
+          this.workFilterProject ||
+          this.workFilterFrom ||
+          this.workFilterTo
+      );
+    },
+
+    hasWorkFilters() {
+      return Boolean(
+        this.workFilterSource || this.workFilterModel || this.workFilterProject || this.workFilterFrom || this.workFilterTo
+      );
+    },
+
+    workFilterParams() {
+      const params = new URLSearchParams();
+      const q = this.searchQuery.trim();
+      if (q) params.set("q", q);
+      if (this.workFilterSource) params.set("agent", this.workFilterSource);
+      if (this.workFilterModel) params.set("model", this.workFilterModel);
+      if (this.workFilterProject) params.set("project", this.workFilterProject);
+      if (this.workFilterFrom) params.set("from", this.workFilterFrom);
+      if (this.workFilterTo) params.set("to", this.workFilterTo);
+      return params;
+    },
+
+    updateWorkHash() {
+      if (!history.replaceState) return;
+      const params = new URLSearchParams();
+      const q = this.searchQuery.trim();
+      if (q) params.set("q", q);
+      if (this.workFilterSource) params.set("agent", this.workFilterSource);
+      if (this.workFilterModel) params.set("model", this.workFilterModel);
+      if (this.workFilterProject) params.set("filter_project", this.workFilterProject);
+      if (this.workFilterFrom) params.set("from", this.workFilterFrom);
+      if (this.workFilterTo) params.set("to", this.workFilterTo);
+      if (this.selectedProjectId && !this.workSearchActive()) {
+        params.set("id", String(this.selectedProjectId));
+        if (this.projectTab && this.projectTab !== "intelligence") params.set("tab", this.projectTab);
+      }
+      const query = params.toString();
+      history.replaceState(null, "", "#/work" + (query ? "?" + query : ""));
+    },
+
+    applyWorkQuery(params) {
+      this.searchQuery = params.get("q") || "";
+      this.workFilterSource = params.get("agent") || "";
+      this.workFilterModel = params.get("model") || "";
+      this.workFilterProject = params.get("filter_project") || "";
+      this.workFilterFrom = params.get("from") || "";
+      this.workFilterTo = params.get("to") || "";
+      if (!this.workSearchActive()) this.clearSearchState();
+    },
+
+    clearSearchState() {
+      if (searchDebounce) clearTimeout(searchDebounce);
+      searchReq++;
+      this.searchResults = [];
+      this.workProjectsResults = [];
+      this.recallResults = [];
+      this.searchState = "initial";
+      this.searchError = "";
+      this.lastSearchQuery = "";
+      this.searchSelectedIndex = 0;
+    },
+
     onSearchInput() {
       if (searchDebounce) clearTimeout(searchDebounce);
-      const q = this.searchQuery.trim();
-      if (history.replaceState) {
-        history.replaceState(null, "", q ? "#/projects?q=" + encodeURIComponent(q) : "#/projects");
-      }
-      if (!q) {
-        searchReq++;
-        this.searchResults = [];
-        this.recallResults = [];
-        this.searchState = "initial";
-        this.searchError = "";
-        this.lastSearchQuery = "";
-        this.searchSelectedIndex = 0;
+      this.updateWorkHash();
+      if (!this.workSearchActive()) {
+        this.clearSearchState();
         return;
       }
       this.searchState = "searching";
       searchDebounce = setTimeout(() => this.runSearch(), 250);
     },
 
+    onWorkFilterChange() {
+      if (searchDebounce) clearTimeout(searchDebounce);
+      this.updateWorkHash();
+      if (!this.workSearchActive()) {
+        this.clearSearchState();
+        return;
+      }
+      this.runSearch();
+    },
+
+    clearWorkFilters() {
+      this.workFilterSource = "";
+      this.workFilterModel = "";
+      this.workFilterProject = "";
+      this.workFilterFrom = "";
+      this.workFilterTo = "";
+      this.onWorkFilterChange();
+    },
+
     async runSearch() {
       const q = this.searchQuery.trim();
       if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
-      if (!q) {
-        this.searchResults = [];
-        this.recallResults = [];
-        this.searchState = "initial";
+      if (!this.workSearchActive()) {
+        this.clearSearchState();
         return;
       }
       const token = ++searchReq;
       this.searchState = "searching";
       this.searchError = "";
       try {
-        const [data, recallData] = await Promise.all([
-          fetchJson("/api/search?q=" + encodeURIComponent(q)),
-          fetchJson("/api/recall?q=" + encodeURIComponent(q) + "&all=true&limit=5").catch(() => null),
-        ]);
+        const data = await fetchJson("/api/work/search?" + this.workFilterParams().toString());
         if (token !== searchReq) return;
-        this.searchResults = Array.isArray(data) ? data : [];
-        this.recallResults = Array.isArray(recallData?.items) ? recallData.items : [];
+        this.searchResults = Array.isArray(data?.sessions) ? data.sessions : [];
+        this.workProjectsResults = Array.isArray(data?.projects) ? data.projects : [];
+        this.recallResults = Array.isArray(data?.fixes) ? data.fixes : [];
         this.lastSearchQuery = q;
-        this.searchState = this.searchResults.length ? "results" : "empty";
+        this.searchState =
+          this.searchResults.length || this.workProjectsResults.length || this.recallResults.length ? "results" : "empty";
         this.searchSelectedIndex = 0;
       } catch (err) {
         if (token !== searchReq) return;
+        this.workProjectsResults = [];
         this.recallResults = [];
         this.searchError = "Search failed: " + err.message;
         this.searchState = "error";
@@ -5630,15 +5719,14 @@ function palinexApp() {
     },
 
     clearSearch() {
-      if (searchDebounce) clearTimeout(searchDebounce);
-      searchReq++;
+      this.clearSearchState();
       this.searchQuery = "";
-      this.searchResults = [];
-      this.recallResults = [];
-      this.searchState = "initial";
-      this.searchError = "";
-      this.lastSearchQuery = "";
-      this.searchSelectedIndex = 0;
+      this.workFilterSource = "";
+      this.workFilterModel = "";
+      this.workFilterProject = "";
+      this.workFilterFrom = "";
+      this.workFilterTo = "";
+      this.updateWorkHash();
     },
 
     moveSearchSelection(delta) {
@@ -5668,6 +5756,7 @@ function palinexApp() {
       this.paletteQuery = "";
       this.paletteResults = [];
       this.paletteProjectResults = [];
+      this.paletteFixResults = [];
       this.paletteState = "initial";
       this.paletteError = "";
       this.lastPaletteQuery = "";
@@ -5691,12 +5780,14 @@ function palinexApp() {
       if (!q) {
         paletteReq++;
         this.paletteResults = [];
+        this.paletteFixResults = [];
         this.paletteState = "initial";
         this.paletteError = "";
         this.lastPaletteQuery = "";
         this.paletteSelectedIndex = 0;
         return;
       }
+      this.paletteFixResults = [];
       this.paletteState = "searching";
       paletteDebounce = setTimeout(() => this.runPaletteSearch(), 220);
     },
@@ -5712,11 +5803,14 @@ function palinexApp() {
       this.paletteError = "";
       this.paletteProjectResults = this.searchProjectMatches(q);
       try {
-        const data = await fetchJson("/api/search?q=" + encodeURIComponent(q));
+        const data = await fetchJson("/api/work/search?q=" + encodeURIComponent(q));
         if (token !== paletteReq) return;
-        this.paletteResults = Array.isArray(data) ? data : [];
+        this.paletteResults = Array.isArray(data?.sessions) ? data.sessions : [];
+        if (Array.isArray(data?.projects) && data.projects.length) this.paletteProjectResults = data.projects;
+        this.paletteFixResults = Array.isArray(data?.fixes) ? data.fixes : [];
         this.lastPaletteQuery = q;
-        this.paletteState = this.paletteResults.length ? "results" : "empty";
+        this.paletteState =
+          this.paletteResults.length || this.paletteProjectResults.length || this.paletteFixResults.length ? "results" : "empty";
         this.paletteSelectedIndex = 0;
       } catch (err) {
         if (token !== paletteReq) return;
@@ -5730,6 +5824,7 @@ function palinexApp() {
       paletteReq++;
       this.paletteQuery = "";
       this.paletteResults = [];
+      this.paletteFixResults = [];
       this.paletteState = "initial";
       this.paletteError = "";
       this.lastPaletteQuery = "";
@@ -5771,7 +5866,19 @@ function palinexApp() {
     openSearchViewFromPalette() {
       const q = this.paletteQuery.trim();
       this.closePalette();
-      this.navigate(q ? "#/projects?q=" + encodeURIComponent(q) : "#/projects");
+      this.navigate(q ? "#/work?q=" + encodeURIComponent(q) : "#/work");
+    },
+
+    openSearchProject(projectId) {
+      this.closePalette();
+      this.openProjectDetail(projectId);
+    },
+
+    openPaletteFix(fix) {
+      const q = this.paletteQuery.trim();
+      this.closePalette();
+      if (fix?.session_id) this.jumpToSession(fix.session_id);
+      else this.navigate(q ? "#/work?q=" + encodeURIComponent(q) : "#/work");
     },
 
     async rescan() {
@@ -5827,6 +5934,25 @@ function palinexApp() {
         this.setToast("Project link re-evaluation failed: " + err.message, true);
       } finally {
         this.recomputing = false;
+      }
+    },
+
+    // Trends: facts from the server; trends.js draws every period from them.
+    async loadTrends() {
+      const root = document.getElementById("trends-root");
+      const slot = document.getElementById("trends-compare");
+      if (!root || !slot || typeof PalinexTrends === "undefined") return;
+      this.trendsLoading = true;
+      this.trendsError = "";
+      try {
+        const facts = await this.cachedApiJson("/api/trends/facts", new URLSearchParams());
+        if (this.view !== "activity" || this.activityTab !== "trends") return;
+        PalinexTrends.show({ facts, range: this.dateRangeResolved(), root, slot });
+        this.trendsShown = true;
+      } catch (err) {
+        this.trendsError = "Could not load Trends: " + err.message;
+      } finally {
+        this.trendsLoading = false;
       }
     },
 

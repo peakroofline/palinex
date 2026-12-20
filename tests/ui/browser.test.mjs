@@ -129,10 +129,12 @@ test("Home shows usage for every period, as bars or lines", async () => {
   assert.equal(await run(`${visible(".date-popover, [aria-label='Time step']")}.length`), 0);
 });
 
-test("Projects has the search, and old search links lead there", async () => {
-  await open("#/projects");
+test("Work combines projects and sessions, with one search and old links", async () => {
+  await open("#/work");
   await until(`${visible(".view-projects tbody tr")}.length === 3`);
-  assert.equal(await run(`${visible(".nav-item")}.some((e) => e.innerText.trim() === "Search")`), false);
+  assert.equal(await run(`${visible(".sidebar-search-btn")}.length`), 1);
+  assert.equal(await run(`${visible(".nav-item")}.some((e) => e.innerText.includes("Projects"))`), false);
+  assert.equal(await run(`${visible(".nav-item")}.some((e) => e.innerText.includes("Sessions"))`), false);
 
   await run(`(() => {
     const input = document.querySelector(".view-projects .search-view-input");
@@ -141,12 +143,59 @@ test("Projects has the search, and old search links lead there", async () => {
   })()`);
   await until(`${visible(".view-projects tbody tr")}.length === 0 && ${visible(".project-search .state")}.length === 1`);
   await run(`document.querySelector(".view-projects .clear-btn").click()`);
-  await until(`${visible(".view-projects tbody tr")}.length === 3 && location.hash === "#/projects"`);
+  await until(`${visible(".view-projects tbody tr")}.length === 3 && location.hash === "#/work"`);
 
+  // Old links still work.
+  await open("#/projects");
+  await until(`${visible(".view-projects tbody tr")}.length === 3`);
   await open("#/search?q=test");
   await until(`${visible(".project-search .search-result")}.length > 0`);
   await run(`document.querySelector(".project-search .search-result").click()`);
   await until(`location.hash.startsWith("#/sessions/")`);
+
+  // One row per session, and words match in any order.
+  const api = await run(`(async () => {
+    const get = async (q) => (await fetch("/api/work/search?q=" + q)).json();
+    const a = await get("bug%20tests");
+    const b = await get("tests%20bug");
+    return { a: a.sessions.map((s) => s.session_id), b: b.sessions.map((s) => s.session_id), fixes: a.fixes.length };
+  })()`);
+  assert.ok(api.a.length > 0);
+  assert.equal(new Set(api.a).size, api.a.length);
+  assert.deepEqual([...api.a].sort(), [...api.b].sort());
+
+  // The Work search shows sessions and known fixes.
+  await open("#/work?q=bug%20tests");
+  await until(`${visible(".view-work-search .search-result")}.length > 0`);
+  assert.equal(await run(`${visible(".view-work-search .search-result")}.every((e) => e.innerText.includes("Claude") || e.innerText.includes("Antigravity") || e.innerText.includes("Codex") || e.innerText.includes("Gemini") || e.innerText.includes("OpenCode") || e.innerText.includes("Cursor") || e.innerText.includes("DeepSeek") || e.innerText.includes("Copilot") || e.innerText.includes("Mistral"))`), true);
+
+  // The sidebar button and Ctrl K open the same search.
+  await run(`document.querySelector(".sidebar-search-btn").click()`);
+  await until(`${visible(".palette")}.length === 1`);
+  await run(`(() => {
+    const input = document.querySelector(".palette-input");
+    input.value = "bug tests";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await until(`${visible(".palette-result")}.length > 0`);
+  await run(`document.querySelector(".palette-input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+  await until(`${visible(".palette")}.length === 0`);
+});
+
+test("Work shows project overview, handoff and context files beside the project list", async () => {
+  await open("#/work");
+  await until(`${visible(".view-projects tbody tr")}.length === 3`);
+  await run(`${visible(".view-projects tbody tr")}.find((e) => e.innerText.includes("acme-api")).click()`);
+  await until(`location.hash.startsWith("#/work?id=") && ${visible(".view-project-intel")}.length === 1`);
+  assert.equal(await run(`${visible(".category-tab, .category-tab")}.some((b) => b.innerText.trim() === "Handoff")`), true);
+  assert.equal(await run(`${visible(".category-tab")}.some((b) => b.innerText.trim() === "Context files")`), true);
+  assert.equal(await run(`${visible(".view-projects tbody tr")}.length`), 3);
+  await run(`[...document.querySelectorAll(".view-work-detail-head .category-tab")].find((b) => b.innerText.trim() === "Sessions").click()`);
+  await until(`${visible(".view-project-sessions")}.length === 1 && ${visible(".view-project-sessions tbody tr")}.length > 0`);
+  await run(`document.querySelector(".view-project-sessions tbody tr").click()`);
+  await until(`location.hash.startsWith("#/sessions/") && ${visible(".session-detail-pane")}.length === 1`);
+  await run(`document.querySelector(".project-back, .crumb-link").click()`);
+  await until(`location.hash === "#/work" || location.hash.startsWith("#/work?")`);
 });
 
 test("the first handoff of a project loads with its memory", async () => {
@@ -209,16 +258,76 @@ test("Compare models opens ready to run, with an example result", async () => {
   await until(`${visible(".drawer-title")}.length > 0`);
 });
 
-test("the period comparison is in Trends, not on Home", async () => {
+test("Trends replaces the old tabs and keeps the range in the link", async () => {
   await open("#/home?range=30d");
   await until(`${visible(".usage-figure")}.length`);
   assert.equal(await run(`${visible(".comparison-panel, .analytics-toolbar select")}.length`), 0);
-  await open("#/activity?range=30d");
-  await until(`${visible(".trend-compare .comparison-item")}.length >= 6`);
+
+  // The old Agents and models link opens the new page with the same range.
+  await open("#/activity?tab=attribution&range=24h");
+  await until(`document.querySelector("#trends-root[data-ready]") && ${visible(".tr-lead")}.length === 1`);
+  assert.equal(await run(`${visible(".analytics-toolbar .seg-btn.active")}.map((b) => b.innerText.trim()).join()`), "24H");
+  assert.equal(await run(`${visible(".tr-cards .tr-top")}.length`), 3);
+
+  // The calendar is in the top bar, not a drop-down select.
+  await click("30D");
+  await until(`${visible(".analytics-toolbar .seg-btn.active")}.some((b) => b.innerText.trim() === "30D")`);
+  await sleep(250);
+  assert.match(await run(`${visible(".tr-lead")}[0].innerText`), /Claude|Antigravity|Gemini/);
+  await run(`document.querySelector(".tr-compare-btn").click()`);
+  await until(`${visible(".tr-calendar")}.length === 1`);
+  await click("The period before");
+  await until(`${visible(".tr-calendar")}.length === 0`);
+  assert.match(await run(`document.querySelector(".tr-compare-btn").innerText`), /vs the period before/);
+  assert.equal(await run(`${visible(".tr-side")}.length`), 2);
+  assert.equal(await run(`location.hash.includes("vs=prev")`), true);
+  assert.equal(await run(`document.querySelector(".tr-work-link")?.getAttribute("href").startsWith("#/work?q=")`), true);
+
+  // Old tabs no longer exist, and 1Y/All show the month-by-month model strip.
+  assert.equal(await run(`document.body.innerText.includes("Kinds of work")`), false);
   await click("All");
-  await until(`${visible(".trend-compare .comparison-item")}.length === 0 && ${visible(".compare-period")}.length === 3`);
-  await click("7 days");
-  await until(`${visible(".trend-compare .comparison-item")}.length >= 6`);
+  await until(`${visible(".tr-era")}.length > 0 && ${visible(".analytics-toolbar .seg-btn.active")}[0].innerText.trim() === "All"`);
+  assert.match(await run(`document.querySelector(".tr-lead").innerText`), /^Since /);
+});
+
+test("Trends works on every range, counts requests and filters on a click", async () => {
+  await open("#/activity?range=30d");
+  await until(`document.querySelector("#trends-root[data-ready]") && ${visible(".tr-lead")}.length === 1`);
+  for (const range of ["24H", "7D", "30D", "90D", "1Y", "All"]) {
+    await click(range);
+    await until(`${visible(".analytics-toolbar .seg-btn.active")}.some((b) => b.innerText.trim() === "${range}")`);
+    await sleep(250);
+    assert.equal(await run(`${visible(".tr-strip")}.length`), 5, range);
+    assert.equal(await run(`${visible(".tr-lead")}.length`), 1, range);
+  }
+  await click("30D");
+  await until(`${visible(".analytics-toolbar .seg-btn.active")}.some((b) => b.innerText.trim() === "30D")`);
+
+  // Tokens or requests.
+  await click("Requests");
+  await until(`location.hash.includes("measure=requests")`);
+  assert.match(await run(`${visible(".tr-cards")}[0].innerText`), /of requests/);
+  await click("Tokens");
+
+  // Clicking a top card focuses the whole page on it, and Show all clears it.
+  await run(`document.querySelector(".tr-top[data-show]").click()`);
+  await until(`${visible(".tr-focus")}.length === 1 && location.hash.includes("show=")`);
+  assert.equal(await run(`${visible(".tr-strip")}.length`), 4);
+  await click("Show all");
+  await until(`${visible(".tr-focus")}.length === 0 && !location.hash.includes("show=")`);
+});
+
+test("Trends shows thin history honestly and the demo has commits", async () => {
+  await open("#/activity?range=30d&vs=6m");
+  await until(`document.querySelector("#trends-root[data-ready]") && ${visible(".tr-lead")}.length === 1`);
+  assert.match(await run(`${visible(".tr-empty")}.map((e) => e.innerText).join(" ")`), /Almost nothing was recorded then/);
+
+  // The demo has synthetic commits in the last 30 days.
+  await open("#/activity?range=30d&vs=off");
+  await until(`document.querySelector("#trends-root[data-ready]") && ${visible(".tr-lead")}.length === 1`);
+  const text = await run(`document.querySelector("#trends-root").innerText`);
+  assert.match(text, /commits are linked to an agent/);
+  assert.match(text, /acme-api|py-billing|web-console/);
 });
 
 test("every page opens without an error", async () => {

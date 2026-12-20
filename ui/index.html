@@ -17,7 +17,10 @@
   <title>Palinex</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' font-family='Segoe UI,Arial' font-size='16' font-weight='600' fill='white' text-anchor='middle'%3EP%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/work.css" />
+  <link rel="stylesheet" href="/trends.css" />
   <script src="/vendor/echarts.min.js"></script>
+  <script src="/trends.js"></script>
   <script src="/app.js"></script>
   <script defer src="/vendor/alpine.min.js"></script>
 </head>
@@ -154,14 +157,15 @@
           <svg class="icon"><use href="#i-overview"></use></svg>
           <span class="sidebar-label">Home</span>
         </a>
-        <a class="nav-item" href="#/projects" :class="{ active: navSection() === 'projects' }" :aria-current="navSection() === 'projects' ? 'page' : null" title="Projects" @click="closeMobileSidebar()">
+        <a class="nav-item" href="#/work" :class="{ active: navSection() === 'work' }" :aria-current="navSection() === 'work' ? 'page' : null" title="Work" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-projects"></use></svg>
-          <span class="sidebar-label">Projects</span>
+          <span class="sidebar-label">Work</span>
         </a>
-        <a class="nav-item" href="#/sessions" :class="{ active: navSection() === 'sessions' }" :aria-current="navSection() === 'sessions' ? 'page' : null" title="Sessions" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-sessions"></use></svg>
-          <span class="sidebar-label">Sessions</span>
-        </a>
+        <button class="nav-item sidebar-search-btn" type="button" @click="openPalette()" title="Search projects, sessions and fixes (Ctrl K)">
+          <svg class="icon"><use href="#i-search"></use></svg>
+          <span class="sidebar-label">Search</span>
+          <kbd class="sidebar-kbd">Ctrl K</kbd>
+        </button>
         <a class="nav-item" href="#/experiments" :class="{ active: navSection() === 'compare' }" :aria-current="navSection() === 'compare' ? 'page' : null" title="Compare models" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-benchmarks"></use></svg>
           <span class="sidebar-label">Compare models</span>
@@ -237,7 +241,7 @@
           <div class="breadcrumb">
             <template x-if="view === 'activity' && activityTab === 'sessions' && selectedSessionId">
               <span class="crumb-group">
-                <button class="crumb-link" type="button" @click="backToSessionList()">Sessions</button>
+                <button class="crumb-link" type="button" @click="backToSessionList()">Work</button>
                 <span class="crumb-sep" aria-hidden="true">/</span>
                 <span class="crumb-current" x-text="headingText(selectedSession?.session?.title || selectedSessionId)"></span>
               </span>
@@ -274,47 +278,12 @@
           </div>
           <span class="date-dates" x-text="dateRangeDatesLabel()"></span>
         </div>
-        <div class="analytics-toolbar-right">
+        <div class="analytics-toolbar-right" x-show="navSection() === 'trends'">
+          <div id="trends-compare" x-ignore></div>
         </div>
       </div>
 
-      <div class="workspace-tabs" x-show="['trends', 'doctor', 'compare'].includes(navSection()) || (view === 'projects' && selectedProjectId)" x-cloak>
-        <div class="project-header-bar" x-show="view === 'projects' && selectedProjectId">
-            <div class="project-header-row">
-              <div class="project-header-main">
-                <button class="link-btn project-back" type="button" @click="closeProjectDetail()">← All projects</button>
-                <h2 class="project-header-title" x-text="headingText(selectedProjectIntel()?.name || selectedProject()?.name || ('Project #' + selectedProjectId))"></h2>
-                <div class="project-header-path mono" x-text="selectedProjectIntel()?.path || selectedProject()?.root_path || ''"></div>
-                <div class="project-header-meta">
-                  <span x-text="pluralize(selectedProjectIntel()?.session_count ?? selectedProject()?.sessions ?? 0, 'session')"></span>
-                  <span aria-hidden="true">·</span>
-                  <span x-text="'Last active ' + (formatRelativeShort(selectedProjectIntel()?.last_active_at) || 'unknown')"></span>
-                  <span aria-hidden="true" x-show="(selectedProjectIntel()?.active_sources || []).length">·</span>
-                  <span x-text="(selectedProjectIntel()?.active_sources || []).map((s) => sourceLabel(s)).join(', ')"></span>
-                  <span aria-hidden="true" x-show="(selectedProjectIntel()?.active_models || []).length">·</span>
-                  <span :title="(selectedProjectIntel()?.active_models || []).join(', ')" x-show="(selectedProjectIntel()?.active_models || []).length" x-text="pluralize((selectedProjectIntel()?.active_models || []).length, 'model')"></span>
-                </div>
-              </div>
-              <div class="project-header-actions">
-                <button class="btn btn-primary btn-sm" type="button" @click="setProjectTab('handoff')">Continue in another agent</button>
-                <button class="btn btn-secondary btn-sm" type="button" @click="askRemoveProject()" title="Remove this project's indexed sessions. Files on disk are not touched."><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove from index</button>
-              </div>
-            </div>
-            <div class="category-tabs project-subtabs" role="tablist" aria-label="Project sections">
-              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'intelligence' }" :aria-selected="projectTab === 'intelligence' ? 'true' : 'false'" @click="setProjectTab('intelligence')">Overview</button>
-              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'handoff' }" :aria-selected="projectTab === 'handoff' ? 'true' : 'false'" @click="setProjectTab('handoff')">Handoff</button>
-              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'optimizer' }" :aria-selected="projectTab === 'optimizer' ? 'true' : 'false'" @click="setProjectTab('optimizer')">Context files</button>
-              <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'sessions' }" :aria-selected="projectTab === 'sessions' ? 'true' : 'false'" @click="setProjectTab('sessions')">Sessions</button>
-            </div>
-        </div>
-
-        <div class="workspace-tabs-row" x-show="navSection() === 'trends'">
-          <div class="category-tabs" role="tablist" aria-label="Trends sections">
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'timeline' }" :aria-selected="activityTab === 'timeline' ? 'true' : 'false'" @click="setActivityTab('timeline')">Over time</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'workload' }" :aria-selected="activityTab === 'workload' ? 'true' : 'false'" @click="setActivityTab('workload')">Kinds of work</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'attribution' }" :aria-selected="activityTab === 'attribution' ? 'true' : 'false'" @click="setActivityTab('attribution')">Agents and models</button>
-          </div>
-        </div>
+      <div class="workspace-tabs" x-show="['doctor', 'compare'].includes(navSection())" x-cloak>
         <div class="workspace-tabs-row" x-show="navSection() === 'doctor'">
           <div class="category-tabs" role="tablist" aria-label="Doctor sections">
             <button class="category-tab" type="button" role="tab" :class="{ active: view === 'doctor' }" :aria-selected="view === 'doctor' ? 'true' : 'false'" @click="navigate('#/doctor')">Fixes</button>
@@ -332,7 +301,7 @@
         </div>
       </div>
 
-      <main class="content" id="main-content">
+      <main class="content" id="main-content" :class="{ 'work-content': view === 'projects' }">
         <!-- Home -->
         <section class="view view-home" x-show="view === 'home'" x-cloak>
           <div class="view-inner">
@@ -402,7 +371,7 @@
                 <div class="home-side" x-show="!isFirstRun()">
                   <section class="next-card" x-show="homeProject()">
                     <span class="next-label">Hand over your work</span>
-                    <a class="next-title" :href="'#/projects?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
+                    <a class="next-title" :href="'#/work?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
                     <p x-text="pluralize(homeProject()?.sessions || 0, 'session') + ' · last active ' + (formatRelativeShort(homeProject()?.last_active) || 'unknown')"></p>
                     <button class="btn btn-secondary btn-sm" type="button" :disabled="homeHandoffBusy" @click="resumeHomeProject()" x-text="homeHandoffBusy ? 'Preparing…' : 'Copy handoff'"></button>
                   </section>
@@ -585,7 +554,7 @@
                 <section class="section">
                   <div class="section-header">
                     <h2 class="section-title">Projects</h2>
-                    <a class="link-btn" href="#/projects">All projects</a>
+                    <a class="link-btn" href="#/work">All projects</a>
                   </div>
                   <template x-if="overview.top_projects.length === 0">
                     <div class="state">No projects indexed yet.</div>
@@ -607,7 +576,7 @@
                               <td class="cell-main">
                                 <div class="project-cell">
                                   <span class="monogram" x-text="projectMonogram(p.name)"></span>
-                                  <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
+                                  <a class="table-link" :href="'#/work?id=' + p.id + '&tab=sessions'" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
                                 </div>
                               </td>
                               <td class="num" x-text="fmtNum(p.sessions)"></td>
@@ -626,151 +595,212 @@
           </div>
         </section>
 
-        <!-- Workload Fingerprint & Active Time -->
-        <section class="view view-workload" x-show="view === 'activity' && activityTab === 'workload'" x-cloak>
-          <div class="view-inner">
-
-            <!-- Active Time & Efficiency strip -->
-            <template x-if="activityError">
-              <div class="state state-error" role="alert">
-                <span x-text="activityError"></span>
-                <button class="btn btn-secondary btn-sm" type="button" @click="loadActivityMetrics()">Retry</button>
+        <!-- Work: projects on the left, search results or project detail on the right -->
+        <section class="view view-projects view-work" x-show="view === 'projects'" x-cloak>
+          <aside class="work-projects-pane" aria-label="Projects and search">
+            <div class="pane-header">
+              <div class="pane-header-row">
+                <h2 class="pane-title">Projects</h2>
+                <span class="pane-count" x-show="!projectsLoading" x-text="pluralize((projects || []).length, 'project')"></span>
               </div>
-            </template>
-            <template x-if="activityLoading && !activityMetrics">
-              <div class="state">Loading active-time analytics…</div>
-            </template>
-            <template x-if="activityMetrics">
-              <div class="workspace-stack">
-                <div class="metric-grid">
-                  <div class="metric-card">
-                    <span class="metric-label">Time with an agent at work</span>
-                    <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.developer_active_secs)"></span>
-                    <span class="metric-sub" x-text="'Breaks of more than ' + fmtDurationSecs(activityMetrics.cap_secs) + ' are left out'"></span>
-                  </div>
-                  <div class="metric-card">
-                    <span class="metric-label">Sum over all agents</span>
-                    <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.total_agent_activity_secs)"></span>
-                    <span class="metric-sub" x-text="pluralize(activityMetrics.sessions_in_scope, 'session') + ' in scope'"></span>
-                  </div>
-                  <div class="metric-card">
-                    <span class="metric-label">Agents side by side</span>
-                    <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.parallel_activity_secs)"></span>
-                    <span class="metric-sub">Two or more sessions at once</span>
-                  </div>
-                </div>
-                <div class="efficiency-row">
-                  <div class="efficiency-cell">
-                    <span class="metric-label">Typical time to the first edit</span>
-                    <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.median_time_to_first_edit_secs)"></span>
-                  </div>
-                  <div class="efficiency-cell">
-                    <span class="metric-label">Typical time to recover from an error</span>
-                    <span class="metric-value" x-text="fmtDurationSecs(activityMetrics.median_recovery_after_error_secs)"></span>
-                  </div>
-                  <div class="efficiency-cell">
-                    <span class="metric-label">Typical tool calls before the first edit</span>
-                    <span class="metric-value" x-text="Number.isFinite(Number(activityMetrics.median_tools_before_first_edit)) ? fmtNum(activityMetrics.median_tools_before_first_edit) : '—'"></span>
-                  </div>
-                  <div class="efficiency-cell">
-                    <span class="metric-label">Resumed after interruption</span>
-                    <span class="metric-value" x-text="pluralize(activityMetrics.resumed_after_interruption_sessions, 'session')"></span>
-                  </div>
-                </div>
-              </div>
-            </template>
-
-            <!-- 6-capability workload fingerprint table -->
-            <template x-if="workloadError">
-              <div class="state state-error" role="alert">
-                <span x-text="workloadError"></span>
-                <button class="btn btn-secondary btn-sm" type="button" @click="loadWorkloadFingerprint()">Retry</button>
-              </div>
-            </template>
-            <template x-if="workloadLoading && !workload">
-              <div class="state">Loading workload fingerprint…</div>
-            </template>
-            <template x-if="workload">
-              <div class="workspace-stack">
-                <div class="fingerprint-head">
-                  <h3 class="subsection-title">What you use agents for</h3>
-                  <button class="btn btn-secondary btn-sm" type="button" :disabled="workloadRefining" @click="refineWorkload()" x-text="workloadRefining ? 'Refining…' : 'Refine with Fireworks'"></button>
-                </div>
-                <template x-if="workloadRefineNotice">
-                  <div class="state state-sm" role="status" x-text="workloadRefineNotice"></div>
-                </template>
-                <template x-if="workloadRefineError">
-                  <div class="state state-error" role="alert" x-text="workloadRefineError"></div>
-                </template>
-                <div class="table-scroll">
-                  <table class="data-table compact">
-                    <thead>
-                      <tr>
-                        <th scope="col">Kind of work</th>
-                        <th scope="col" class="num">Tasks</th>
-                        <th scope="col" class="num">Share of tasks</th>
-                        <th scope="col" class="num">Active time</th>
-                        <th scope="col" class="num">Share of cost</th>
-                        <th scope="col" class="num" title="Tasks with errors or corrections">With problems</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <template x-for="cap in (workload.capabilities || [])" :key="cap.capability">
-                        <tr>
-                          <td class="cell-main">
-                            <span x-text="cap.label"></span>
-                            <button class="link-btn cell-link" type="button" x-show="(cap.evidence_refs || []).some(canOpenEvidence)" @click="openEvidence(cap.evidence_refs.find(canOpenEvidence))">See an example</button>
-                          </td>
-                          <td class="num" x-text="fmtNum(cap.episode_count)"></td>
-                          <td class="num" x-text="fmtPercent(cap.frequency_share)"></td>
-                          <td class="num" x-text="fmtDurationSecs(cap.active_time_secs)"></td>
-                          <td class="num" x-text="fmtPercent(cap.cost_share)"></td>
-                          <td class="num" x-text="fmtPercent(cap.friction_rate)"></td>
-                        </tr>
-                      </template>
-                    </tbody>
-                  </table>
-                </div>
-                <details class="advanced"><summary>How this is counted</summary>
-                <template x-if="(workload.notes || []).length > 0">
-                  <ul class="limitations-list">
-                    <template x-for="(note, ni) in workload.notes" :key="ni">
-                      <li x-text="note"></li>
-                    </template>
-                  </ul>
-                </template>
-                </details>
-              </div>
-            </template>
-
-            <div class="form-actions">
-              <button class="btn btn-secondary btn-sm" type="button" @click="setBenchTab('create', 'personal')">Make a task set from this work</button>
-              <span class="scope-note">Then compare models on it.</span>
             </div>
-          </div>
-        </section>
-
-        <!-- Projects -->
-        <section class="view view-projects" x-show="view === 'projects' && !selectedProjectId" x-cloak>
-          <div class="view-inner">
-            <div class="search-field-wrap">
+            <div class="search-field-wrap work-search-field">
               <svg class="icon search-field-icon"><use href="#i-search"></use></svg>
               <input
                 class="input search-view-input"
                 type="search"
-                placeholder="Search projects and sessions…"
-                aria-label="Search projects and sessions"
+                placeholder="Search projects, sessions and fixes…"
+                aria-label="Search projects, sessions and fixes"
                 x-model="searchQuery"
                 @input="onSearchInput()"
-                @keydown.down.prevent="moveSearchSelection(1)"
-                @keydown.up.prevent="moveSearchSelection(-1)"
-                @keydown.enter.prevent="openSelectedSearchResult()"
+                @keydown.enter.prevent="runSearch()"
               />
-              <button class="icon-btn clear-btn" type="button" x-show="searchQuery" @click="navigate('#/projects')" aria-label="Clear search">
+              <button class="icon-btn clear-btn" type="button" x-show="searchQuery || hasWorkFilters()" @click="clearSearch()" aria-label="Clear search">
                 <svg class="icon"><use href="#i-close"></use></svg>
               </button>
             </div>
-            <div class="moved-card" x-show="!searchQuery.trim()">
+            <div class="work-filter-grid" aria-label="Search filters">
+              <select class="select-input" aria-label="Filter by agent" x-model="workFilterSource" @change="onWorkFilterChange()">
+                <option value="">All agents</option>
+                <template x-for="src in (workFilters.sources || [])" :key="'wf-src-' + src.name">
+                  <option :value="src.name" x-text="sourceLabel(src.name) + ' (' + src.sessions + ')'"></option>
+                </template>
+              </select>
+              <select class="select-input" aria-label="Filter by model" x-model="workFilterModel" @change="onWorkFilterChange()">
+                <option value="">All models</option>
+                <template x-for="m in (workFilters.models || [])" :key="'wf-model-' + m.name">
+                  <option :value="m.name" x-text="m.name"></option>
+                </template>
+              </select>
+              <select class="select-input" aria-label="Filter by project" x-model="workFilterProject" @change="onWorkFilterChange()">
+                <option value="">All projects</option>
+                <template x-for="p in (projects || [])" :key="'wf-proj-' + p.id">
+                  <option :value="String(p.id)" x-text="headingText(p.name)"></option>
+                </template>
+              </select>
+              <div class="work-date-row">
+                <label class="inline-field"><span>From</span><input class="input date-input" type="date" x-model="workFilterFrom" @change="onWorkFilterChange()" aria-label="Sessions from date" /></label>
+                <label class="inline-field"><span>To</span><input class="input date-input" type="date" x-model="workFilterTo" @change="onWorkFilterChange()" aria-label="Sessions to date" /></label>
+              </div>
+              <button class="link-btn work-clear-filters" type="button" x-show="hasWorkFilters()" @click="clearWorkFilters()">Clear filters</button>
+            </div>
+            <div class="state state-error" role="alert" x-show="projectsError">
+              <span x-text="projectsError"></span>
+              <button class="btn btn-secondary btn-sm" type="button" @click="loadProjects()">Retry</button>
+            </div>
+            <div class="state" x-show="projectsLoading && projects.length === 0">Loading projects…</div>
+            <div class="state" x-show="!projectsLoading && !projectsError && filteredProjects().length === 0" x-text="projects.length === 0 ? 'No projects indexed yet.' : 'No project name or folder matches.'"></div>
+            <div class="work-project-list table-scroll" x-show="filteredProjects().length > 0">
+              <table class="data-table compact sortable work-project-table">
+                <thead>
+                  <tr>
+                    <th scope="col" :aria-sort="ariaSort('name')"><button class="th-sort" type="button" @click="sortProjects('name')">Project<span class="sort-mark" x-text="sortMark('name')"></span></button></th>
+                    <th scope="col" class="num" :aria-sort="ariaSort('sessions')"><button class="th-sort" type="button" @click="sortProjects('sessions')">Sessions<span class="sort-mark" x-text="sortMark('sessions')"></span></button></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="p in filteredProjects()" :key="p.id">
+                    <tr class="clickable" :class="{ selected: Number(selectedProjectId) === Number(p.id) }" @click="openProjectDetail(p.id)">
+                      <td class="cell-main">
+                        <div class="project-cell">
+                          <span class="monogram" x-text="projectMonogram(p.name)"></span>
+                          <a class="table-link" :href="'#/work?id=' + p.id" @click.prevent.stop="openProjectDetail(p.id)" x-text="headingText(p.name)"></a>
+                        </div>
+                        <div class="cell-sub mono" :title="p.root_path" x-text="p.root_path"></div>
+                      </td>
+                      <td class="num" x-text="fmtNum(p.sessions)"></td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </aside>
+        </section>
+
+        <!-- Work: selected project header and tabs -->
+        <section class="view view-work-detail-head" x-show="view === 'projects' && selectedProjectId && !workSearchActive()" x-cloak>
+          <div class="view-inner">
+            <div class="project-header-bar" x-show="view === 'projects' && selectedProjectId">
+                <div class="project-header-row">
+                  <div class="project-header-main">
+                    <button class="link-btn project-back" type="button" @click="closeProjectDetail()">← Work</button>
+                    <h2 class="project-header-title" x-text="headingText(selectedProjectIntel()?.name || selectedProject()?.name || ('Project #' + selectedProjectId))"></h2>
+                    <div class="project-header-path mono" x-text="selectedProjectIntel()?.path || selectedProject()?.root_path || ''"></div>
+                    <div class="project-header-meta">
+                      <span x-text="pluralize(selectedProjectIntel()?.session_count ?? selectedProject()?.sessions ?? 0, 'session')"></span>
+                      <span aria-hidden="true">·</span>
+                      <span x-text="'Last active ' + (formatRelativeShort(selectedProjectIntel()?.last_active_at) || 'unknown')"></span>
+                      <span aria-hidden="true" x-show="(selectedProjectIntel()?.active_sources || []).length">·</span>
+                      <span x-text="(selectedProjectIntel()?.active_sources || []).map((s) => sourceLabel(s)).join(', ')"></span>
+                      <span aria-hidden="true" x-show="(selectedProjectIntel()?.active_models || []).length">·</span>
+                      <span :title="(selectedProjectIntel()?.active_models || []).join(', ')" x-show="(selectedProjectIntel()?.active_models || []).length" x-text="pluralize((selectedProjectIntel()?.active_models || []).length, 'model')"></span>
+                    </div>
+                  </div>
+                  <div class="project-header-actions">
+                    <button class="btn btn-primary btn-sm" type="button" @click="setProjectTab('handoff')">Continue in another agent</button>
+                    <button class="btn btn-secondary btn-sm" type="button" @click="askRemoveProject()" title="Remove this project's indexed sessions. Files on disk are not touched."><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove from index</button>
+                  </div>
+                </div>
+                <div class="category-tabs project-subtabs" role="tablist" aria-label="Project sections">
+                  <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'intelligence' }" :aria-selected="projectTab === 'intelligence' ? 'true' : 'false'" @click="setProjectTab('intelligence')">Overview</button>
+                  <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'handoff' }" :aria-selected="projectTab === 'handoff' ? 'true' : 'false'" @click="setProjectTab('handoff')">Handoff</button>
+                  <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'optimizer' }" :aria-selected="projectTab === 'optimizer' ? 'true' : 'false'" @click="setProjectTab('optimizer')">Context files</button>
+                  <button class="category-tab" type="button" role="tab" :class="{ active: projectTab === 'sessions' }" :aria-selected="projectTab === 'sessions' ? 'true' : 'false'" @click="setProjectTab('sessions')">Sessions</button>
+                </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Work search results -->
+        <section class="view view-work-search" x-show="view === 'projects' && workSearchActive()" x-cloak>
+          <div class="view-inner">
+            <div class="work-search-head">
+              <div>
+                <h2 class="section-title">Search</h2>
+                <span class="scope-note" x-show="searchState === 'results'" x-text="lastSearchQuery ? 'Results for “' + lastSearchQuery + '”' : 'Sessions that match these filters'"></span>
+              </div>
+              <button class="btn btn-secondary btn-sm" type="button" x-show="searchQuery || hasWorkFilters()" @click="clearSearch()">Clear search</button>
+            </div>
+            <template x-if="searchState === 'searching'">
+              <div class="state">Searching…</div>
+            </template>
+            <template x-if="searchState === 'error'">
+              <div class="state state-error" role="alert">
+                <span x-text="searchError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="runSearch()">Retry</button>
+              </div>
+            </template>
+            <template x-if="searchState === 'empty'">
+              <div class="project-search">
+                <div class="state">No projects, sessions or fixes match<span x-show="lastSearchQuery"> “<span x-text="lastSearchQuery"></span>”</span>.</div>
+              </div>
+            </template>
+            <div class="project-search" x-show="searchState === 'results'">
+              <template x-if="(workProjectsResults || []).length > 0">
+                <section class="work-result-section">
+                  <h3 class="subsection-title">Projects</h3>
+                  <div class="work-project-results">
+                    <template x-for="p in workProjectsResults" :key="'wr-proj-' + p.id">
+                      <button class="work-project-result" type="button" @click="openProjectDetail(p.id)">
+                        <span class="monogram" x-text="projectMonogram(p.name)"></span>
+                        <span class="work-project-result-main">
+                          <strong x-text="headingText(p.name)"></strong>
+                          <span class="mono cell-sub" x-text="p.root_path"></span>
+                        </span>
+                        <span class="scope-note" x-text="pluralize(p.sessions, 'session') + ' · ' + fmtCompact(p.total_tokens) + ' tokens'"></span>
+                      </button>
+                    </template>
+                  </div>
+                </section>
+              </template>
+              <section class="work-result-section" x-show="(searchResults || []).length > 0">
+                <h3 class="subsection-title">Sessions <span class="scope-note" x-text="'(' + (searchResults || []).length + ')'"></span></h3>
+                <div class="search-results" role="list">
+                  <template x-for="(hit, idx) in searchResults" :key="hit.session_id">
+                    <button class="search-result" type="button" role="listitem" :class="{ selected: searchSelectedIndex === idx }" @click="jumpToSession(hit.session_id)">
+                      <div class="search-result-head">
+                        <span class="search-result-title" x-text="hit.session_title || hit.session_id"></span>
+                        <span class="search-result-meta">
+                          <span x-text="sourceLabel(hit.source_name)"></span>
+                          <template x-if="hit.project_name"><span><span aria-hidden="true">·</span><span x-text="hit.project_name"></span></span></template>
+                          <template x-if="hit.primary_model"><span><span aria-hidden="true">·</span><span class="mono" x-text="hit.primary_model"></span></span></template>
+                          <template x-if="hit.started_at"><span><span aria-hidden="true">·</span><span x-text="formatShortDate(hit.started_at)"></span></span></template>
+                          <template x-if="hit.matches > 1"><span><span aria-hidden="true">·</span><span x-text="hit.matches + ' matches'"></span></span></template>
+                        </span>
+                      </div>
+                      <div class="search-result-snippet" x-show="hit.snippet" x-html="searchSnippetHtml(hit.snippet)"></div>
+                    </button>
+                  </template>
+                </div>
+              </section>
+              <template x-if="(recallResults || []).length > 0">
+                <section class="recall-block" aria-label="Known fixes">
+                  <h3 class="subsection-title">Known fixes and commands</h3>
+                  <template x-for="(item, rIdx) in (recallResults || [])" :key="'work-recall-' + rIdx + '-' + item.classification">
+                    <div class="recall-item">
+                      <div class="recall-item-head">
+                        <span class="family-tag" x-text="item.classification"></span>
+                        <span class="scope-note" x-text="item.project_name ? (item.project_name + ' (#' + item.project_id + ')') : 'all projects'"></span>
+                        <span class="scope-note" x-show="item.timestamp" x-text="formatShortDate(item.timestamp)"></span>
+                        <button class="link-btn" type="button" x-show="item.session_id" @click="jumpToSession(item.session_id)">Open session →</button>
+                      </div>
+                      <div class="recall-item-snippet" x-text="item.snippet"></div>
+                      <div class="recall-item-command mono" x-show="item.command && item.command !== item.snippet" x-text="item.command || ''"></div>
+                    </div>
+                  </template>
+                </section>
+              </template>
+              <template x-if="searchState === 'results' && (searchResults || []).length === 0 && (workProjectsResults || []).length === 0 && (recallResults || []).length === 0">
+                <div class="state">No results.</div>
+              </template>
+            </div>
+          </div>
+        </section>
+
+        <!-- Work home: continue where you stopped -->
+        <section class="view view-work-home" x-show="view === 'projects' && !selectedProjectId && !workSearchActive()" x-cloak>
+          <div class="view-inner">
+            <div class="moved-card">
               <section class="decision-card" aria-label="Good to continue">
                 <div class="decision-card-head">
                   <h2 class="subsection-title">Good to continue</h2>
@@ -814,120 +844,16 @@
                   <div class="state state-sm" x-text="isDateRangeKind('all') ? 'No projects indexed yet. Rescan local data to get started.' : 'No projects were active in the selected date range.'"></div>
                 </template>
               </section>
-
             </div>
-            <div class="view-toolbar">
-              <h2 class="section-title">Projects</h2>
-            </div>
-            <div class="state state-error" role="alert" x-show="projectsError">
-              <span x-text="projectsError"></span>
-              <button class="btn btn-secondary btn-sm" type="button" @click="loadProjects()">Retry</button>
-            </div>
-            <div class="state" x-show="projectsLoading && projects.length === 0">Loading projects…</div>
-            <div class="state" x-show="!projectsLoading && !projectsError && filteredProjects().length === 0" x-text="projects.length === 0 ? 'No projects indexed yet.' : 'No project name or folder matches.'"></div>
-            <div class="table-scroll" x-show="filteredProjects().length > 0">
-              <table class="data-table sortable">
-                <thead>
-                  <tr>
-                    <th scope="col" :aria-sort="ariaSort('name')"><button class="th-sort" type="button" @click="sortProjects('name')">Project<span class="sort-mark" x-text="sortMark('name')"></span></button></th>
-                    <th scope="col" :aria-sort="ariaSort('primary_language')"><button class="th-sort" type="button" @click="sortProjects('primary_language')">Language<span class="sort-mark" x-text="sortMark('primary_language')"></span></button></th>
-                    <th scope="col" class="num" :aria-sort="ariaSort('sessions')"><button class="th-sort" type="button" @click="sortProjects('sessions')">Sessions<span class="sort-mark" x-text="sortMark('sessions')"></span></button></th>
-                    <th scope="col" class="num" :aria-sort="ariaSort('total_tokens')"><button class="th-sort" type="button" @click="sortProjects('total_tokens')">Tokens<span class="sort-mark" x-text="sortMark('total_tokens')"></span></button></th>
-                    <th scope="col" class="num" :aria-sort="ariaSort('estimated_cost_usd')"><button class="th-sort" type="button" @click="sortProjects('estimated_cost_usd')">Est. cost<span class="sort-mark" x-text="sortMark('estimated_cost_usd')"></span></button></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <template x-for="p in firstOf(filteredProjects(), 'projects', 12)" :key="p.id">
-                    <tr class="clickable" @click="openProjectDetail(p.id)">
-                      <td class="cell-main">
-                        <div class="project-cell">
-                          <span class="monogram" x-text="projectMonogram(p.name)"></span>
-                          <a class="table-link" :href="'#/projects?id=' + p.id" @click.prevent.stop="openProjectDetail(p.id)" x-text="headingText(p.name)"></a>
-                        </div>
-                        <div class="cell-sub mono" :title="p.root_path" x-text="p.root_path"></div>
-                        <div class="cell-sub" x-show="p.has_agents_md || p.has_claude_md">
-                          <span x-show="p.has_agents_md">AGENTS.md</span>
-                          <span x-show="p.has_agents_md && p.has_claude_md" aria-hidden="true"> · </span>
-                          <span x-show="p.has_claude_md">CLAUDE.md</span>
-                        </div>
-                      </td>
-                      <td x-text="p.primary_language || '—'"></td>
-                      <td class="num" x-text="fmtNum(p.sessions)"></td>
-                      <td class="num" x-text="fmtCompact(p.total_tokens)"></td>
-                      <td class="num" x-text="fmtUsd(p.estimated_cost_usd)"></td>
-                    </tr>
-                  </template>
-                </tbody>
-              </table>
-            </div>
-            <button class="link-btn show-more" type="button" x-show="(filteredProjects() || []).length > 12" @click="openLists['projects'] = !openLists['projects']" x-text="openLists['projects'] ? 'Show fewer' : 'Show all ' + (filteredProjects() || []).length"></button>
-            <div class="project-search" x-show="searchQuery.trim()">
-            <template x-if="searchState === 'searching'">
-              <div class="state">Searching…</div>
-            </template>
-            <template x-if="searchState === 'error'">
-              <div class="state state-error" role="alert">
-                <span x-text="searchError"></span>
-                <button class="btn btn-secondary btn-sm" type="button" @click="runSearch()">Retry</button>
-              </div>
-            </template>
-            <template x-if="searchState === 'empty'">
-              <div class="state">No sessions mention “<span x-text="lastSearchQuery"></span>”.</div>
-            </template>
-            <section class="recall-block" aria-label="Recalled knowledge" x-show="(searchState === 'results' || searchState === 'empty') && (recallResults || []).length > 0">
-                <h2 class="section-title">Known fixes and commands</h2>
-                <template x-for="(item, rIdx) in (recallResults || [])" :key="'recall-' + rIdx + '-' + item.classification">
-                  <div class="recall-item">
-                    <div class="recall-item-head">
-                      <span class="family-tag" x-text="item.classification"></span>
-                      <span class="scope-note" x-text="item.project_name ? (item.project_name + ' (#' + item.project_id + ')') : 'all projects'"></span>
-                      <span class="scope-note" x-show="item.session_id" x-text="'session ' + (item.session_id || '')"></span>
-                      <span class="scope-note" x-show="item.timestamp" x-text="formatShortDate(item.timestamp)"></span>
-                    </div>
-                    <div class="recall-item-snippet" x-text="item.snippet"></div>
-                    <div class="recall-item-command mono" x-show="item.command" x-text="item.command || ''"></div>
-                    <div class="scope-note recall-item-evidence" x-show="(item.evidence_refs || []).length" x-text="'evidence: ' + (item.evidence_refs || []).slice(0, 4).join(', ')"></div>
-                  </div>
-                </template>
+            <section class="section work-welcome">
+              <h2 class="section-title">One place for projects and sessions</h2>
+              <p class="scope-note">Pick a project on the left to see its overview, handoff and context files. Type in the search to find projects, sessions, messages and known fixes across everything.</p>
             </section>
-            <template x-if="searchState === 'results'">
-              <div>
-              <h2 class="section-title">Sessions</h2>
-              <div class="search-results" role="list">
-                <template x-for="(hit, idx) in searchResults" :key="hit.session_id + '-' + hit.seq">
-                  <button
-                    class="search-result"
-                    type="button"
-                    role="listitem"
-                    :class="{ selected: searchSelectedIndex === idx }"
-                    @click="jumpToSession(hit.session_id)"
-                  >
-                    <div class="search-result-head">
-                      <span class="search-result-title" x-text="hit.session_title || hit.session_id"></span>
-                      <span class="search-result-meta">
-                        <span x-text="sourceLabel(hit.source_name)"></span>
-                        <span aria-hidden="true">·</span>
-                        <span x-text="roleLabel(hit.role)"></span>
-                        <template x-if="hit.tool_name">
-                          <span>
-                            <span aria-hidden="true">·</span>
-                            <span class="mono" x-text="hit.tool_name"></span>
-                          </span>
-                        </template>
-                      </span>
-                    </div>
-                    <div class="search-result-snippet" x-html="searchSnippetHtml(hit.snippet)"></div>
-                  </button>
-                </template>
-              </div>
-              </div>
-            </template>
-            </div>
           </div>
         </section>
 
         <!-- Project Intelligence -->
-        <section class="view view-project-intel" x-show="view === 'projects' && selectedProjectId && projectTab === 'intelligence'" x-cloak>
+        <section class="view view-project-intel" x-show="view === 'projects' && selectedProjectId && projectTab === 'intelligence' && !workSearchActive()" x-cloak>
           <div class="view-inner">
             <div class="state" x-show="projectIntelLoading && !projectIntel">Loading project intelligence…</div>
             <div class="state state-error" role="alert" x-show="projectIntelError">
@@ -1058,7 +984,7 @@
         </section>
 
         <!-- Project Handoff -->
-        <section class="view view-project-handoff" x-show="view === 'projects' && selectedProjectId && projectTab === 'handoff'" x-cloak>
+        <section class="view view-project-handoff" x-show="view === 'projects' && selectedProjectId && projectTab === 'handoff' && !workSearchActive()" x-cloak>
           <div class="view-inner">
             <div class="handoff-task-row">
               <label class="inline-field handoff-task-field">
@@ -1141,7 +1067,7 @@
         </section>
 
         <!-- Project Sessions -->
-        <section class="view view-project-sessions" x-show="view === 'projects' && selectedProjectId && projectTab === 'sessions'" x-cloak>
+        <section class="view view-project-sessions" x-show="view === 'projects' && selectedProjectId && projectTab === 'sessions' && !workSearchActive()" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <h2 class="section-title">Project sessions</h2>
@@ -1511,445 +1437,16 @@
           </div>
         </section>
 
-        <!-- Evolution -->
-        <section class="view view-evolution" x-show="view === 'activity' && activityTab === 'timeline'" x-cloak>
-          <div class="view-inner">
-            <div class="evolution-controls">
-              <label class="inline-field">
-                <span>Metric</span>
-                <select class="select-input select-compact" x-model="evolutionMetric" @change="loadEvolution()">
-                  <option value="sessions">Sessions</option>
-                  <option value="tokens_with_cache">Processed tokens</option>
-                  <option value="tokens">New tokens (without cache)</option>
-                  <option value="cost">Estimated cost</option>
-                  <option value="tool_calls">Tool calls</option>
-                  <option value="active_projects">Active projects</option>
-                  <option value="corrections">Correction signals</option>
-                  <option value="errors">Error signals</option>
-                </select>
-              </label>
-              <label class="inline-field">
-                <span>Breakdown</span>
-                <select class="select-input select-compact" x-model="evolutionBreakdown" @change="loadEvolution()">
-                  <option value="none">None</option>
-                  <option value="family">Family</option>
-                  <option value="model">Model</option>
-                  <option value="source">Agent source</option>
-                  <option value="project">Project</option>
-                </select>
-              </label>
-              <div class="segmented" role="group" aria-label="Display">
-                <button class="seg-btn" type="button" :class="{ active: evolutionMode === 'total' }" :aria-pressed="evolutionMode === 'total' ? 'true' : 'false'" @click="evolutionMode = 'total'; renderEvolutionChart()">Total</button>
-                <button class="seg-btn" type="button" :class="{ active: evolutionMode === 'stacked' }" :aria-pressed="evolutionMode === 'stacked' ? 'true' : 'false'" @click="evolutionMode = 'stacked'; renderEvolutionChart()">By group</button>
-                <button class="seg-btn" type="button" :class="{ active: evolutionMode === 'percentage' }" :aria-pressed="evolutionMode === 'percentage' ? 'true' : 'false'" @click="evolutionMode = 'percentage'; renderEvolutionChart()">Share</button>
-              </div>
-              <div class="segmented" role="group" aria-label="Chart style">
-                <button class="seg-btn" type="button" :class="{ active: chartStyle === 'bars' }" :aria-pressed="chartStyle === 'bars' ? 'true' : 'false'" @click="setChartStyle('bars')">Bars</button>
-                <button class="seg-btn" type="button" :class="{ active: chartStyle === 'lines' }" :aria-pressed="chartStyle === 'lines' ? 'true' : 'false'" @click="setChartStyle('lines')">Lines</button>
-              </div>
+        <!-- Trends: built by trends.js -->
+        <section class="view view-trends" x-show="view === 'activity' && activityTab === 'trends'" x-cloak>
+          <div class="view-inner" x-show="trendsError || (trendsLoading && !trendsShown)">
+            <div class="state" x-show="trendsLoading && !trendsShown">Reading your history. The first time after an update takes a few seconds.</div>
+            <div class="state state-error" role="alert" x-show="trendsError">
+              <span x-text="trendsError"></span>
+              <button class="btn btn-secondary btn-sm" type="button" @click="loadTrends()">Retry</button>
             </div>
-
-            <template x-if="evolutionError">
-              <div class="state state-error" role="alert">
-                <span x-text="evolutionError"></span>
-                <button class="btn btn-secondary btn-sm" type="button" @click="loadEvolution()">Retry</button>
-              </div>
-            </template>
-            <section class="comparison-panel trend-compare" aria-label="Compare with an earlier period">
-              <div class="comparison-header">
-                <label class="inline-field">
-                  <span class="comparison-title">Compare with</span>
-                  <select class="select-input" x-model="compareMode" @change="setCompareMode()" aria-label="Period to compare with">
-                    <option value="previous">The period before</option>
-                    <option value="previous_month">One month earlier</option>
-                    <option value="previous_year">One year earlier</option>
-                    <option value="none">Nothing</option>
-                  </select>
-                </label>
-                <span class="comparison-range" x-show="trendComparison" x-text="comparisonRangeLabel()"></span>
-              </div>
-              <p class="scope-note" x-show="dateRangeResolved().kind === 'all' && compareMode !== 'none'">All time has nothing before it. Choose a period: <template x-for="k in ['7d', '30d', '90d']" :key="k"><button class="link-btn compare-period" type="button" @click="setDateRange(k)" x-text="{ '7d': '7 days', '30d': '30 days', '90d': '90 days' }[k]"></button></template></p>
-              <p class="scope-note" x-show="trendComparisonNote" x-text="trendComparisonNote"></p>
-              <div class="comparison-grid" x-show="trendComparison">
-                <template x-for="change in (trendComparison?.changes || [])" :key="change.key">
-                  <div class="comparison-item">
-                    <div class="comparison-label" x-text="change.label"></div>
-                    <div class="comparison-current" x-text="trendValue(change.current, change.unit)"></div>
-                    <div class="comparison-delta" :class="comparisonDirection(change)" x-text="comparisonChange(change)"></div>
-                    <div class="comparison-vs">before: <span x-text="trendValue(change.previous, change.unit)"></span></div>
-                  </div>
-                </template>
-              </div>
-            </section>
-            <template x-if="evolutionLoading && !evolution">
-              <div class="state">Loading historical activity…</div>
-            </template>
-
-            <template x-if="evolution">
-              <div>
-                <section class="section">
-                  <div class="section-header">
-                    <h2 class="section-title">Historical activity</h2>
-                    <span class="scope-note" x-text="evolutionScopeNote()"></span>
-                  </div>
-                  <template x-if="evolution.buckets.length === 0">
-                    <div class="state">No activity recorded in this period.</div>
-                  </template>
-                  <template x-if="evolution.buckets.length > 0">
-                    <div>
-                      <div class="chart-wrap evolution-chart-wrap">
-                        <div id="chart-evolution" class="usage-chart" role="img" aria-label="Historical activity chart. A tabular alternative is available below."></div>
-                      </div>
-                      <div class="chart-legend-row" x-show="evolutionLegend().length > 0">
-                        <div class="chart-legend">
-                          <template x-for="item in evolutionLegend()" :key="item.key">
-                            <button
-                              class="legend-item legend-button"
-                              type="button"
-                              :class="{ dimmed: !isEvolutionSeriesVisible(item.key) }"
-                              :aria-pressed="isEvolutionSeriesVisible(item.key) ? 'true' : 'false'"
-                              :title="'Click to toggle · double-click to isolate'"
-                              @click="toggleEvolutionSeries(item.key)"
-                              @dblclick="isolateEvolutionSeries(item.key)"
-                            >
-                              <span class="legend-swatch" :style="'background:' + item.color"></span>
-                              <span class="legend-name" x-text="item.label"></span>
-                            </button>
-                          </template>
-                        </div>
-                        <button class="link-btn legend-reset" type="button" x-show="hasHiddenEvolutionSeries()" @click="resetEvolutionSeries()">Reset</button>
-                      </div>
-                      <details class="data-details">
-                        <summary>Historical activity data table</summary>
-                        <div class="table-scroll">
-                          <table class="data-table compact">
-                            <thead>
-                              <tr>
-                                <th scope="col">Period</th>
-                                <th scope="col" class="num">Sessions</th>
-                                <th scope="col" class="num">Tokens</th>
-                                <th scope="col" class="num">Est. API-equiv cost</th>
-                                <th scope="col" class="num">Tool calls</th>
-                                <th scope="col" class="num">Active projects</th>
-                                <th scope="col" class="num">Corrections</th>
-                                <th scope="col" class="num">Errors</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <template x-for="b in evolution.buckets" :key="b.start">
-                                <tr>
-                                  <td class="mono" x-text="formatBucketLabel(b.start, evolution.granularity)"></td>
-                                  <td class="num" x-text="fmtNum(b.sessions)"></td>
-                                  <td class="num" x-text="fmtCompact(b.tokens)"></td>
-                                  <td class="num" x-text="fmtUsd(b.cost_usd)"></td>
-                                  <td class="num" x-text="fmtNum(b.tool_calls)"></td>
-                                  <td class="num" x-text="fmtNum(b.active_projects)"></td>
-                                  <td class="num" x-text="fmtNum(b.corrections)"></td>
-                                  <td class="num" x-text="fmtNum(b.errors)"></td>
-                                </tr>
-                              </template>
-                            </tbody>
-                          </table>
-                        </div>
-                      </details>
-                      <details class="data-details" x-show="evolution.series.length > 0">
-                        <summary>All categories (<span x-text="evolution.series.length"></span>)</summary>
-                        <div class="table-scroll">
-                          <table class="data-table compact">
-                            <thead>
-                              <tr>
-                                <th scope="col">Category</th>
-                                <th scope="col" class="num">Total</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <template x-for="s in evolution.series" :key="s.key">
-                                <tr>
-                                  <td class="cell-main" x-text="s.label"></td>
-                                  <td class="num" x-text="fmtEvolutionValue(s.total, evolution.metric)"></td>
-                                </tr>
-                              </template>
-                            </tbody>
-                          </table>
-                        </div>
-                      </details>
-                    </div>
-                  </template>
-                </section>
-
-                <section class="section">
-                  <div class="section-header">
-                    <h2 class="section-title">When you used each agent</h2>
-                  </div>
-                  <div class="table-scroll">
-                    <table class="data-table compact">
-                      <thead>
-                        <tr>
-                          <th scope="col">Source</th>
-                          <th scope="col">First observed</th>
-                          <th scope="col">Last observed</th>
-                          <th scope="col" class="num">Active days</th>
-                          <th scope="col" class="num">Active months</th>
-                          <th scope="col" class="num">Sessions</th>
-                          <th scope="col" class="num">Tokens</th>
-                          <th scope="col" class="num">Est. API-equiv cost</th>
-                          <th scope="col" class="num">Recent share</th>
-                          <th scope="col" class="num">Historical share</th>
-                          <th scope="col">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <template x-for="s in evolution.sources" :key="s.name">
-                          <tr>
-                            <td class="cell-main" x-text="s.display_name"></td>
-                            <td class="mono" x-text="formatDateOnly(s.first_observed)"></td>
-                            <td class="mono" x-text="formatDateOnly(s.last_observed)"></td>
-                            <td class="num" x-text="fmtNum(s.active_days)"></td>
-                            <td class="num" x-text="fmtNum(s.active_months)"></td>
-                            <td class="num" x-text="fmtNum(s.sessions)"></td>
-                            <td class="num" x-text="fmtCompact(s.tokens)"></td>
-                            <td class="num" x-text="fmtUsd(s.estimated_cost_usd)"></td>
-                            <td class="num" x-text="fmtPercent(s.recent_usage_share)"></td>
-                            <td class="num" x-text="fmtPercent(s.historical_usage_share)"></td>
-                            <td x-text="s.has_recent_activity ? 'Recent activity' : 'No recent activity'"></td>
-                          </tr>
-                        </template>
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                <section class="section">
-                  <div class="section-header">
-                    <h2 class="section-title">When you used each model</h2>
-                    <span class="scope-note" x-text="pluralize(evolution.multi_model_sessions, 'multi-model session') + ' in range'"></span>
-                  </div>
-                  <div class="table-scroll">
-                    <table class="data-table compact">
-                      <thead>
-                        <tr>
-                          <th scope="col">Model</th>
-                          <th scope="col">First observed</th>
-                          <th scope="col">Last observed</th>
-                          <th scope="col" class="num">Sessions</th>
-                          <th scope="col" class="num">Tokens</th>
-                          <th scope="col" class="num">Token share</th>
-                          <th scope="col" class="num">Session share</th>
-                          <th scope="col" class="num">Cost share</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <template x-for="m in firstOf(evolution.models, 'evo-models', 8)" :key="m.model">
-                          <tr class="clickable" :class="{ selected: selectedEvolutionModel === m.model }" @click="selectEvolutionModel(m.model)">
-                            <td class="cell-main">
-                              <div class="model-cell">
-                                <span class="model-dot" :style="'background:' + modelColor(m.model)"></span>
-                                <span class="mono model-name-text" x-text="m.raw_model || m.model"></span>
-                                <span class="family-tag" x-text="familyLabel(m.model_family)"></span>
-                              </div>
-                            </td>
-                            <td class="mono" x-text="formatDateOnly(m.first_observed)"></td>
-                            <td class="mono" x-text="formatDateOnly(m.last_observed)"></td>
-                            <td class="num" x-text="fmtNum(m.sessions)"></td>
-                            <td class="num" x-text="fmtCompact(m.tokens)"></td>
-                            <td class="num" x-text="fmtPercent(m.token_share)"></td>
-                            <td class="num" x-text="fmtPercent(m.session_share)"></td>
-                            <td class="num" x-text="fmtPercent(m.cost_share)"></td>
-                          </tr>
-                        </template>
-                      </tbody>
-                    </table>
-                  </div>
-                    <button class="link-btn show-more" type="button" x-show="(evolution.models || []).length > 8" @click="openLists['evo-models'] = !openLists['evo-models']" x-text="openLists['evo-models'] ? 'Show fewer' : 'Show all ' + (evolution.models || []).length"></button>
-                  <template x-if="selectedModelHistory()">
-                    <div class="model-monthly">
-                      <h3 class="subsection-title">Monthly usage: <span class="mono" x-text="selectedModelHistory().model"></span></h3>
-                      <template x-if="selectedModelHistory().monthly_usage.length === 0">
-                        <div class="state state-sm">No monthly usage in this period.</div>
-                      </template>
-                      <template x-if="selectedModelHistory().monthly_usage.length > 0">
-                        <div class="table-scroll">
-                          <table class="data-table compact">
-                            <thead>
-                              <tr>
-                                <th scope="col">Month</th>
-                                <th scope="col" class="num">Sessions</th>
-                                <th scope="col" class="num">Tokens</th>
-                                <th scope="col" class="num">Est. API-equiv cost</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <template x-for="mu in selectedModelHistory().monthly_usage" :key="mu.month">
-                                <tr>
-                                  <td class="mono" x-text="mu.month"></td>
-                                  <td class="num" x-text="fmtNum(mu.sessions)"></td>
-                                  <td class="num" x-text="fmtCompact(mu.tokens)"></td>
-                                  <td class="num" x-text="fmtUsd(mu.cost_usd)"></td>
-                                </tr>
-                              </template>
-                            </tbody>
-                          </table>
-                        </div>
-                      </template>
-                    </div>
-                  </template>
-                  <details class="data-details" x-show="evolution.model_transitions.length > 0">
-                    <summary>Model transitions within sessions</summary>
-                    <div class="table-scroll">
-                      <table class="data-table compact">
-                        <thead>
-                          <tr>
-                            <th scope="col">From</th>
-                            <th scope="col">To</th>
-                            <th scope="col" class="num">Transitions</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <template x-for="(t, idx) in evolution.model_transitions" :key="t.from_model + '|' + t.to_model + '|' + idx">
-                            <tr>
-                              <td class="mono" x-text="t.from_model"></td>
-                              <td class="mono" x-text="t.to_model"></td>
-                              <td class="num" x-text="fmtNum(t.count)"></td>
-                            </tr>
-                          </template>
-                        </tbody>
-                      </table>
-                    </div>
-                  </details>
-                </section>
-
-                <section class="section">
-                  <div class="section-header">
-                    <h2 class="section-title">When you worked on each project</h2>
-                    <div class="models-controls">
-                      <label class="inline-field">
-                        <span>Filter</span>
-                        <select class="select-input select-compact" x-model="projectLifecycleFilter">
-                          <option value="all">All projects</option>
-                          <option value="recent">Recently active (≤30 days)</option>
-                          <option value="new">Newly observed (≤30 days)</option>
-                          <option value="returning">Returning (≥60-day gap)</option>
-                          <option value="inactive30">Inactive 30+ days</option>
-                          <option value="inactive90">Inactive 90+ days</option>
-                          <option value="inactive180">Inactive 180+ days</option>
-                        </select>
-                      </label>
-                    </div>
-                  </div>
-                  <div class="scope-note lifecycle-note">Returning means at least <span x-text="evolution.returning_gap_days"></span> days between observed active days. Inactivity is an observed signal, not a claim that a project was abandoned.</div>
-                  <template x-if="filteredEvolutionProjects().length === 0">
-                    <div class="state state-sm">No projects match this filter.</div>
-                  </template>
-                  <template x-if="filteredEvolutionProjects().length > 0">
-                    <div class="table-scroll">
-                      <table class="data-table compact">
-                        <thead>
-                          <tr>
-                            <th scope="col">Project</th>
-                            <th scope="col">First activity</th>
-                            <th scope="col">Last activity</th>
-                            <th scope="col" class="num">Active days</th>
-                            <th scope="col" class="num">Sessions</th>
-                            <th scope="col">Models</th>
-                            <th scope="col" class="num">Tokens</th>
-                            <th scope="col" class="num">Est. API-equiv cost</th>
-                            <th scope="col" class="num">Tool calls</th>
-                            <th scope="col" class="num">Corrections</th>
-                            <th scope="col" class="num">Errors</th>
-                            <th scope="col" class="num">Last observed</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <template x-for="p in firstOf(filteredEvolutionProjects(), 'evo-projects', 8)" :key="p.id">
-                            <tr class="clickable" @click="openProjectSessions(p.id)">
-                              <td class="cell-main">
-                                <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
-                                <div class="cell-sub" x-show="p.returning">Returning (≥<span x-text="evolution.returning_gap_days"></span>-day gap)</div>
-                              </td>
-                              <td class="mono" x-text="formatDateOnly(p.first_activity)"></td>
-                              <td class="mono" x-text="formatDateOnly(p.last_activity)"></td>
-                              <td class="num" x-text="fmtNum(p.active_days)"></td>
-                              <td class="num" x-text="fmtNum(p.sessions)"></td>
-                              <td class="cell-sub" :title="(p.models || []).join(', ')" x-text="(p.models || []).slice(0, 2).join(', ') + ((p.models || []).length > 2 ? ' +' + (p.models.length - 2) : '')"></td>
-                              <td class="num" x-text="fmtCompact(p.total_tokens)"></td>
-                              <td class="num" x-text="fmtUsd(p.estimated_cost_usd)"></td>
-                              <td class="num" x-text="fmtNum(p.tool_calls)"></td>
-                              <td class="num" x-text="fmtNum(p.corrections)"></td>
-                              <td class="num" x-text="fmtNum(p.errors)"></td>
-                              <td class="num" x-text="formatDaysSince(p.days_since_last_activity)"></td>
-                            </tr>
-                          </template>
-                        </tbody>
-                      </table>
-                    </div>
-                    <button class="link-btn show-more" type="button" x-show="(filteredEvolutionProjects() || []).length > 8" @click="openLists['evo-projects'] = !openLists['evo-projects']" x-text="openLists['evo-projects'] ? 'Show fewer' : 'Show all ' + (filteredEvolutionProjects() || []).length"></button>
-                  </template>
-                </section>
-
-              </div>
-            </template>
           </div>
-        </section>
-
-        <!-- Attribution -->
-        <section class="view view-attribution" x-show="view === 'activity' && activityTab === 'attribution'" x-cloak>
-          <div class="view-inner">
-                <section class="section" id="harness-attribution">
-                  <div class="section-header">
-                    <h2 class="section-title">Which agent and model you used most</h2>
-                  </div>
-                  <template x-if="harnessAttributionError">
-                    <div class="state state-error" role="alert">
-                      <span x-text="harnessAttributionError"></span>
-                      <button class="btn btn-secondary btn-sm" type="button" @click="loadHarnessAttribution()">Retry</button>
-                    </div>
-                  </template>
-                  <template x-if="harnessAttributionLoading && !harnessAttribution">
-                    <div class="state state-sm">Loading harness attribution.</div>
-                  </template>
-                  <template x-if="harnessAttribution">
-                    <div>
-                      <template x-if="(harnessAttribution.cells || []).length === 0">
-                        <div class="state state-sm">No sessions in this period.</div>
-                      </template>
-                      <div class="table-scroll attribution-table-wrap" x-show="(harnessAttribution.cells || []).length > 0">
-                        <table class="data-table compact attribution-table">
-                          <thead>
-                            <tr>
-                              <th scope="col">Agent</th>
-                              <th scope="col">Model</th>
-                              <th scope="col" class="num">Sessions</th>
-                              <th scope="col" class="num">Tool calls</th>
-                              <th scope="col" class="num">Errors per 100 calls</th>
-                              <th scope="col" class="num">Est. cost</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            <template x-for="cell in firstOf(attributionRows(), 'attribution', 12)" :key="cell.harness + '|' + cell.model + '|' + cell.archetype">
-                              <tr :title="cell.comparable ? null : plainText(cell.caveat)">
-                                <td x-text="sourceLabel(cell.harness)"></td>
-                                <td class="mono" x-text="cell.model"></td>
-                                <td class="num" x-text="fmtNum(cell.sessions)"></td>
-                                <td class="num" x-text="fmtNum(cell.tool_calls)"></td>
-                                <td class="num" x-text="cell.tool_calls ? Number(cell.errors_per_100_tool_calls || 0).toFixed(1) : '—'"></td>
-                                <td class="num" x-text="fmtUsd(cell.estimated_cost_usd)"></td>
-                              </tr>
-                            </template>
-                          </tbody>
-                        </table>
-                      </div>
-                      <button class="link-btn show-more" type="button" x-show="(harnessAttribution.cells || []).length > 12" @click="openLists['attribution'] = !openLists['attribution']" x-text="openLists['attribution'] ? 'Show fewer' : 'Show all ' + (harnessAttribution.cells || []).length"></button>
-                      <details class="advanced"><summary>How this is counted</summary>
-                      <ul class="limitations-list" x-show="(harnessAttribution.notes || []).length > 0">
-                        <template x-for="(note, ni) in harnessAttribution.notes" :key="ni">
-                          <li x-text="note"></li>
-                        </template>
-                      </ul>
-                      </details>
-                    </div>
-                  </template>
-                </section>
-          </div>
+          <div class="trends-root" id="trends-root" x-ignore></div>
         </section>
 
         <!-- Insights -->
@@ -2437,7 +1934,7 @@
         </section>
 
         <!-- Optimizer -->
-        <section class="view view-optimizer" x-show="view === 'projects' && selectedProjectId && projectTab === 'optimizer'" x-cloak>
+        <section class="view view-optimizer" x-show="view === 'projects' && selectedProjectId && projectTab === 'optimizer' && !workSearchActive()" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <div class="toolbar-group">
@@ -5811,14 +5308,14 @@
   </div>
 
   <div class="palette-backdrop" x-show="searchPaletteOpen" x-cloak @click.self="closePalette()">
-    <div class="palette" role="dialog" aria-modal="true" aria-label="Search sessions">
+    <div class="palette" role="dialog" aria-modal="true" aria-label="Search projects, sessions and fixes">
       <div class="palette-input-row">
         <svg class="icon palette-icon"><use href="#i-search"></use></svg>
         <input
           class="palette-input"
           type="search"
-          placeholder="Search projects and sessions…"
-          aria-label="Search sessions"
+          placeholder="Search projects, sessions and fixes…"
+          aria-label="Search projects, sessions and fixes"
           x-ref="paletteInput"
           x-model="paletteQuery"
           @input="onPaletteInput()"
@@ -5850,7 +5347,7 @@
           </div>
         </template>
         <template x-if="paletteState === 'initial'">
-          <div class="state state-sm">Type to search sessions and project folders.</div>
+          <div class="state state-sm">Type to search projects, sessions and fixes.</div>
         </template>
         <template x-if="paletteState === 'searching'">
           <div class="state state-sm">Searching…</div>
@@ -5864,9 +5361,25 @@
         <template x-if="paletteState === 'empty' && (paletteProjectResults || []).length === 0">
           <div class="state state-sm">No results for "<span x-text="lastPaletteQuery"></span>".</div>
         </template>
-        <template x-if="paletteState === 'results'">
+        <template x-if="(paletteFixResults || []).length > 0">
+          <div class="palette-results palette-fix-results" role="listbox" aria-label="Known fixes">
+            <template x-for="(fix, fi) in paletteFixResults" :key="'palette-fix-' + fi">
+              <button class="palette-result" type="button" role="option" aria-selected="false" @click="openPaletteFix(fix)">
+                <div class="search-result-head">
+                  <span class="search-result-title" x-text="fix.snippet || fix.command || 'Known fix'"></span>
+                  <span class="search-result-meta">
+                    <span class="family-tag" x-text="fix.classification"></span>
+                    <span aria-hidden="true">·</span>
+                    <span x-text="fix.project_name || 'all projects'"></span>
+                  </span>
+                </div>
+              </button>
+            </template>
+          </div>
+        </template>
+        <template x-if="paletteState === 'results' && (paletteResults || []).length > 0">
           <div class="palette-results" role="listbox" aria-label="Search results">
-            <template x-for="(hit, idx) in paletteResults" :key="hit.session_id + '-' + hit.seq">
+            <template x-for="(hit, idx) in paletteResults" :key="hit.session_id">
               <button
                 class="palette-result"
                 type="button"
@@ -5880,11 +5393,11 @@
                   <span class="search-result-title" x-text="hit.session_title || hit.session_id"></span>
                   <span class="search-result-meta">
                     <span x-text="sourceLabel(hit.source_name)"></span>
-                    <span aria-hidden="true">·</span>
-                    <span x-text="roleLabel(hit.role)"></span>
+                    <template x-if="hit.project_name"><span><span aria-hidden="true">·</span><span x-text="hit.project_name"></span></span></template>
+                    <template x-if="hit.primary_model"><span><span aria-hidden="true">·</span><span class="mono" x-text="hit.primary_model"></span></span></template>
                   </span>
                 </div>
-                <div class="search-result-snippet" x-html="searchSnippetHtml(hit.snippet)"></div>
+                <div class="search-result-snippet" x-show="hit.snippet" x-html="searchSnippetHtml(hit.snippet)"></div>
               </button>
             </template>
           </div>

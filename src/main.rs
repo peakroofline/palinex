@@ -15,6 +15,7 @@ mod evolution;
 mod fireworks_settings;
 mod inference;
 mod insights;
+mod model_catalog;
 mod opportunities;
 mod optimizer;
 mod prepared;
@@ -33,6 +34,7 @@ mod semantic_dev;
 mod server;
 mod sources;
 mod tasks;
+mod trends;
 mod window;
 mod workload;
 

@@ -96,7 +96,7 @@ fn parse_bound_day(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
 }
 
-fn parse_timestamp_secs(raw: &str) -> Option<i64> {
+pub(crate) fn parse_timestamp_secs(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

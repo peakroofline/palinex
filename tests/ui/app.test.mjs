@@ -351,3 +351,93 @@ test("every function the page calls exists", () => {
   }
   assert.deepEqual([...missing], []);
 });
+
+function loadTrends() {
+  const context = vm.createContext({});
+  vm.runInContext(read("trends.js") + "\nglobalThis.__trends = PalinexTrends;", context);
+  return context.__trends;
+}
+
+const sampleFacts = {
+  now: Date.UTC(2026, 11, 20, 12) / 1000,
+  daily: [
+    [Date.UTC(2026, 11, 19) / 1000 / 86400, "claude_code", "claude-opus-5-5", 100],
+    [Date.UTC(2026, 11, 19) / 1000 / 86400, "claude_code", "auto", 50],
+    [Date.UTC(2026, 8, 20) / 1000 / 86400, "opencode", "deepseek-v4", 30],
+  ],
+  hourly: [[Math.floor(Date.UTC(2026, 11, 20, 10) / 1000 / 3600), "claude_code", "claude-opus-5-5", 40]],
+  requests: [
+    [Date.UTC(2026, 11, 19, 10) / 1000, "claude_code", "claude-opus-5-5", 60, 4, 1],
+    [Date.UTC(2026, 11, 19, 11) / 1000, "claude_code", "auto", 120, 2, 0],
+  ],
+  work: [[Math.floor(Date.UTC(2026, 11, 19, 10) / 1000 / 3600), 1800]],
+  commits: [[Date.UTC(2026, 11, 19, 12) / 1000, "parser", "claude_code", "claude-opus-5-5"], [Date.UTC(2026, 11, 18, 12) / 1000, "other", null, null]],
+  edits: [[Date.UTC(2026, 11, 19) / 1000 / 86400, "Code", "claude_code", 5]],
+  models: { "claude-opus-5-5": "closed", auto: "unknown", "deepseek-v4": "open" },
+  missing_folders: 2,
+};
+
+test("Trends compare windows follow the range", () => {
+  const T = loadTrends();
+  const range = { kind: "30d", from: "2026-11-21", to: "2026-12-20" };
+  const p = T.periods(sampleFacts, range, "6m");
+  assert.equal(Math.round((p.now.t1 - p.now.t0) / 86400), 30);
+  assert.equal(p.length, 30);
+  assert.equal(Math.round((p.then.t1 - p.then.t0) / 86400), 30);
+  assert.equal(p.then.t1, p.now.t1 - 182 * 86400);
+  const prev = T.periods(sampleFacts, range, "prev");
+  assert.equal(prev.then.t1, p.now.t0);
+  const month = T.periods(sampleFacts, range, "2026-06");
+  assert.equal(month.then.t0, Date.UTC(2026, 5, 1) / 1000);
+  assert.equal(month.then.t1, Date.UTC(2026, 6, 1) / 1000);
+  const day = T.periods(sampleFacts, range, "2026-05-11");
+  assert.equal(day.then.t1, Date.UTC(2026, 4, 12) / 1000);
+  assert.equal(Math.round((day.then.t1 - day.then.t0) / 86400), 30);
+
+  // Long ranges compare the last 30 days with 30 days at the chosen time.
+  const year = { kind: "365d", from: "2025-12-21", to: "2026-12-20" };
+  const y = T.periods(sampleFacts, year, "6m");
+  assert.equal(Math.round((y.current.t1 - y.current.t0) / 86400), 30);
+  assert.equal(y.now.t1 - y.now.t0, 365 * 86400);
+
+  // 24 hours compares by hour, and a preset still meets a 30-day window.
+  const h = T.periods(sampleFacts, { kind: "24h", from: "2026-12-19", to: "2026-12-20" }, "6m");
+  assert.equal(h.now.hourly, true);
+  assert.equal(h.now.t1 - h.now.t0, 86400);
+  assert.equal(Math.round((h.then.t1 - h.then.t0) / 86400), 30);
+  const hp = T.periods(sampleFacts, { kind: "24h" }, "prev");
+  assert.equal(hp.then.t1, hp.now.t0);
+  assert.equal(hp.then.hourly, true);
+});
+
+test("Trends time steps are hours, days, weeks or months", () => {
+  const T = loadTrends();
+  const steps = (kind, from, to) => T.steps(T.periods(sampleFacts, { kind, from, to }, "off").now);
+  assert.equal(steps("24h").length, 24);
+  assert.equal(steps("30d", "2026-11-21", "2026-12-20").length, 30);
+  const weeks = steps("90d", "2026-09-22", "2026-12-20");
+  assert.equal(weeks.length, 13);
+  assert.ok(weeks.every((s) => s.week));
+  assert.equal(steps("365d", "2025-12-21", "2026-12-20").length, 13);
+});
+
+test("Trends measures tokens or requests, and credits work and commits", () => {
+  const T = loadTrends();
+  const p = T.periods(sampleFacts, { kind: "30d", from: "2026-11-21", to: "2026-12-20" }, "off");
+  const tokens = T.measure(sampleFacts, p.now, "tokens");
+  assert.equal(tokens.size, 150);
+  assert.equal(tokens.agent.claude_code, 150);
+  assert.equal(tokens.weights.closed, 100);
+  assert.equal(tokens.weights.unknown, 50);
+  assert.equal(tokens.work, 1800);
+  assert.equal(tokens.commits.length, 2);
+  assert.equal(tokens.projects.parser, 1);
+  assert.equal(tokens.edits.length, 1);
+  const requests = T.measure(sampleFacts, p.now, "requests");
+  assert.equal(requests.size, 2);
+  assert.equal(requests.model.auto, 1);
+  assert.equal(T.change(2), "▲ 2×");
+  assert.equal(T.change(1), "same");
+  assert.equal(T.modelName("claude-opus-5-5"), "Claude Opus 5.5");
+  assert.equal(T.modelName("auto"), "Nexus router");
+});

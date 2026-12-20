@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, ToSql};
 use serde::Serialize;
 
 use crate::date_range::DateRange;
@@ -232,6 +234,24 @@ pub struct SearchHit {
     pub role: String,
     pub tool_name: Option<String>,
     pub snippet: String,
+}
+
+/// One session in the unified Work search. A session appears once, with the
+/// best matching message and a count of all matches.
+#[derive(Debug, Serialize)]
+pub struct WorkSessionHit {
+    pub session_id: String,
+    pub session_title: Option<String>,
+    pub source_name: String,
+    pub project_id: Option<i64>,
+    pub project_name: Option<String>,
+    pub primary_model: Option<String>,
+    pub started_at: Option<String>,
+    pub seq: Option<i64>,
+    pub role: Option<String>,
+    pub tool_name: Option<String>,
+    pub snippet: String,
+    pub matches: i64,
 }
 
 fn normalize_day(value: Option<&str>) -> Option<String> {
@@ -1237,6 +1257,245 @@ pub fn search_events(conn: &Connection, query: &str, limit: i64) -> Result<Vec<S
     Ok(rows)
 }
 
+#[derive(Debug, Serialize)]
+pub struct WorkFilterOption {
+    pub name: String,
+    pub sessions: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkFilters {
+    pub sources: Vec<WorkFilterOption>,
+    pub models: Vec<WorkFilterOption>,
+}
+
+fn work_filter_options(conn: &Connection, column: &str, limit: i64) -> Result<Vec<WorkFilterOption>> {
+    let sql = format!(
+        "SELECT COALESCE(NULLIF({column}, ''), 'unknown') AS name, COUNT(*) AS sessions
+         FROM sessions GROUP BY 1 ORDER BY sessions DESC, name ASC LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([limit], |r| {
+        Ok(WorkFilterOption {
+            name: r.get(0)?,
+            sessions: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Agents and models for the Work search filters.
+pub fn work_filters(conn: &Connection) -> Result<WorkFilters> {
+    Ok(WorkFilters {
+        sources: work_filter_options(conn, "source_name", 50)?,
+        models: work_filter_options(conn, "primary_model", 50)?,
+    })
+}
+
+/// Projects whose name or folder contains every word of the query, in any order.
+pub fn search_work_projects(conn: &Connection, query: &str) -> Result<Vec<ProjectBreakdown>> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let projects = list_projects(conn, 200)?;
+    Ok(projects
+        .into_iter()
+        .filter(|p| {
+            let haystack = format!("{} {}", p.name, p.root_path).to_lowercase();
+            words.iter().all(|word| haystack.contains(word))
+        })
+        .take(6)
+        .collect())
+}
+
+/// Unified Work search: one row per session, all words in any order, plus
+/// title and project matches when no message has the words.
+#[allow(clippy::too_many_arguments)]
+pub fn search_work_sessions(
+    conn: &Connection,
+    query: &str,
+    source: Option<&str>,
+    model: Option<&str>,
+    project_id: Option<i64>,
+    from: Option<&str>,
+    to: Option<&str>,
+    limit: i64,
+) -> Result<Vec<WorkSessionHit>> {
+    let limit = limit.clamp(1, 200);
+    let query = query.trim();
+    let source = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let from_day = normalize_day(from);
+    let to_day = normalize_day(to);
+    let base = "(?1 IS NULL OR s.source_name = ?1)
+        AND (?2 IS NULL OR lower(COALESCE(s.primary_model, '')) LIKE '%' || lower(?2) || '%')
+        AND (?3 IS NULL OR COALESCE(pi.canonical_project_id, s.project_id) = ?3)
+        AND (?4 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at, 1, 10) >= ?4))
+        AND (?5 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at, 1, 10) <= ?5))";
+    let joins = "LEFT JOIN project_identity pi ON pi.project_id = s.project_id
+        LEFT JOIN projects p ON p.id = COALESCE(pi.canonical_project_id, s.project_id)";
+    let mut out: Vec<WorkSessionHit> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+
+    if query.is_empty() {
+        if source.is_none() && model.is_none() && project_id.is_none() && from_day.is_none() && to_day.is_none() {
+            return Ok(out);
+        }
+        let sql = format!(
+            "SELECT s.id, s.title, s.source_name, COALESCE(pi.canonical_project_id, s.project_id),
+                    p.name, s.primary_model, s.started_at
+             FROM sessions s {joins}
+             WHERE {base}
+             ORDER BY COALESCE(s.started_at, '') DESC, s.id ASC LIMIT ?6"
+        );
+        let values: Vec<&dyn ToSql> = vec![&source, &model, &project_id, &from_day, &to_day, &limit];
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(&values[..])?;
+        while let Some(r) = rows.next()? {
+            out.push(WorkSessionHit {
+                session_id: r.get(0)?,
+                session_title: r.get(1)?,
+                source_name: r.get(2)?,
+                project_id: r.get(3)?,
+                project_name: r.get(4)?,
+                primary_model: r.get(5)?,
+                started_at: r.get(6)?,
+                seq: None,
+                role: None,
+                tool_name: None,
+                snippet: String::new(),
+                matches: 0,
+            });
+        }
+        return Ok(out);
+    }
+
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.replace('"', "\"\""))
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric() || c == '_'))
+        .collect();
+    if tokens.is_empty() {
+        return Ok(out);
+    }
+    let fts = tokens
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let event_limit = (limit * 8).min(800);
+    let sql = format!(
+        "SELECT e.session_id, s.title, s.source_name, COALESCE(pi.canonical_project_id, s.project_id),
+                p.name, s.primary_model, s.started_at, e.seq, e.role, e.tool_name,
+                snippet(events_fts, 0, '[', ']', '...', 24)
+         FROM events_fts
+         JOIN events e ON e.id = events_fts.rowid
+         JOIN sessions s ON s.id = e.session_id
+         {joins}
+         WHERE events_fts MATCH ?6 AND {base}
+         ORDER BY rank
+         LIMIT ?7"
+    );
+    let values: Vec<&dyn ToSql> = vec![
+        &source,
+        &model,
+        &project_id,
+        &from_day,
+        &to_day,
+        &fts,
+        &event_limit,
+    ];
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(&values[..])?;
+    while let Some(r) = rows.next()? {
+        let session_id: String = r.get(0)?;
+        if let Some(&at) = index.get(&session_id) {
+            out[at].matches += 1;
+            continue;
+        }
+        if out.len() >= limit as usize {
+            continue;
+        }
+        index.insert(session_id.clone(), out.len());
+        out.push(WorkSessionHit {
+            session_id,
+            session_title: r.get(1)?,
+            source_name: r.get(2)?,
+            project_id: r.get(3)?,
+            project_name: r.get(4)?,
+            primary_model: r.get(5)?,
+            started_at: r.get(6)?,
+            seq: Some(r.get(7)?),
+            role: Some(r.get(8)?),
+            tool_name: r.get(9)?,
+            snippet: r.get(10)?,
+            matches: 1,
+        });
+    }
+
+    // Sessions whose title or project has all the words, even if no message does.
+    if out.len() < limit as usize {
+        let mut conditions = vec![base.to_string()];
+        for (i, _) in tokens.iter().enumerate() {
+            conditions.push(format!(
+                "instr(lower(COALESCE(s.title, '') || ' ' || COALESCE(p.name, '')), ?{}) > 0",
+                i + 6
+            ));
+        }
+        let sql = format!(
+            "SELECT s.id, s.title, s.source_name, COALESCE(pi.canonical_project_id, s.project_id),
+                    p.name, s.primary_model, s.started_at
+             FROM sessions s {joins}
+             WHERE {} ORDER BY COALESCE(s.started_at, '') DESC, s.id ASC LIMIT ?{}",
+            conditions.join(" AND "),
+            tokens.len() + 6
+        );
+        let mut values: Vec<&dyn ToSql> = vec![&source, &model, &project_id, &from_day, &to_day];
+        for token in &tokens {
+            values.push(token);
+        }
+        values.push(&limit);
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(&values[..])?;
+        while let Some(r) = rows.next()? {
+            if out.len() >= limit as usize {
+                break;
+            }
+            let session_id: String = r.get(0)?;
+            if index.contains_key(&session_id) {
+                continue;
+            }
+            index.insert(session_id.clone(), out.len());
+            out.push(WorkSessionHit {
+                session_id,
+                session_title: r.get(1)?,
+                source_name: r.get(2)?,
+                project_id: r.get(3)?,
+                project_name: r.get(4)?,
+                primary_model: r.get(5)?,
+                started_at: r.get(6)?,
+                seq: None,
+                role: None,
+                tool_name: None,
+                snippet: String::new(),
+                matches: 0,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1601,5 +1860,63 @@ mod tests {
         assert!(get_session_detail(&conn, "missing").unwrap().is_none());
         assert!(search_events(&conn, "anything", 40).unwrap().is_empty());
         assert!(search_events(&conn, "\"", 40).unwrap().is_empty());
+    }
+
+    #[test]
+    fn work_search_matches_all_words_in_any_order_and_one_row_per_session() {
+        let conn = memory_db();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+             VALUES (1, 'parser', '/work/parser', '', '')",
+            [],
+        )
+        .unwrap();
+        insert_session(&conn, "s1", "claude_code", "2026-12-01T10:00:00Z");
+        insert_session(&conn, "s2", "opencode", "2026-12-02T10:00:00Z");
+        insert_session(&conn, "s3", "claude_code", "2026-12-03T10:00:00Z");
+        conn.execute_batch(
+            "UPDATE sessions SET project_id = 1, primary_model = 'claude-opus-5-5' WHERE id = 's1';
+             UPDATE sessions SET primary_model = 'gemini-4-neon' WHERE id = 's2';
+             UPDATE sessions SET title = 'Benchmark harness notes' WHERE id = 's3';
+             INSERT INTO events (session_id, seq, timestamp, role, event_type, content) VALUES
+               ('s1', 1, '2026-12-01T10:00:00Z', 'user', 'message', 'Run the benchmark harness now'),
+               ('s1', 2, '2026-12-01T10:01:00Z', 'assistant', 'message', 'The harness ran the benchmark twice'),
+               ('s2', 1, '2026-12-02T10:00:00Z', 'user', 'message', 'Benchmark results for another harness');",
+        )
+        .unwrap();
+
+        // Words match in any order, and a session appears once.
+        let hits = search_work_sessions(&conn, "harness benchmark", None, None, None, None, None, 20).unwrap();
+        assert_eq!(hits.len(), 3);
+        let first = hits.iter().find(|h| h.session_id == "s1").unwrap();
+        assert_eq!(first.matches, 2);
+        assert_eq!(first.project_name.as_deref(), Some("parser"));
+        assert!(first.snippet.to_lowercase().contains("benchmark"));
+        assert_eq!(hits.iter().find(|h| h.session_id == "s2").unwrap().matches, 1);
+        assert_eq!(hits.iter().find(|h| h.session_id == "s3").unwrap().matches, 0);
+
+        // Title matches appear when no message has both words.
+        let title = search_work_sessions(&conn, "benchmark notes", None, None, None, None, None, 20).unwrap();
+        assert_eq!(title.len(), 1);
+        assert_eq!(title[0].session_id, "s3");
+        assert_eq!(title[0].matches, 0);
+
+        // Filters: agent, model, project, dates.
+        assert_eq!(search_work_sessions(&conn, "benchmark harness", Some("opencode"), None, None, None, None, 20).unwrap().len(), 1);
+        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, Some("gemini-4"), None, None, None, 20).unwrap().len(), 1);
+        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, None, Some(1), None, None, 20).unwrap().len(), 1);
+        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, None, None, Some("2026-12-02"), None, 20).unwrap().len(), 2);
+        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, None, None, None, Some("2026-12-01"), 20).unwrap().len(), 1);
+        // An empty query with a filter lists sessions.
+        assert_eq!(search_work_sessions(&conn, "", Some("claude_code"), None, None, None, None, 20).unwrap().len(), 2);
+        // Punctuation-only queries return nothing instead of failing.
+        assert!(search_work_sessions(&conn, "\"", None, None, None, None, None, 20).unwrap().is_empty());
+
+        let projects = search_work_projects(&conn, "pars").unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "parser");
+        let filters = work_filters(&conn).unwrap();
+        assert!(filters.sources.iter().any(|s| s.name == "claude_code" && s.sessions == 2));
+        assert!(filters.models.iter().any(|m| m.name == "claude-opus-5-5"));
     }
 }
