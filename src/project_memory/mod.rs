@@ -70,6 +70,10 @@ pub fn refresh_project_memory(
     project_id: i64,
     project_root: Option<&std::path::Path>,
 ) -> Result<MemoryRefreshSummary> {
+    // The handoff and the memory list both refresh when a project opens.
+    static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+
     ensure_project_memory_tables(conn)?;
     let canonical = canonical_project_id(conn, project_id)?;
     let now = now_rfc3339();
@@ -547,8 +551,8 @@ fn upsert_candidate(
         } else {
             None
         };
-        conn.execute(
-            "INSERT INTO project_memory (
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO project_memory (
                 canonical_project_id, knowledge_key, kind, normalized_content,
                 display_content, evidence_count, distinct_session_count, first_observed_at,
                 last_observed_at, last_confirmed_at, confidence, freshness_state,
@@ -575,6 +579,10 @@ fn upsert_candidate(
                 now
             ],
         )?;
+        if inserted == 0 {
+            // Another process added the same record after the lookup.
+            return upsert_candidate(conn, canonical_project_id, candidate, now);
+        }
         let memory_id = conn.last_insert_rowid();
         let evidence_added = insert_evidence(conn, memory_id, &candidate.evidence, now)?;
         let (count, distinct, first, last, hash) = recompute_memory_stats(conn, memory_id)?;

@@ -628,3 +628,38 @@ fn repeated_failures_downgrade_previously_confirmed_recipe() {
     ));
     assert_ne!(recipe.freshness_state, FreshnessState::Confirmed);
 }
+
+#[test]
+fn refreshes_at_the_same_time_do_not_fail() {
+    for round in 0..5 {
+        let dir = std::env::temp_dir().join(format!(
+            "palinex-memory-race-{}-{round}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = crate::database::Database::open(&dir.join("race.db")).unwrap();
+        let pid = {
+            let conn = database.conn.lock().unwrap();
+            let pid = insert_project(&conn, "race", "/tmp/race");
+            for n in 0..20 {
+                let id = format!("s{n}");
+                insert_session(&conn, &id, pid, "2026-02-01T10:00:00Z");
+                let command = format!("cargo test case_{n}");
+                add_shell_command(&conn, &id, 1, &command, Some("test result: ok"), false);
+            }
+            pid
+        };
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let conn = database.concurrent_rw_conn().unwrap();
+                    start.wait();
+                    refresh_project_memory(&conn, pid, None).unwrap();
+                });
+            }
+        });
+        drop(database);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
