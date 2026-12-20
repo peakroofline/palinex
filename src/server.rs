@@ -185,6 +185,7 @@ pub fn warm_caches(db: Database) {
         let Ok(conn) = db.filtered_rw_conn() else {
             return;
         };
+        let _ = crate::trends::refresh(&conn, true);
         let _ = remediation_summary(&conn, None);
         let _ = diagnostics_report(&conn, None);
         for kind in ["7d", "30d", "all"] {
@@ -276,6 +277,24 @@ pub struct SearchQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct WorkSearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub project: Option<i64>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct WorkloadQuery {
     pub range: Option<String>,
@@ -310,6 +329,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}", get(api_session_detail))
         .route("/api/events/{id}/session", get(api_event_session))
         .route("/api/search", get(api_search))
+        .route("/api/work/search", get(api_work_search))
+        .route("/api/work/filters", get(api_work_filters))
         .route("/api/data-quality", get(api_data_quality))
         .route("/api/evolution", get(api_evolution))
         .route("/api/insights", get(api_insights))
@@ -332,6 +353,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/workload/fingerprint", get(api_workload_fingerprint))
         .route("/api/workload/refine", post(api_workload_refine))
         .route("/api/analytics/activity", get(api_analytics_activity))
+        .route("/api/trends/facts", get(api_trend_facts))
         .route("/api/recall", get(api_recall))
         .route("/api/remediation", get(api_remediation))
         .route("/api/remediation/{id}/state", post(api_remediation_state))
@@ -439,6 +461,19 @@ async fn api_usage_hourly(
     }
 }
 
+/// Facts for the Trends page. The page computes every period from them.
+async fn api_trend_facts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match run_concurrent_rw(state.db.clone(), |conn| {
+        crate::trends::refresh(conn, false)?;
+        crate::trends::facts(conn)
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
 async fn api_projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match run_read_only(state.db.clone(), move |conn| {
         analytics::list_projects(conn, 100)
@@ -538,6 +573,58 @@ async fn api_search(
     })
     .await
     {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_work_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WorkSearchQuery>,
+) -> impl IntoResponse {
+    let query = q.q.unwrap_or_default().trim().to_string();
+    let limit = q.limit.unwrap_or(60).clamp(1, 200);
+    match run_concurrent_rw(
+        state.db.clone(),
+        move |conn| -> anyhow::Result<serde_json::Value> {
+            let sessions = analytics::search_work_sessions(
+                conn,
+                &query,
+                q.agent.as_deref(),
+                q.model.as_deref(),
+                q.project,
+                q.from.as_deref(),
+                q.to.as_deref(),
+                limit,
+            )?;
+            let projects = if query.is_empty() {
+                Vec::new()
+            } else {
+                analytics::search_work_projects(conn, &query)?
+            };
+            let fixes = if query.is_empty() {
+                Vec::new()
+            } else {
+                run_recall(conn, q.project, &query, 5)
+                    .map(|r| r.items)
+                    .unwrap_or_default()
+            };
+            Ok(serde_json::json!({
+                "sessions": sessions,
+                "projects": projects,
+                "fixes": fixes,
+            }))
+        },
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_work_filters(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match run_read_only(state.db.clone(), analytics::work_filters).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }

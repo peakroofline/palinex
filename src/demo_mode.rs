@@ -2155,6 +2155,51 @@ fn seed_environments(
 /// Seed a 100% synthetic, zero-PII demo workspace inside a single transaction.
 ///
 /// Idempotent: returns `Ok(())` immediately if `sessions` already contains rows.
+/// Synthetic commits for the Trends page. The demo has no git folders, so the
+/// commits are stored directly and kept across git refreshes.
+fn seed_demo_trend_repos(
+    tx: &Transaction<'_>,
+    acme_id: i64,
+    py_id: i64,
+    web_id: i64,
+    today: NaiveDate,
+) -> Result<()> {
+    let mut seed = 0x9e37_79b9u64;
+    for (name, project_id, count, gap) in [
+        ("acme-api", acme_id, 14, 2),
+        ("py-billing", py_id, 9, 3),
+        ("web-console", web_id, 7, 4),
+    ] {
+        let mut commits: Vec<(String, i64)> = (0..count)
+            .map(|i| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let hash = format!("{:07x}", (seed >> 24) & 0x0fff_ffff);
+                let days_ago = 1 + i * gap;
+                let at = crate::activity::parse_timestamp_secs(&ts_at(
+                    today,
+                    days_ago,
+                    14,
+                    (i * 7) as u32,
+                    0,
+                ))
+                .unwrap_or(0);
+                (hash, at)
+            })
+            .collect();
+        commits.sort_by_key(|(_, at)| *at);
+        let payload = json!({
+            "name": name,
+            "projects": [project_id],
+            "commits": commits,
+        });
+        tx.execute(
+            "INSERT OR REPLACE INTO trend_repos (repo, stamp, payload) VALUES (?1, 'demo', ?2)",
+            params![format!("demo:{name}"), payload.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
     let existing_sessions: i64 =
         conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
@@ -2456,6 +2501,9 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
     // 8. 2 environments (reconstruction-ready synthetic candidate and derived candidate)
     seed_environments(&tx, acme_id, py_id, acme_task_id, py_task_id, today, &now)?;
 
+    // 9. Synthetic commits for the Trends page.
+    seed_demo_trend_repos(&tx, acme_id, py_id, web_id, today)?;
+
     tx.commit()?;
     Ok(())
 }
@@ -2472,7 +2520,7 @@ mod tests {
     use crate::insights::{get_insights, InsightFilter};
     use crate::optimizer::context::analyze_project;
 
-    const MIGRATIONS: [&str; 8] = [
+    const MIGRATIONS: [&str; 9] = [
         include_str!("../migrations/001_initial.sql"),
         include_str!("../migrations/002_analytics.sql"),
         include_str!("../migrations/003_analytics_indexes.sql"),
@@ -2481,6 +2529,7 @@ mod tests {
         include_str!("../migrations/006_optimizer_artifacts.sql"),
         include_str!("../migrations/007_benchmarks_arena.sql"),
         include_str!("../migrations/008_environments_lab.sql"),
+        include_str!("../migrations/018_trends.sql"),
     ];
 
     fn setup_memory_db() -> Connection {
