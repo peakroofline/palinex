@@ -598,6 +598,7 @@ pub fn get_leaderboard_with_mode(
         title: Option<String>,
         models: BTreeSet<String>,
         passed_models: BTreeSet<String>,
+        failed_models: BTreeSet<String>,
         verification_failures: i64,
         provider_errors: i64,
     }
@@ -710,7 +711,10 @@ pub fn get_leaderboard_with_mode(
                 "passed" => {
                     suspect.passed_models.insert(model.clone());
                 }
-                "failed" => suspect.verification_failures += 1,
+                "failed" => {
+                    suspect.verification_failures += 1;
+                    suspect.failed_models.insert(model.clone());
+                }
                 "error" => suspect.provider_errors += 1,
                 _ => {}
             }
@@ -872,10 +876,9 @@ pub fn get_leaderboard_with_mode(
     let suspect_tasks: Vec<SuspectTask> = suspect_accs
         .into_iter()
         .filter(|(_, acc)| {
-            acc.models.len() >= 2
-                && acc.passed_models.is_empty()
-                && acc.verification_failures > 0
-                && acc.provider_errors == 0
+            // Several models completed the task and none passed. Requests that
+            // never completed say nothing about the task either way.
+            acc.failed_models.len() >= 2 && acc.passed_models.is_empty()
         })
         .map(|(task_id, acc)| {
             let model_count = acc.models.len();

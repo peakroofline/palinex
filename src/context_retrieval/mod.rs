@@ -30,9 +30,11 @@ pub mod assembler;
 pub mod eval;
 pub mod query;
 pub mod ranker;
+pub(crate) mod recipe;
+pub(crate) mod symbols;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[allow(unused_imports)]
 pub use assembler::{
@@ -43,6 +45,9 @@ pub use assembler::{
 pub use eval::{
     evaluate_retrieval, load_retrieval_fixture, RetrievalEvalQuery, RetrievalEvalResult,
 };
+pub(crate) use recipe::recorded_recipes;
+pub(crate) use symbols::name_stems;
+
 #[allow(unused_imports)]
 pub use query::{
     retrieve_context, tokenize, ContextBudget, ContextItem, ContextQuery, RetrievedContext,
@@ -50,4 +55,4 @@ pub use query::{
 
 /// Version of the retrieval + ranking + assembly pipeline. Bump when
 /// scoring or selection behavior changes.
-pub const CONTEXT_RETRIEVAL_VERSION: &str = "1";
+pub const CONTEXT_RETRIEVAL_VERSION: &str = "3";

@@ -48,6 +48,20 @@ pub struct ScanIssue {
 const UNKNOWN_MODEL_SQL: &str =
     "(s.primary_model IS NULL OR s.primary_model = '' OR s.primary_model = 'unknown' OR s.primary_model = '<synthetic>')";
 
+fn min_ts(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn max_ts(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
 pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
     let (
         indexed_sessions,
@@ -73,8 +87,10 @@ pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
                                   AND (s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens) = 0 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN s.tool_call_count = 0
                                   AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.session_id = s.id) THEN 1 ELSE 0 END), 0),
-                MIN(CASE WHEN s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END),
-                MAX(CASE WHEN s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END)
+                MIN(CASE WHEN s.started_at IS NOT NULL AND s.started_at >= '2020-01-01' THEN s.started_at END),
+                MAX(CASE WHEN s.started_at IS NOT NULL AND s.started_at >= '2020-01-01' THEN
+                    CASE WHEN COALESCE(s.ended_at, '') > s.started_at AND s.ended_at >= '2020-01-01'
+                         THEN s.ended_at ELSE s.started_at END END)
              FROM sessions s"
         ),
         [],
@@ -95,6 +111,17 @@ pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
     )?;
     let unassociated_sessions = indexed_sessions - associated_sessions;
 
+    // Activity bounds include event time: a session that is still writing
+    // events has later activity than its start time.
+    let (event_min, event_max): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT MIN(timestamp), MAX(timestamp) FROM events
+         WHERE timestamp IS NOT NULL AND timestamp >= '2020-01-01'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let earliest_activity = min_ts(earliest_activity, event_min);
+    let latest_activity = max_ts(latest_activity, event_max);
+
     let parsing_failures: i64 =
         conn.query_row("SELECT COUNT(*) FROM scan_issues", [], |r| r.get(0))?;
     let last_completed_scan: Option<String> =
@@ -112,8 +139,14 @@ pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
             COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND (s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_write_tokens) = 0 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.tool_call_count = 0
                               AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.session_id = s.id) THEN 1 ELSE 0 END), 0),
-            MIN(CASE WHEN s.id IS NOT NULL AND s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END),
-            MAX(CASE WHEN s.id IS NOT NULL AND s.started_at IS NOT NULL AND s.started_at != '' THEN s.started_at END)
+            MIN(CASE WHEN s.id IS NOT NULL AND s.started_at IS NOT NULL AND s.started_at >= '2020-01-01' THEN s.started_at END),
+            MAX(CASE WHEN s.id IS NOT NULL AND s.started_at IS NOT NULL AND s.started_at >= '2020-01-01' THEN
+                CASE WHEN COALESCE(s.ended_at, '') > s.started_at AND s.ended_at >= '2020-01-01'
+                     THEN s.ended_at ELSE s.started_at END END),
+            (SELECT MIN(e.timestamp) FROM events e JOIN sessions es ON es.id = e.session_id
+             WHERE es.source_name = src.name AND e.timestamp >= '2020-01-01'),
+            (SELECT MAX(e.timestamp) FROM events e JOIN sessions es ON es.id = e.session_id
+             WHERE es.source_name = src.name AND e.timestamp >= '2020-01-01')
          FROM sources src
          LEFT JOIN sessions s ON s.source_name = src.name
          GROUP BY src.name
@@ -124,6 +157,8 @@ pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
             let name: String = r.get(0)?;
             let sessions: i64 = r.get(3)?;
             let associated: i64 = r.get(4)?;
+            let earliest = min_ts(r.get(9)?, r.get(11)?);
+            let latest = max_ts(r.get(10)?, r.get(12)?);
             Ok(SourceQuality {
                 display_name: crate::discovery::display_name_for(&name),
                 name,
@@ -136,8 +171,8 @@ pub fn get_data_quality(conn: &Connection) -> Result<DataQualityResponse> {
                 unknown_models: r.get(6)?,
                 sessions_missing_token_usage: r.get(7)?,
                 sessions_missing_tool_telemetry: r.get(8)?,
-                earliest_activity: r.get(9)?,
-                latest_activity: r.get(10)?,
+                earliest_activity: earliest,
+                latest_activity: latest,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

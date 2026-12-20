@@ -16,6 +16,7 @@ mod inference;
 mod insights;
 mod opportunities;
 mod optimizer;
+mod prepared;
 mod pricing;
 mod project_intel;
 mod project_memory;
@@ -23,11 +24,14 @@ mod provenance;
 mod quality;
 mod raven;
 mod redaction;
+mod removed_projects;
 mod remediation;
 mod semantic;
 mod semantic_dev;
 mod server;
+mod sources;
 mod tasks;
+mod window;
 mod workload;
 
 use anyhow::Result;
@@ -52,6 +56,8 @@ USAGE:\n\
   palinex resume [OPTIONS]       Print a task-aware coding-agent handoff for the current directory or project\n\
   palinex recall \"<query>\" [OPTIONS]\n\
                                   Unified offline recall across projects (memory, recipes, transcripts)\n\
+  palinex init [--write]         Show project knowledge and how to connect agents; --write adds a block to AGENTS.md\n\
+  palinex mcp [--no-scan]        Local stdio MCP server that gives agents project context and recall\n\
   palinex doctor [OPTIONS]       Check configuration, diagnostics, and actionable remediation findings\n\n\
 RESUME OPTIONS:\n\
   --task \"<description>\"         Focus retrieval on an upcoming task\n\
@@ -149,6 +155,8 @@ fn spawn_background_scan(
                 status.scanning = false;
                 status.last_completed_at = Some(chrono::Utc::now().to_rfc3339());
                 status.last_error = None;
+                drop(status);
+                server::warm_caches(db.clone());
             }
             Ok(Err(err)) => {
                 eprintln!("Background scan failed: {err}");
@@ -182,6 +190,8 @@ async fn main() -> Result<()> {
         Some("status") => return cli::run_status(&args),
         Some("resume") => return cli::run_resume(&args),
         Some("doctor") => return cli::run_doctor(&args),
+        Some("init") => return cli::init::run_init(&args),
+        Some("mcp") => return cli::mcp::run_mcp(&args),
         Some("recall") => return cli::run_recall_cli(&args),
         _ => {}
     }
@@ -231,6 +241,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    sources::apply_filter(&db.conn.lock().unwrap(), false)?;
     let scan_status = Arc::new(Mutex::new(ScanRuntimeStatus::default()));
     let state = Arc::new(AppState {
         db: db.clone(),

@@ -1432,7 +1432,7 @@ fn is_verification_command(cmd: &str) -> bool {
     needles.iter().any(|n| lower.contains(n))
 }
 
-fn shell_segments(cmd: &str) -> Vec<String> {
+pub(crate) fn shell_segments(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut chars = cmd.chars().peekable();
@@ -1467,7 +1467,7 @@ fn shell_segments(cmd: &str) -> Vec<String> {
     out
 }
 
-fn strip_shell_wrappers(segment: &str) -> String {
+pub(crate) fn strip_shell_wrappers(segment: &str) -> String {
     let mut s = segment.trim().trim_start_matches('(').trim().to_string();
     loop {
         let trimmed = s.trim().to_string();
@@ -1598,7 +1598,7 @@ fn is_disallowed_shell_executable(exe: &str) -> bool {
     )
 }
 
-fn is_verification_invocation_segment(cleaned: &str) -> bool {
+pub(crate) fn is_verification_invocation_segment(cleaned: &str) -> bool {
     let lower = cleaned.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
     if tokens.is_empty() {
@@ -1790,6 +1790,14 @@ fn classify_error_signature(content: &str) -> String {
     {
         return "Edit mismatch / string not found".to_string();
     }
+    if lower.contains("traceback (most recent call last)")
+        && !lower.contains("filenotfounderror")
+        && !lower.contains("assertionerror")
+        && !lower.contains("syntaxerror")
+        && !lower.contains("timeout")
+    {
+        return "Runtime exception".to_string();
+    }
     if lower.contains("file not found")
         || lower.contains("no such file")
         || lower.contains("enoent")
@@ -1870,6 +1878,16 @@ fn classify_error_signature(content: &str) -> String {
     "Tool error".to_string()
 }
 
+/// `ls`, `cat` and similar reporting a path that is not there. The agent was
+/// looking around; nothing is wrong with the setup.
+fn is_lookup_miss(lower: &str) -> bool {
+    [
+        "ls:", "cat:", "head:", "tail:", "grep:", "sed:", "find:", "wc:", "cd:", "cp:", "stat:",
+    ]
+    .iter()
+    .any(|tool| lower.contains(tool))
+}
+
 fn setup_failure_signature(content: &str) -> Option<&'static str> {
     let lower = content.to_ascii_lowercase();
     if lower.contains("command not found")
@@ -1884,7 +1902,9 @@ fn setup_failure_signature(content: &str) -> Option<&'static str> {
         || lower.contains("missing dependencies")
     {
         Some("No module named / missing dependency")
-    } else if lower.contains("enoent") || lower.contains("no such file or directory") {
+    } else if lower.contains("enoent")
+        || (lower.contains("no such file or directory") && !is_lookup_miss(&lower))
+    {
         Some("ENOENT")
     } else if lower.contains("permission denied")
         || lower.contains("eacces")
@@ -1896,7 +1916,7 @@ fn setup_failure_signature(content: &str) -> Option<&'static str> {
     }
 }
 
-fn is_edit_mismatch_content(content: &str) -> bool {
+pub(crate) fn is_edit_mismatch_content(content: &str) -> bool {
     let lower = content.to_ascii_lowercase();
     [
         "string to replace not found",
@@ -3387,7 +3407,38 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
     }))
 }
 
+/// Project intelligence, derived once per scan and then served from the
+/// prepared-facts cache. Instruction files are checked on disk every time.
 pub fn get_project_intelligence(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Option<ProjectIntelligence>> {
+    let Some(project) = load_project(conn, project_id)? else {
+        return Ok(None);
+    };
+    let has_identity = crate::adapters::table_exists(conn, "project_identity")?;
+    let fingerprint = format!(
+        "{}|{}",
+        crate::prepared::evidence_fingerprint(
+            conn,
+            project.id,
+            &project_scope_clause("s", has_identity)
+        )?,
+        project.root_path
+    );
+    let mut intel: Option<ProjectIntelligence> = crate::prepared::get_or_build(
+        conn,
+        &format!("project_intelligence:{}", project.id),
+        &fingerprint,
+        || build_project_intelligence(conn, project.id),
+    )?;
+    if let Some(intel) = intel.as_mut() {
+        intel.existing_instruction_files = check_instruction_files(&project.root_path);
+    }
+    Ok(intel)
+}
+
+fn build_project_intelligence(
     conn: &Connection,
     project_id: i64,
 ) -> Result<Option<ProjectIntelligence>> {
@@ -5005,8 +5056,8 @@ async fn api_diagnostics(
     Query(query): Query<DiagnosticsQuery>,
 ) -> impl IntoResponse {
     let project_id = query.project_id;
-    match crate::server::run_read_only(state.db.clone(), move |conn| {
-        compute_config_diagnostics(conn, project_id)
+    match crate::server::run_concurrent_rw(state.db.clone(), move |conn| {
+        crate::server::diagnostics_report(conn, project_id)
     })
     .await
     {

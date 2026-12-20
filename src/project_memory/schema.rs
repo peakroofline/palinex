@@ -388,16 +388,17 @@ pub fn load_records_for_project(
     canonical_project_id: i64,
     include_stale: bool,
 ) -> Result<Vec<KnowledgeRecord>> {
+    let visible = crate::sources::visible_memory_condition(conn, "project_memory");
     let sql = if include_stale {
         format!(
             "SELECT {RECORD_COLUMNS} FROM project_memory
-             WHERE canonical_project_id = ?1
+             WHERE canonical_project_id = ?1 AND {visible}
              ORDER BY kind ASC, last_observed_at DESC, id ASC"
         )
     } else {
         format!(
             "SELECT {RECORD_COLUMNS} FROM project_memory
-             WHERE canonical_project_id = ?1
+             WHERE canonical_project_id = ?1 AND {visible}
                AND freshness_state NOT IN ('stale', 'superseded', 'rejected')
              ORDER BY kind ASC, last_observed_at DESC, id ASC"
         )

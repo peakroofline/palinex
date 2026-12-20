@@ -12,16 +12,31 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::recipe::{
+    msvc_setup_recipe, msvc_setup_script, output_reports_failure, output_reports_success,
+    verification_recipes,
+};
+use super::symbols::{defined_symbols, name_stems};
+use crate::project_intel::ProjectIntelligence;
 use crate::redaction::{RedactionPolicy, Redactor};
 
 const MAX_FTS_TERMS: usize = 12;
 const MAX_FTS_ROWS: i64 = 400;
-const MAX_PROJECT_EVENTS: i64 = 20_000;
+const MAX_PROJECT_EVENTS: usize = 60_000;
 const MAX_COMMAND_CHARS: usize = 400;
 const MAX_PROSE_CHARS: usize = 320;
-const MAX_CONSTRAINT_CHARS: usize = 600;
 const MAX_COMMAND_ITEMS: usize = 24;
-const MAX_FILE_ITEMS: usize = 40;
+// Generous: ranking needs rarely-touched files that match the task.
+const MAX_FILE_ITEMS: usize = 600;
+/// Most active files whose current definitions are read for each task.
+const MAX_SYMBOL_FILES: usize = 250;
+/// Sessions in which a command must fail, after its last success, before it
+/// stops being offered as a verified command.
+const STALE_RECIPE_FAILURE_SESSIONS: usize = 3;
+pub(crate) const VERIFIED_BUT_LAST_RUN_FAILED: &str = "Verified earlier; last recorded run failed";
+/// Names the errors this setup resolves, so a search for them finds it.
+const MSVC_SETUP_TITLE: &str =
+    "Windows MSVC build environment (needed when link.exe or cl.exe is not found)";
 const MAX_ERROR_ITEMS: usize = 12;
 const MAX_MEMORY_ROWS: i64 = 200;
 const MAX_TASK_ROWS: i64 = 100;
@@ -198,6 +213,28 @@ const STOP_WORDS: &[&str] = &[
     "able",
     "instead",
     "based",
+    "is",
+    "to",
+    "in",
+    "on",
+    "of",
+    "it",
+    "as",
+    "at",
+    "by",
+    "or",
+    "be",
+    "we",
+    "if",
+    "an",
+    "do",
+    "no",
+    "not",
+    "find",
+    "investigate",
+    "look",
+    "understand",
+    "explain",
 ];
 
 /// Build-environment markers that indicate a project-wide environment
@@ -361,6 +398,10 @@ pub struct ContextItem {
     pub authoritative: bool,
     /// Number of independent sessions this evidence appeared in.
     pub session_count: usize,
+    /// How much of the task this file covers by path, defined names and
+    /// recorded edits (0 to 1).
+    #[serde(default)]
+    pub content_match: f64,
     /// Outcome accounting: `confirmed_success`, `confirmed_failure`,
     /// `observed` (outcome unavailable), or `None` for non-command items.
     pub outcome: Option<String>,
@@ -376,6 +417,10 @@ pub struct RetrievedContext {
     pub query_terms: Vec<String>,
     /// Ranked best-first.
     pub items: Vec<ContextItem>,
+    /// How well recorded evidence covers the task: `high`, `medium`, `low`,
+    /// or `none` without a task. `low` and `none` use project-level context.
+    #[serde(default)]
+    pub confidence: String,
     /// True when task-specific evidence was weak or absent and a
     /// conservative project-level fallback was used instead.
     pub fallback_used: bool,
@@ -562,6 +607,24 @@ pub fn tokenize(text: &str) -> Vec<String> {
     terms
 }
 
+/// Light suffix stripping so word forms meet: redacted, redaction, redact.
+/// Identifiers with separators are left alone.
+pub(crate) fn stem(term: &str) -> String {
+    if term.len() < 5 || !term.chars().all(|c| c.is_ascii_alphabetic()) {
+        return term.to_string();
+    }
+    for suffix in [
+        "ations", "ation", "ions", "ings", "ion", "ing", "ers", "ed", "er", "es", "s", "e",
+    ] {
+        if let Some(root) = term.strip_suffix(suffix) {
+            if root.len() >= 4 {
+                return root.to_string();
+            }
+        }
+    }
+    term.to_string()
+}
+
 /// Terms extracted from the query inputs (task, branch, relevant paths).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct QueryTerms {
@@ -705,70 +768,57 @@ fn is_control_text(content: &str) -> bool {
     )
 }
 
-fn has_constraint_cue(lower: &str) -> bool {
-    [
-        "must",
-        "do not",
-        "don't",
-        "never",
-        "always",
-        "only",
-        "without",
-        "constraint",
-        "avoid",
-        "ensure",
-        "instead",
-        "no new",
-        "prefer",
-        "required",
-        "should not",
-        "preserve",
-        "don't break",
-        "no external",
-        "keep ",
+/// Whether a user message states a standing project rule.
+///
+/// Chat history is personal. Most messages steer one turn or are simply
+/// conversation, and a handoff may be sent to a model provider, so the test
+/// is strict: short, impersonal, and phrased as a rule about the project.
+/// Missing a rule is cheaper than leaking a private remark.
+fn is_standing_rule(text: &str) -> bool {
+    let len = text.chars().count();
+    if !(12..=280).contains(&len)
+        || text.contains(['<', '>', '?', '│'])
+        || text.contains("@\"")
+        || text.contains("[Usage")
+        || text.contains("[Earlier")
+        || text.starts_with(['"', '\'', '`', '\\', '[', '/', '(', '#'])
+        || text.to_ascii_lowercase().starts_with("error")
+        || text.to_ascii_lowercase().starts_with("background job")
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    // Conversation, and references to something outside the message.
+    const CONVERSATIONAL: &[&str] = &[
+        "i", "i'm", "im", "am", "me", "my", "mine", "you", "your", "u", "we", "us", "he", "she",
+        "ok", "okay", "yes", "yeah", "nah", "ig", "please", "lets", "let's", "now", "this", "that",
+        "it", "these", "those", "above", "below", "again", "step", "going", "wait", "just",
+        "there", "anything",
+    ];
+    if words.iter().any(|w| CONVERSATIONAL.contains(w)) {
+        return false;
+    }
+    let has = |w: &str| words.contains(&w);
+    let strong = [
+        "never", "always", "must", "avoid", "prefer", "don't", "require", "requires",
     ]
     .iter()
-    .any(|cue| lower.contains(cue))
-}
-
-/// Reject one-off smoke probes, malformed quoted snippets and pure
-/// questions that merely happen to contain a constraint cue word. These are
-/// not durable user constraints and must not consume constraint slots.
-fn is_junk_constraint_prompt(cleaned: &str, lower: &str) -> bool {
-    let first = cleaned.chars().next().unwrap_or(' ');
-    // Malformed quoted snippets (including escaped quotes) are not
-    // durable constraints.
-    if matches!(first, '"' | '\'' | '`' | '\\') {
-        return true;
-    }
-    // One-off sanity probes asking for a canned reply.
-    if lower.contains("reply with exactly ok") || lower.contains("reply with ok") {
-        return true;
-    }
-    if lower.starts_with("are there any bugs") {
-        return true;
-    }
-    // Pure questions are not constraints unless they carry a strong
-    // directive cue.
-    if cleaned.trim_end().ends_with('?') {
-        const STRONG_CUES: &[&str] = &[
-            "must",
-            "do not",
-            "don't",
-            "never",
-            "always",
-            "avoid",
-            "ensure",
-            "preserve",
-            "required",
-            "no new",
-            "no external",
-        ];
-        if !STRONG_CUES.iter().any(|cue| lower.contains(cue)) {
-            return true;
-        }
-    }
-    false
+    .any(|w| has(w))
+        || ["do not", "no external", "no new", "should not"]
+            .iter()
+            .any(|p| lower.contains(p));
+    let names_code = text.split_whitespace().any(|t| {
+        t.trim_end_matches(['.', ',', ';'])
+            .contains(['.', '_', '/', '`'])
+    });
+    let weak = ["keep", "only", "preserve", "ensure", "without"]
+        .iter()
+        .any(|w| has(w));
+    strong || (weak && names_code)
 }
 
 fn is_shell_tool(tool: &str) -> bool {
@@ -899,6 +949,19 @@ fn extract_command(content: &str) -> Option<String> {
     Some(first_line.to_string())
 }
 
+/// One-line form of a command that keeps line breaks as `;` separators, so
+/// two commands on two lines are not read as one. Inline scripts keep spaces.
+fn flatten_command(cmd: &str) -> String {
+    if cmd.contains("<<") || cmd.contains("@'") || cmd.contains("@\"") {
+        return collapse_whitespace(cmd);
+    }
+    cmd.lines()
+        .map(collapse_whitespace)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn primary_file_path(content: &str) -> Option<String> {
     if let Some(path) = json_string_value(
         content,
@@ -948,7 +1011,14 @@ fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
             .chars()
             .skip(root_trim.chars().count() + 1)
             .collect();
-        return rel.trim_start_matches("./").to_string();
+        let rel = rel.trim_start_matches("./");
+        // A worktree inside the repository is a copy of the same files.
+        if let Some(inside) = rel.strip_prefix(".claude/worktrees/") {
+            if let Some((_, path)) = inside.split_once('/') {
+                return path.to_string();
+            }
+        }
+        return rel.to_string();
     }
     normalized.trim_start_matches("./").to_string()
 }
@@ -1260,38 +1330,47 @@ fn load_scoped_sessions(
     Ok(map)
 }
 
+/// Events of the most recent sessions, up to `MAX_PROJECT_EVENTS`. Whole
+/// sessions are kept so a tool call never loses its result.
 fn load_scoped_events(
     conn: &Connection,
-    canonical: i64,
-    has_identity: bool,
+    sessions: &BTreeMap<String, SessionInfo>,
 ) -> Result<Vec<RawEvent>> {
-    let scope = project_scope_clause("s", has_identity);
-    let sql = format!(
+    let mut recent: Vec<&SessionInfo> = sessions.values().collect();
+    recent.sort_by(|a, b| {
+        let ts = |s: &SessionInfo| s.ended_at.clone().or_else(|| s.started_at.clone());
+        ts(b).cmp(&ts(a)).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut stmt = conn.prepare(
         "SELECT e.id, e.session_id, e.seq, e.timestamp, e.role, e.event_type, \
                 COALESCE(e.content,''), e.tool_name, COALESCE(e.is_error,0)
-         FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE {scope} AND e.event_type IN ('tool_use','tool_result','message')
-         ORDER BY e.session_id ASC, e.seq ASC
-         LIMIT {MAX_PROJECT_EVENTS}"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![canonical], |r| {
-        Ok(RawEvent {
-            id: r.get(0)?,
-            session_id: r.get(1)?,
-            seq: r.get(2)?,
-            timestamp: r.get(3)?,
-            role: r.get(4)?,
-            event_type: r.get(5)?,
-            content: r.get(6)?,
-            tool_name: r.get(7)?,
-            is_error: r.get::<_, i64>(8)? != 0,
-        })
-    })?;
+         FROM events e
+         WHERE e.session_id = ?1 AND e.event_type IN ('tool_use','tool_result','message')
+         ORDER BY e.seq ASC",
+    )?;
     let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+    for session in recent {
+        if out.len() >= MAX_PROJECT_EVENTS {
+            break;
+        }
+        let rows = stmt.query_map(params![session.id], |r| {
+            Ok(RawEvent {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                seq: r.get(2)?,
+                timestamp: r.get(3)?,
+                role: r.get(4)?,
+                event_type: r.get(5)?,
+                content: r.get(6)?,
+                tool_name: r.get(7)?,
+                is_error: r.get::<_, i64>(8)? != 0,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
     }
+    out.sort_by(|a, b| a.session_id.cmp(&b.session_id).then(a.seq.cmp(&b.seq)));
     Ok(out)
 }
 
@@ -1351,7 +1430,7 @@ fn build_tool_uses(
                     }
                     _ => (None, None),
                 };
-                let command = extract_command(&ev.content).map(|c| collapse_whitespace(&c));
+                let command = extract_command(&ev.content).map(|c| flatten_command(&c));
                 out.push(ToolUseInfo {
                     session_id: session_id.clone(),
                     event_id: ev.id,
@@ -1416,6 +1495,7 @@ pub(crate) fn base_item(kind: &str, project_id: i64) -> ContextItem {
         stale: false,
         authoritative: false,
         session_count: 1,
+        content_match: 0.0,
         outcome: None,
     }
 }
@@ -1441,6 +1521,44 @@ fn build_refs(event_ids: &[i64], sessions: &BTreeSet<String>, limit: usize) -> V
         }
     }
     refs
+}
+
+/// Paths that are still absolute after being made relative to the root.
+fn is_outside_project(path: &str) -> bool {
+    path.contains("[REDACTED_")
+        || path.contains(':')
+        || path.starts_with(['/', '~'])
+        || path.starts_with("../")
+}
+
+/// Mistakes of the agent's own tools, not failures of the project.
+fn is_agent_tool_slip(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    crate::project_intel::is_edit_mismatch_content(content)
+        || lower.contains("oldstring")
+        || lower.contains("cannot read binary file")
+        || lower.contains("<tool_use_error>")
+        || lower.contains("hook error")
+        || lower.contains("has not been read yet")
+        || lower.contains("file not found")
+        || lower.contains("[no output; output file")
+        || lower.contains("file \"<stdin>\"")
+}
+
+/// Orchestration prompts written for sub-agents, not the user's own goals.
+fn is_agent_brief(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<file name=")
+        || lower.contains("<agent-message")
+        || lower.contains("<task-notification>")
+        || lower.contains("coordinator sent a message")
+        || lower.contains("you are a subagent")
+        || lower.contains("runtime-context")
+        || lower.contains("<background-result")
+        || lower.contains("base directory for this skill")
+        || lower.contains("attached prompt")
+        || lower.contains("# role:")
+        || lower.contains("read-only task")
 }
 
 fn mentions_env_prereq(text: &str) -> bool {
@@ -1488,143 +1606,154 @@ struct Builders<'a> {
 }
 
 impl<'a> Builders<'a> {
-    /// Shell command aggregation with strict 3-state outcome accounting:
-    /// only an observed non-error tool result counts as a confirmed success.
+    /// Command knowledge reduced to what a new agent can use: the setup a
+    /// build needs, the verification commands that passed, and the ones that
+    /// currently fail. Only an observed passing result counts as confirmed.
     fn command_items(&mut self) -> Vec<ContextItem> {
+        #[derive(Default)]
         struct Agg {
-            display: String,
-            success: usize,
-            failure: usize,
-            unconfirmed: usize,
-            sessions: BTreeSet<String>,
-            event_ids: Vec<i64>,
-            last_ts: Option<String>,
-            env_prereq: bool,
+            success: BTreeSet<String>,
+            failure: BTreeSet<String>,
+            unconfirmed: BTreeSet<String>,
+            success_events: Vec<i64>,
+            failure_events: Vec<i64>,
+            other_events: Vec<i64>,
+            last_success: Option<String>,
+            failure_times: Vec<(String, String)>,
+            last_failure: Option<String>,
+            last_seen: Option<String>,
         }
-        let mut aggs: BTreeMap<String, Agg> = BTreeMap::new();
+        fn newest(slot: &mut Option<String>, ts: Option<&str>) {
+            if let Some(t) = ts {
+                if slot.as_deref().map(|c| t > c).unwrap_or(true) {
+                    *slot = Some(t.to_string());
+                }
+            }
+        }
+        let mut recipes: BTreeMap<String, Agg> = BTreeMap::new();
+        let mut setups: BTreeMap<String, Agg> = BTreeMap::new();
         for tu in &self.tool_uses {
             if !tu.is_shell {
                 continue;
             }
-            let Some(cmd) = tu.command.as_deref() else {
+            let Some(cmd) = tu.command.as_deref().filter(|c| !c.is_empty()) else {
                 continue;
             };
-            if cmd.is_empty() || cmd.chars().count() > MAX_COMMAND_CHARS {
-                continue;
-            }
-            let key = cmd.to_ascii_lowercase();
-            let display = self.redactor.redact(cmd);
-            let entry = aggs.entry(key).or_insert_with(|| Agg {
-                display,
-                success: 0,
-                failure: 0,
-                unconfirmed: 0,
-                sessions: BTreeSet::new(),
-                event_ids: Vec::new(),
-                last_ts: None,
-                env_prereq: false,
-            });
-            match tu.outcome() {
-                CommandOutcome::ConfirmedSuccess => entry.success += 1,
-                CommandOutcome::ConfirmedFailure => entry.failure += 1,
-                CommandOutcome::OutcomeUnavailable => entry.unconfirmed += 1,
-            }
-            entry.sessions.insert(tu.session_id.clone());
-            if entry.event_ids.len() < 12 {
-                entry.event_ids.push(tu.event_id);
-            }
-            if let Some(t) = tu.timestamp.as_deref() {
-                if entry.last_ts.as_deref().map(|c| t > c).unwrap_or(true) {
-                    entry.last_ts = Some(t.to_string());
+            let mut outcome = tu.outcome();
+            let found = verification_recipes(cmd);
+            // The tool's own summary is better evidence than the exit code of
+            // whatever filter the agent piped it through.
+            if let Some(output) = tu.result_content.as_deref() {
+                if output_reports_failure(output) {
+                    outcome = CommandOutcome::ConfirmedFailure;
+                } else if output_reports_success(output) {
+                    outcome = CommandOutcome::ConfirmedSuccess;
                 }
             }
-            if mentions_env_prereq(cmd) {
-                entry.env_prereq = true;
+            let compound = found.len() > 1;
+            let setup = msvc_setup_script(cmd).map(|p| (true, msvc_setup_recipe(&p)));
+            let targets = found.into_iter().map(|r| (false, r)).chain(setup);
+            for (is_setup, text) in targets {
+                let map = if is_setup { &mut setups } else { &mut recipes };
+                let agg = map.entry(text).or_default();
+                newest(&mut agg.last_seen, tu.timestamp.as_deref());
+                let (sessions, events) = match outcome {
+                    CommandOutcome::ConfirmedSuccess => {
+                        newest(&mut agg.last_success, tu.timestamp.as_deref());
+                        (&mut agg.success, &mut agg.success_events)
+                    }
+                    // A failure of `a && b` cannot be attributed to either.
+                    CommandOutcome::ConfirmedFailure if !compound => {
+                        newest(&mut agg.last_failure, tu.timestamp.as_deref());
+                        if let Some(t) = tu.timestamp.as_deref() {
+                            agg.failure_times
+                                .push((tu.session_id.clone(), t.to_string()));
+                        }
+                        (&mut agg.failure, &mut agg.failure_events)
+                    }
+                    _ => (&mut agg.unconfirmed, &mut agg.other_events),
+                };
+                sessions.insert(tu.session_id.clone());
+                if events.len() < 8 {
+                    events.push(tu.event_id);
+                }
             }
         }
 
         let mut items = Vec::new();
-        for agg in aggs.values() {
-            let refs = build_refs(&agg.event_ids, &agg.sessions, 8);
-            let session_count = agg.sessions.len();
-            // Independently confirmed project-wide environment prerequisite
-            // (e.g. Windows vcvars64.bat MSVC setup): preserved even when
-            // lexically unrelated to the task.
-            if agg.env_prereq && agg.success >= 1 && session_count >= 2 {
-                let mut item = base_item("environment_prerequisite", self.canonical);
-                item.title = "Environment prerequisite".to_string();
-                item.content = agg.display.clone();
-                item.authoritative = true;
-                item.session_count = session_count;
-                item.outcome = Some("confirmed_success".to_string());
-                item.timestamp = agg.last_ts.clone();
-                item.evidence_refs = refs;
-                items.push(item);
-                continue;
-            }
-            if agg.success > 0 && is_verification_command(&agg.display) {
-                let mut item = base_item("verified_command", self.canonical);
-                item.title = "Verified verification command".to_string();
-                item.content = agg.display.clone();
-                item.session_count = session_count;
-                item.outcome = Some("confirmed_success".to_string());
-                item.timestamp = agg.last_ts.clone();
-                item.evidence_refs = refs;
-                items.push(item);
-            } else if agg.failure > 0 {
-                let mut item = base_item("failed_command", self.canonical);
-                item.title = "Failed command".to_string();
-                item.content = agg.display.clone();
-                item.session_count = session_count;
-                item.outcome = Some("confirmed_failure".to_string());
-                item.timestamp = agg.last_ts.clone();
-                item.evidence_refs = refs;
-                items.push(item);
-            } else if agg.success > 0 || agg.unconfirmed > 0 {
-                // Never promoted to verified: outcome observed only.
-                let mut item = base_item("observed_command", self.canonical);
-                item.title = "Observed command (outcome unconfirmed)".to_string();
-                item.content = agg.display.clone();
-                item.session_count = session_count;
-                item.outcome = if agg.success > 0 {
-                    Some("confirmed_success".to_string())
-                } else {
-                    Some("observed".to_string())
-                };
-                item.timestamp = agg.last_ts.clone();
-                item.evidence_refs = refs;
-                items.push(item);
-            }
-            // Recovery: same command failed and later succeeded.
-            if agg.failure > 0 && agg.success > 0 {
-                let mut item = base_item("error_recovery", self.canonical);
-                item.title = "Recovered command".to_string();
-                item.content = format!(
-                    "`{}` failed and later passed in the same command history",
-                    agg.display
-                );
-                item.session_count = session_count;
-                item.outcome = Some("confirmed_success".to_string());
-                item.timestamp = agg.last_ts.clone();
-                item.evidence_refs = build_refs(&agg.event_ids, &agg.sessions, 6);
-                items.push(item);
-            }
+        // The setup that worked in the most sessions, never several variants.
+        if let Some((text, agg)) = setups
+            .iter()
+            .filter(|(_, a)| !a.success.is_empty())
+            .max_by_key(|(_, a)| a.success.len())
+        {
+            let mut item = base_item("environment_prerequisite", self.canonical);
+            item.title = MSVC_SETUP_TITLE.to_string();
+            item.content = text.clone();
+            item.authoritative = true;
+            item.session_count = agg.success.len();
+            item.outcome = Some("confirmed_success".to_string());
+            item.timestamp = agg.last_success.clone();
+            item.evidence_refs = build_refs(&agg.success_events, &agg.success, 8);
+            items.push(item);
         }
-        // Prioritize before truncating: environment prerequisites first,
-        // then verified commands (by session count descending), then
-        // recoveries, failures, and only then observed shell noise. This
-        // prevents BTreeMap alphabetical ordering from evicting confirmed
-        // build prerequisites and verification commands.
+        for (text, agg) in &recipes {
+            let content = self.redactor.redact(text);
+            // Later failures contradict an old success. One failing run is
+            // normal development; several sessions mean the recipe is stale.
+            let failed_since: BTreeSet<&str> = agg
+                .failure_times
+                .iter()
+                .filter(|(_, t)| agg.last_success.as_deref().is_none_or(|s| t.as_str() > s))
+                .map(|(sid, _)| sid.as_str())
+                .collect();
+            let contradicted = failed_since.len() >= STALE_RECIPE_FAILURE_SESSIONS;
+            let (kind, title, outcome, sessions, events, ts) =
+                if !agg.success.is_empty() && !contradicted {
+                    (
+                        "verified_command",
+                        if failed_since.is_empty() {
+                            "Verified verification command"
+                        } else {
+                            VERIFIED_BUT_LAST_RUN_FAILED
+                        },
+                        "confirmed_success",
+                        &agg.success,
+                        &agg.success_events,
+                        &agg.last_success,
+                    )
+                } else if !agg.failure.is_empty() {
+                    (
+                        "failed_command",
+                        "Command whose last recorded run failed",
+                        "confirmed_failure",
+                        &agg.failure,
+                        &agg.failure_events,
+                        &agg.last_failure,
+                    )
+                } else {
+                    (
+                        "observed_command",
+                        "Observed command (outcome unconfirmed)",
+                        "observed",
+                        &agg.unconfirmed,
+                        &agg.other_events,
+                        &agg.last_seen,
+                    )
+                };
+            let mut item = base_item(kind, self.canonical);
+            item.title = title.to_string();
+            item.content = content;
+            item.session_count = sessions.len();
+            item.outcome = Some(outcome.to_string());
+            item.timestamp = ts.clone();
+            item.evidence_refs = build_refs(events, sessions, 8);
+            items.push(item);
+        }
         items.sort_by(|a, b| {
             command_priority(&a.kind)
                 .cmp(&command_priority(&b.kind))
-                .then_with(|| match (a.kind.as_str(), b.kind.as_str()) {
-                    ("verified_command", "verified_command")
-                    | ("environment_prerequisite", "environment_prerequisite") => {
-                        b.session_count.cmp(&a.session_count)
-                    }
-                    _ => std::cmp::Ordering::Equal,
-                })
+                .then_with(|| b.session_count.cmp(&a.session_count))
                 .then_with(|| a.content.cmp(&b.content))
         });
         items.truncate(MAX_COMMAND_ITEMS);
@@ -1689,6 +1818,9 @@ impl<'a> Builders<'a> {
             let mut item = base_item("file_activity", self.canonical);
             item.title = "File activity".to_string();
             item.content = self.redactor.redact(&agg.display);
+            if is_outside_project(&item.content) {
+                continue; // Outside the project: scratch files, agent memory.
+            }
             item.paths.push(item.content.clone());
             item.session_count = agg.sessions.len();
             item.timestamp = agg.last_ts;
@@ -1731,19 +1863,10 @@ impl<'a> Builders<'a> {
                         continue;
                     }
                 }
-                let len = cleaned.chars().count();
-                if !(8..=MAX_CONSTRAINT_CHARS).contains(&len) {
+                if !is_standing_rule(&cleaned) {
                     continue;
                 }
                 let lower = cleaned.to_ascii_lowercase();
-                if !has_constraint_cue(&lower) {
-                    continue;
-                }
-                // Filter one-off smoke probes and malformed quoted
-                // snippets so they cannot consume constraint slots.
-                if is_junk_constraint_prompt(&cleaned, &lower) {
-                    continue;
-                }
                 let entry = aggs.entry(lower).or_insert_with(|| CAgg {
                     display: cleaned.clone(),
                     sessions: BTreeSet::new(),
@@ -1857,6 +1980,9 @@ impl<'a> Builders<'a> {
             }
             let redacted = self.redactor.redact(&truncate_prose(text, MAX_PROSE_CHARS));
             let cleaned = collapse_whitespace(&redacted);
+            if is_agent_brief(&cleaned) {
+                continue;
+            }
             let status_label = if status.trim().is_empty() {
                 outcome
             } else {
@@ -1880,7 +2006,7 @@ impl<'a> Builders<'a> {
             {
                 for req in arr.iter().filter_map(|x| x.as_str()) {
                     let req_text = collapse_whitespace(&self.redactor.redact(req));
-                    if req_text.chars().count() < 6 {
+                    if !is_standing_rule(&req_text) {
                         continue;
                     }
                     let mut ritem = base_item("constraint", self.canonical);
@@ -1923,6 +2049,9 @@ impl<'a> Builders<'a> {
             let signature =
                 crate::tasks::classify_error_content(ev.tool_name.as_deref(), &ev.content)
                     .to_string();
+            if is_agent_tool_slip(&ev.content) {
+                continue;
+            }
             let sample = self
                 .redactor
                 .redact(&truncate_prose(&collapse_whitespace(&ev.content), 200));
@@ -1959,7 +2088,7 @@ impl<'a> Builders<'a> {
                 .as_deref()
                 .filter(|c| !c.trim().is_empty())
                 .unwrap_or("");
-            if raw.is_empty() {
+            if raw.is_empty() || is_agent_tool_slip(raw) {
                 continue;
             }
             let signature =
@@ -2112,7 +2241,10 @@ impl<'a> Builders<'a> {
             "''".to_string()
         };
         // Scope strictly to the canonical project.
-        let filter = format!("m.{pid_col} = ?1");
+        let filter = format!(
+            "m.{pid_col} = ?1 AND {}",
+            crate::sources::visible_memory_condition(conn, "m")
+        );
         let sql = format!(
             "SELECT {id_sel}, m.{text_col}, {kind_sel}, {ts_sel}, {session_sel}, \
                     {freshness_sel}, {paths_sel}, {sessions_sel}, {superseded_sel}
@@ -2182,7 +2314,7 @@ impl<'a> Builders<'a> {
                 || (is_windows_msvc_bat(&cleaned) && freshness_lower != "stale");
             if env_recipe_kind && mentions_env_prereq(&cleaned) && env_confirmed {
                 let mut item = base_item("environment_prerequisite", self.canonical);
-                item.title = "Environment prerequisite".to_string();
+                item.title = MSVC_SETUP_TITLE.to_string();
                 item.content = cleaned;
                 item.authoritative = true;
                 item.outcome = Some("confirmed_success".to_string());
@@ -2193,6 +2325,25 @@ impl<'a> Builders<'a> {
                     item.evidence_refs.push(format!("memory:{mid}"));
                 }
                 items.push(item);
+                continue;
+            }
+            // Commands already appear as recipes. Entries that embed raw tool
+            // output JSON or whole shell scripts are evidence, not guidance.
+            if kind_lower.ends_with("_command")
+                || matches!(
+                    kind_lower.as_str(),
+                    "verification_recipe" | "setup_prerequisite" | "environment_requirement"
+                )
+                // "B ran after error A" is searchable through recall. It is
+                // too weak to volunteer.
+                || kind_lower == "troubleshooting_resolution"
+                || kind_lower == "component_entrypoint"
+                || freshness_lower == "stale"
+                || (matches!(
+                    kind_lower.as_str(),
+                    "architectural_constraint" | "user_preference"
+                ) && !is_standing_rule(&cleaned))
+            {
                 continue;
             }
             let mut item = base_item("project_memory", self.canonical);
@@ -2231,29 +2382,94 @@ impl<'a> Builders<'a> {
 // FTS-backed event evidence
 // ---------------------------------------------------------------------------
 
-fn fts_matched_event_ids(
+struct FtsEvent {
+    id: i64,
+    session_id: String,
+    timestamp: Option<String>,
+    role: String,
+    event_type: String,
+    content: String,
+}
+
+/// Indexed full-text matches for the task, best first.
+fn fts_matched_events(
     conn: &Connection,
     canonical: i64,
     has_identity: bool,
     match_expr: &str,
-) -> Result<BTreeSet<i64>> {
+) -> Result<Vec<FtsEvent>> {
     let scope = project_scope_clause("s", has_identity);
     let sql = format!(
-        "SELECT e.id
+        "SELECT e.id, e.session_id, e.timestamp, e.role, e.event_type, COALESCE(e.content,'')
          FROM events_fts
          JOIN events e ON e.id = events_fts.rowid
          JOIN sessions s ON s.id = e.session_id
          WHERE events_fts MATCH ?2 AND {scope}
-         ORDER BY rank
+           AND e.event_type IN ('tool_use','message')
+         ORDER BY events_fts.rank
          LIMIT {MAX_FTS_ROWS}"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![canonical, match_expr], |r| r.get::<_, i64>(0))?;
-    let mut out = BTreeSet::new();
-    for row in rows {
-        out.insert(row?);
-    }
-    Ok(out)
+    let rows = stmt.query_map(params![canonical, match_expr], |r| {
+        Ok(FtsEvent {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            timestamp: r.get(2)?,
+            role: r.get(3)?,
+            event_type: r.get(4)?,
+            content: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Where the task's terms occur for one file.
+#[derive(Default)]
+struct FileTerms {
+    /// In the path or in a name defined in the current file.
+    named: HashSet<String>,
+    /// Only in the text of recorded edits.
+    edited: HashSet<String>,
+}
+
+/// How much of the task each file covers, from 0 to 1. Terms are weighted by
+/// rarity across files: a word that appears in most files says little, and a
+/// word that appears in none counts against every file. Names count in full,
+/// edit text counts half.
+fn file_coverage(
+    task_stems: &BTreeSet<String>,
+    files: &BTreeMap<String, FileTerms>,
+) -> BTreeMap<String, f64> {
+    let total = files.len() as f64;
+    let weights: Vec<(&String, f64)> = task_stems
+        .iter()
+        .map(|t| {
+            let with_term = files
+                .values()
+                .filter(|f| f.named.contains(t) || f.edited.contains(t))
+                .count() as f64;
+            (t, ((total + 1.0) / (with_term + 0.5)).ln().max(0.05))
+        })
+        .collect();
+    let all: f64 = weights.iter().map(|(_, w)| w).sum();
+    files
+        .iter()
+        .map(|(file, terms)| {
+            let hit: f64 = weights
+                .iter()
+                .map(|(t, w)| {
+                    if terms.named.contains(*t) {
+                        *w
+                    } else if terms.edited.contains(*t) {
+                        w * 0.5
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            (file.clone(), if all > 0.0 { hit / all } else { 0.0 })
+        })
+        .collect()
 }
 
 fn build_fts_match_expr(terms: &[String]) -> Option<String> {
@@ -2266,7 +2482,9 @@ fn build_fts_match_expr(terms: &[String]) -> Option<String> {
         if !t.chars().any(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
-        let piece = format!("\"{}\"", t.replace('"', "\"\""));
+        // Prefix match on the stem, so "redacted" also finds "redaction".
+        let root = stem(t);
+        let piece = format!("\"{}\"*", root.replace('"', "\"\""));
         if !quoted.contains(&piece) {
             quoted.push(piece);
         }
@@ -2312,41 +2530,30 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
         &query.relevant_paths,
     );
 
-    let sessions = load_scoped_sessions(conn, canonical, has_identity)?;
-    let events = load_scoped_events(conn, canonical, has_identity)?;
-    let meta = load_scoped_event_meta(conn, canonical, has_identity)?;
-    let mut events_by_session: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (idx, ev) in events.iter().enumerate() {
-        events_by_session
-            .entry(ev.session_id.clone())
-            .or_default()
-            .push(idx);
-    }
-    let tool_uses = build_tool_uses(&events_by_session, &events, &project.root_path);
-
-    let now_ts = Utc::now().timestamp();
-    let mut builders = Builders {
+    // Task-independent candidates are derived once per scan, then reused.
+    let fingerprint = format!(
+        "{}|{}|{}|{}",
+        crate::context_retrieval::CONTEXT_RETRIEVAL_VERSION,
+        crate::prepared::evidence_fingerprint(
+            conn,
+            canonical,
+            &project_scope_clause("s", has_identity)
+        )?,
+        memory_fingerprint(conn),
+        project.root_path
+    );
+    let candidates: CandidateSet = crate::prepared::get_or_build(
         conn,
-        project: &project,
-        canonical,
-        redactor: LocalRedactor::new(&project.root_path),
-        events: &events,
-        events_by_session,
-        meta: &meta,
-        tool_uses,
-    };
+        &format!("context_candidates:{canonical}"),
+        &fingerprint,
+        || build_candidates(conn, &project, canonical, has_identity),
+    )?;
+    let now_ts = Utc::now().timestamp();
+    let scoped_session_count = candidates.session_count;
+    let mut items = candidates.items;
 
-    let mut items = Vec::new();
-    items.extend(builders.command_items());
-    items.extend(builders.file_items());
-    items.extend(builders.constraint_items());
-    items.extend(builders.task_objective_items());
-    items.extend(builders.error_items());
-    items.extend(builders.instruction_file_items());
-    items.extend(builders.project_memory_items());
-
-    // FTS event evidence: user messages and assistant notes that lexically
-    // match the task terms (bounded, deduplicated by event id).
+    // Full-text evidence: which files were edited with the task's terms in
+    // them, and which user messages or notes discuss them.
     let mut fts_terms: Vec<String> = qt.terms.clone();
     for key in &qt.path_keys {
         if !fts_terms.contains(key) {
@@ -2354,15 +2561,34 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
         }
     }
     if let Some(match_expr) = build_fts_match_expr(&fts_terms) {
-        let matched = fts_matched_event_ids(conn, canonical, has_identity, &match_expr)?;
-        let mut redactor = LocalRedactor::new(&project.root_path);
-        for ev in &events {
-            if !matched.contains(&ev.id) {
-                continue;
+        let task_stems: BTreeSet<String> = qt.terms.iter().map(|t| stem(t)).collect();
+        let task_stem_set: HashSet<String> = task_stems.iter().cloned().collect();
+        let mut files: BTreeMap<String, FileTerms> = BTreeMap::new();
+        for item in items
+            .iter()
+            .filter(|i| i.kind == "file_activity")
+            .take(MAX_SYMBOL_FILES)
+        {
+            let mut named = name_stems(&item.content);
+            for (name, _) in defined_symbols(&effective_root.join(&item.content)) {
+                named.extend(name_stems(&name));
             }
-            if ev.event_type == "tool_use" || ev.event_type == "tool_result" {
-                // Commands, files and errors are covered by the dedicated
-                // aggregators above; avoid duplicating them.
+            named.retain(|t| task_stems.contains(t));
+            let key = item.content.replace('\\', "/").to_ascii_lowercase();
+            files.entry(key).or_default().named = named;
+        }
+        let mut redactor = LocalRedactor::new(&project.root_path);
+        for ev in fts_matched_events(conn, canonical, has_identity, &match_expr)? {
+            if ev.event_type == "tool_use" {
+                if let Some(path) = primary_file_path(&ev.content) {
+                    let key = to_repo_relative_path(&path, &project.root_path).to_ascii_lowercase();
+                    let stems = tokenize(&ev.content)
+                        .iter()
+                        .map(|t| stem(t))
+                        .filter(|t| task_stems.contains(t))
+                        .collect::<HashSet<_>>();
+                    files.entry(key).or_default().edited.extend(stems);
+                }
                 continue;
             }
             if ev.role == "system" {
@@ -2372,31 +2598,42 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
             if cleaned.is_empty() || is_non_human_message(&cleaned) || is_control_text(&cleaned) {
                 continue;
             }
-            if let Some(m) = meta.get(&ev.id) {
-                if m.is_duplicate {
-                    continue;
-                }
-            }
-            let content = redactor.redact(&truncate_prose(&cleaned, MAX_PROSE_CHARS));
-            if content.is_empty() {
+            let duplicate: bool = conn
+                .query_row(
+                    "SELECT COALESCE(is_duplicate,0) FROM event_metadata WHERE event_id = ?1",
+                    params![ev.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .is_ok_and(|d| d != 0);
+            if duplicate {
                 continue;
             }
-            let kind = if ev.role == "assistant" {
-                "assistant_note"
+            let content = redactor.redact(&truncate_prose(&cleaned, MAX_PROSE_CHARS));
+            if content.is_empty() || is_agent_brief(&content) {
+                continue;
+            }
+            // Quote a past message only when it is clearly about the task.
+            let overlap = name_stems(&content).intersection(&task_stem_set).count();
+            if ev.role != "assistant" && overlap * 2 < task_stem_set.len() {
+                continue;
+            }
+            let (kind, title) = if ev.role == "assistant" {
+                ("assistant_note", "Assistant note (unverified)")
             } else {
-                "event_evidence"
+                ("event_evidence", "User message evidence")
             };
             let mut item = base_item(kind, canonical);
-            item.title = if ev.role == "assistant" {
-                "Assistant note (unverified)".to_string()
-            } else {
-                "User message evidence".to_string()
-            };
+            item.title = title.to_string();
             item.content = content;
             item.timestamp = ev.timestamp.clone();
             item.session_id = Some(ev.session_id.clone());
             item.evidence_refs = vec![format!("event:{}", ev.id)];
             items.push(item);
+        }
+        let file_matches = file_coverage(&task_stems, &files);
+        for item in items.iter_mut().filter(|i| i.kind == "file_activity") {
+            let key = item.content.replace('\\', "/").to_ascii_lowercase();
+            item.content_match = file_matches.get(&key).copied().unwrap_or(0.0);
         }
     }
 
@@ -2411,22 +2648,15 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
         .filter(|s| !s.is_empty());
     crate::context_retrieval::ranker::rank_items(&mut items, &qt, source_session, now_ts);
 
-    // Fallback decision: weak or absent task-specific evidence.
+    // Abstain when the evidence does not really cover the task: one stray
+    // keyword match must not displace useful project-level context.
     let has_task = task_text.is_some();
-    let task_specific = items.iter().any(|it| {
-        it.ranking_reasons
-            .iter()
-            .any(|r| r.starts_with("task term overlap"))
-            || it
-                .ranking_reasons
-                .iter()
-                .any(|r| r.starts_with("exact symbol"))
-            || it
-                .ranking_reasons
-                .iter()
-                .any(|r| r.starts_with("path overlap"))
-    });
-    let fallback_used = !has_task || !task_specific;
+    let confidence = if has_task {
+        retrieval_confidence(&items, &qt)
+    } else {
+        "none"
+    };
+    let fallback_used = matches!(confidence, "none" | "low");
 
     // Merge confirmed project-intelligence verified commands in BOTH modes,
     // not only in fallback: task-aware runs must keep project-wide
@@ -2434,7 +2664,7 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
     // lowercase normalized command against items already aggregated from
     // events so nothing is promoted that was not already confirmed.
     let mut intel_added = false;
-    if let Ok(Some(intel)) = crate::project_intel::get_project_intelligence(conn, canonical) {
+    if let Some(intel) = candidates.intel {
         let mut seen_commands: HashSet<String> = items
             .iter()
             .filter(|it| {
@@ -2449,53 +2679,68 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
             })
             .map(|it| collapse_whitespace(&it.content).to_ascii_lowercase())
             .collect();
+        let has_setup = items.iter().any(|i| i.kind == "environment_prerequisite");
         for cmd in &intel.verified_commands {
-            let key = collapse_whitespace(&cmd.command).to_ascii_lowercase();
-            if key.is_empty() || !seen_commands.insert(key) {
-                continue;
-            }
             let session_count = cmd
                 .evidence_refs
                 .iter()
                 .filter(|r| r.starts_with("session:"))
                 .count()
                 .max(1);
-            if mentions_env_prereq(&cmd.command)
-                && (session_count >= 2 || is_windows_msvc_bat(&cmd.command))
-            {
-                let mut item = base_item("environment_prerequisite", canonical);
-                item.title = "Environment prerequisite".to_string();
-                item.content = cmd.command.clone();
-                item.authoritative = true;
+            let setup = msvc_setup_script(&cmd.command)
+                .filter(|_| !has_setup)
+                .map(|p| ("environment_prerequisite", msvc_setup_recipe(&p)));
+            let recipes = verification_recipes(&cmd.command)
+                .into_iter()
+                .map(|r| ("verified_command", r));
+            for (kind, content) in setup.into_iter().chain(recipes) {
+                if !seen_commands.insert(content.to_ascii_lowercase()) {
+                    continue;
+                }
+                let mut item = base_item(kind, canonical);
+                item.title = if kind == "verified_command" {
+                    "Verified verification command".to_string()
+                } else {
+                    MSVC_SETUP_TITLE.to_string()
+                };
+                item.authoritative = kind == "environment_prerequisite";
+                item.content = content;
                 item.session_count = session_count;
                 item.outcome = Some("confirmed_success".to_string());
                 item.evidence_refs = cmd.evidence_refs.clone();
                 items.push(item);
-            } else {
-                let mut item = base_item("verified_command", canonical);
-                item.title = "Verified verification command".to_string();
-                item.content = cmd.command.clone();
-                item.session_count = session_count;
-                item.outcome = Some("confirmed_success".to_string());
-                item.evidence_refs = cmd.evidence_refs.clone();
-                items.push(item);
+                intel_added = true;
             }
+        }
+        // Central files join in every mode so partial matches can be blended
+        // with them; the assembler decides how many to show.
+        let known: HashSet<String> = items
+            .iter()
+            .filter(|i| i.kind == "file_activity")
+            .map(|i| i.content.to_ascii_lowercase())
+            .collect();
+        for file in &intel.central_files {
+            if known.contains(&file.path.to_ascii_lowercase()) || is_outside_project(&file.path) {
+                continue;
+            }
+            let mut item = base_item("file_activity", canonical);
+            item.title = "Central file".to_string();
+            item.content = file.path.clone();
+            item.paths.push(file.path.to_ascii_lowercase());
+            item.session_count = file.session_count.max(1) as usize;
+            item.evidence_refs = file.evidence_refs.clone();
+            items.push(item);
             intel_added = true;
         }
         if fallback_used {
             // Conservative project-level handoff: keep project-wide evidence
             // (central files, blockers, outstanding work) and enrich with
             // the existing project-intelligence summary.
-            for file in &intel.central_files {
-                let mut item = base_item("file_activity", canonical);
-                item.title = "Central file".to_string();
-                item.content = file.path.clone();
-                item.paths.push(file.path.to_ascii_lowercase());
-                item.session_count = file.session_count.max(1) as usize;
-                item.evidence_refs = file.evidence_refs.clone();
-                items.push(item);
-            }
-            for blocker in &intel.known_blockers {
+            for blocker in intel
+                .known_blockers
+                .iter()
+                .filter(|b| !is_agent_tool_slip(&b.sample))
+            {
                 let mut item = base_item("recurring_error", canonical);
                 item.title = format!("Known blocker: {}", blocker.signature);
                 item.content = blocker.sample.clone();
@@ -2532,9 +2777,142 @@ pub fn retrieve_context(conn: &Connection, query: &ContextQuery) -> Result<Retri
         task: task_text,
         query_terms: qt.terms.clone(),
         items,
+        confidence: confidence.to_string(),
         fallback_used,
         retrieved_at: Utc::now().to_rfc3339(),
-        scoped_session_count: sessions.len() as i64,
+        scoped_session_count,
+    })
+}
+
+/// Task-independent retrieval input for one project.
+#[derive(Serialize, Deserialize)]
+struct CandidateSet {
+    items: Vec<ContextItem>,
+    intel: Option<ProjectIntelligence>,
+    session_count: i64,
+}
+
+fn memory_fingerprint(conn: &Connection) -> String {
+    let stat = |sql: &str| -> String {
+        conn.query_row(sql, [], |r| {
+            Ok(format!(
+                "{}:{}",
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?
+            ))
+        })
+        .unwrap_or_default()
+    };
+    format!(
+        "{}|{}",
+        stat("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM project_memory"),
+        stat("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM tasks"),
+    )
+}
+
+fn build_candidates(
+    conn: &Connection,
+    project: &ProjectRowInfo,
+    canonical: i64,
+    has_identity: bool,
+) -> Result<CandidateSet> {
+    let sessions = load_scoped_sessions(conn, canonical, has_identity)?;
+    let events = load_scoped_events(conn, &sessions)?;
+    let meta = load_scoped_event_meta(conn, canonical, has_identity)?;
+    let mut events_by_session: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, ev) in events.iter().enumerate() {
+        events_by_session
+            .entry(ev.session_id.clone())
+            .or_default()
+            .push(idx);
+    }
+    let tool_uses = build_tool_uses(&events_by_session, &events, &project.root_path);
+    let mut builders = Builders {
+        conn,
+        project,
+        canonical,
+        redactor: LocalRedactor::new(&project.root_path),
+        events: &events,
+        events_by_session,
+        meta: &meta,
+        tool_uses,
+    };
+    let mut items = builders.command_items();
+    items.extend(builders.file_items());
+    items.extend(builders.constraint_items());
+    items.extend(builders.task_objective_items());
+    items.extend(builders.error_items());
+    items.extend(builders.instruction_file_items());
+    items.extend(builders.project_memory_items());
+    Ok(CandidateSet {
+        items,
+        intel: crate::project_intel::get_project_intelligence(conn, canonical).unwrap_or(None),
+        session_count: sessions.len() as i64,
+    })
+}
+
+/// How well the ranked file and knowledge evidence covers the task.
+///
+/// * `high`: the task names a known path or symbol, or one file matches by
+///   name and its recorded edits cover most of the task.
+/// * `medium`: a file matches by name or by edits, with partial coverage.
+/// * `low`: at most a stray keyword match.
+fn retrieval_confidence(items: &[ContextItem], qt: &QueryTerms) -> &'static str {
+    let task_stems: BTreeSet<String> = qt.terms.iter().map(|t| stem(t)).collect();
+    if task_stems.is_empty() {
+        return if qt.path_keys.is_empty() {
+            "low"
+        } else {
+            "high"
+        };
+    }
+    let mut best: f64 = 0.0;
+    let mut best_named: f64 = 0.0;
+    for item in items.iter().filter(|i| {
+        matches!(
+            i.kind.as_str(),
+            "file_activity"
+                | "recurring_error"
+                | "project_memory"
+                | "environment_prerequisite"
+                | "verified_command"
+        ) && is_task_related(i)
+    }) {
+        if item
+            .ranking_reasons
+            .iter()
+            .any(|r| r.starts_with("exact symbol") || r.starts_with("path overlap"))
+        {
+            return "high";
+        }
+        let stems: HashSet<String> = tokenize(&format!("{} {}", item.title, item.content))
+            .iter()
+            .map(|t| stem(t))
+            .collect();
+        let named = task_stems.iter().filter(|t| stems.contains(*t)).count() as f64
+            / task_stems.len() as f64;
+        let coverage = named.max(item.content_match);
+        best = best.max(coverage);
+        if named > 0.0 {
+            best_named = best_named.max(coverage);
+        }
+    }
+    if best_named >= 0.5 {
+        "high"
+    } else if best_named >= 0.3 || best >= 0.6 {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+/// Whether ranking found a concrete link between an item and the task.
+pub(crate) fn is_task_related(item: &ContextItem) -> bool {
+    item.ranking_reasons.iter().any(|r| {
+        r.starts_with("task term overlap")
+            || r.starts_with("exact symbol")
+            || r.starts_with("path overlap")
+            || r.starts_with("file covers")
     })
 }
 
@@ -2576,6 +2954,36 @@ fn apply_disk_availability(items: &mut [ContextItem], root: &Path) {
                 item.available_on_disk = Some(false);
                 item.stale = true;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod standing_rule_tests {
+    use super::is_standing_rule;
+
+    #[test]
+    fn keeps_project_rules_and_drops_conversation() {
+        for rule in [
+            "Never change the leaderboard JSON schema without updating the version constant.",
+            "SQLite only; no external databases.",
+            "Keep ui/index.html free of inline scripts; all logic stays in ui/app.js.",
+            "Do not introduce a vector database",
+        ] {
+            assert!(is_standing_rule(rule), "lost rule: {rule}");
+        }
+        for chat in [
+            "i wonder if i am doing this only to avoid applying anywhere",
+            "keep going",
+            "nah keep it",
+            "okay do the checks. step4. do not commit.",
+            "Keep this length",
+            "its only me.",
+            "Leave name only",
+            "are there any bugs? do not commit anything",
+            "<task-notification> never mind",
+        ] {
+            assert!(!is_standing_rule(chat), "kept conversation: {chat}");
         }
     }
 }

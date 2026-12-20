@@ -12,6 +12,10 @@ pub struct SourceStatus {
     pub root_path: String,
     pub detected: bool,
     pub last_scanned_at: Option<String>,
+    /// False when the user switched this source off.
+    pub enabled: bool,
+    /// Indexed sessions, including those of a switched-off source.
+    pub sessions: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +101,8 @@ pub struct DailyUsagePoint {
     pub model: String,
     pub tokens: i64,
     pub cost_usd: f64,
+    /// Cache reads and writes. For some agents, most of all tokens.
+    pub cache_tokens: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,13 +251,172 @@ fn normalize_day(value: Option<&str>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HourlyUsagePoint {
+    /// Start of the hour, UTC.
+    pub hour: String,
+    pub model: String,
+    pub tokens: i64,
+    pub cost_usd: f64,
+    /// Cache reads and writes. For some agents, most of all tokens.
+    pub cache_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HourlyUsage {
+    pub rows: Vec<HourlyUsagePoint>,
+    /// First day included, when a long range was shortened.
+    pub shortened_to: Option<String>,
+    /// Tokens in the period that carry no time of day.
+    pub untimed_tokens: i64,
+    /// Start and end hour of the rolling 24 hour window, UTC, when the range
+    /// is `24h`. The UI charts every hour between them, including empty ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_to: Option<String>,
+}
+
+/// One name for the same action in different agents. Planning and status
+/// tools return `None`: they are the agent's bookkeeping, not work.
+fn canonical_tool_name(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let bookkeeping = [
+        "update_plan",
+        "todowrite",
+        "todo_write",
+        "read_board",
+        "wrap_up",
+    ];
+    if bookkeeping.iter().any(|b| lower.ends_with(b)) {
+        return None;
+    }
+    let name = match lower.as_str() {
+        "read" | "read_file" | "view_file" | "view" | "open_file" | "readfile" => "Read",
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "str_replace"
+        | "str_replace_editor"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "search_replace"
+        | "apply_patch"
+        | "replace" => "Edit",
+        "write" | "write_file" | "create_file" | "write_to_file" => "Write",
+        "bash" | "shell" | "run_command" | "shell_command" | "exec_command" | "powershell"
+        | "pwsh" | "run_shell_command" | "run_terminal_cmd" | "run_in_terminal" | "terminal" => {
+            "Shell"
+        }
+        "grep" | "grep_search" | "search_file_content" | "codebase_search" => "Search",
+        "glob" | "list_dir" | "list_directory" | "find_by_name" | "file_search" | "ls" => {
+            "List files"
+        }
+        _ => return Some(raw.trim().to_string()),
+    };
+    Some(name.to_string())
+}
+
+/// Longest period charted by the hour.
+const MAX_HOURLY_DAYS: i64 = 31;
+
+/// Usage per hour and model, from the time of each recorded response. Only
+/// days are stored in `model_usage`, so this reads events.
+pub fn get_hourly_usage(conn: &Connection, range: &DateRange) -> Result<HourlyUsage> {
+    let last_day: Option<String> = conn.query_row(
+        "SELECT MAX(day) FROM model_usage WHERE ?1 IS NULL OR day <= ?1",
+        params![range.to],
+        |r| r.get(0),
+    )?;
+    let earliest = last_day
+        .as_deref()
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .map(|d| (d - chrono::Duration::days(MAX_HOURLY_DAYS - 1)).to_string());
+    let shortened = match (&range.from, &earliest) {
+        (Some(from), Some(limit)) => from < limit,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let from = if shortened {
+        earliest
+    } else {
+        range.from.clone()
+    };
+    let mut stmt = conn.prepare(
+        "SELECT substr(e.timestamp, 1, 13), COALESCE(e.model, s.primary_model, 'unknown'),
+                e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens
+         FROM events e JOIN sessions s ON s.id = e.session_id
+         WHERE (e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens) > 0
+           AND length(e.timestamp) >= 13
+           AND e.timestamp >= '2020-01-01'
+           AND (?1 IS NULL OR e.timestamp >= ?1)
+           AND (?2 IS NULL OR substr(e.timestamp, 1, 10) <= ?2)",
+    )?;
+    let mut totals: std::collections::BTreeMap<(String, String), (i64, f64, i64)> = Default::default();
+    let mut rows = stmt.query(params![from, range.to])?;
+    while let Some(r) = rows.next()? {
+        let raw: String = r.get(1)?;
+        let model = crate::adapters::normalize_model_name(&raw).unwrap_or(raw);
+        if model == "<synthetic>" {
+            continue;
+        }
+        let (input, output): (i64, i64) = (r.get(2)?, r.get(3)?);
+        let cost = crate::pricing::estimate_cost_usd(&model, input, output, r.get(4)?, r.get(5)?)
+            .cost_usd
+            .unwrap_or(0.0);
+        let cached: i64 = r.get::<_, i64>(4)? + r.get::<_, i64>(5)?;
+        let hour: String = r.get(0)?;
+        let total = totals
+            .entry((hour.replace(' ', "T") + ":00:00Z", model))
+            .or_default();
+        total.0 += input + output;
+        total.1 += cost;
+        total.2 += cached;
+    }
+    let daily_tokens: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM model_usage
+         WHERE model != '<synthetic>' AND day >= '2020-01-01'
+           AND (?1 IS NULL OR day >= ?1) AND (?2 IS NULL OR day <= ?2)",
+        params![from, range.to],
+        |r| r.get(0),
+    )?;
+    let timed: i64 = totals.values().map(|t| t.0).sum();
+    let (window_from, window_to) = if range.kind == "24h" {
+        let since = crate::window::since();
+        let start = format!("{}:00:00Z", &since[..13]);
+        let end = format!("{}:00:00Z", Utc::now().format("%Y-%m-%dT%H"));
+        (Some(start), Some(end))
+    } else {
+        (None, None)
+    };
+    Ok(HourlyUsage {
+        rows: totals
+            .into_iter()
+            .map(|((hour, model), (tokens, cost_usd, cache_tokens))| HourlyUsagePoint {
+                hour,
+                model,
+                tokens,
+                cost_usd,
+                cache_tokens,
+            })
+            .collect(),
+        shortened_to: from.filter(|_| shortened),
+        untimed_tokens: (daily_tokens - timed).max(0),
+        window_from,
+        window_to,
+    })
+}
+
 pub fn get_status(
     conn: &Connection,
     db_path: &str,
     fireworks_configured: bool,
 ) -> Result<AppStatus> {
-    let mut stmt = conn
-        .prepare("SELECT name, root_path, detected, last_scanned_at FROM sources ORDER BY name")?;
+    let mut stmt = conn.prepare(
+        "SELECT name, root_path, detected, last_scanned_at, enabled,
+                    (SELECT COUNT(*) FROM main.sessions ms WHERE ms.source_name = sources.name)
+             FROM sources ORDER BY name",
+    )?;
     let sources = stmt
         .query_map([], |row| {
             let name: String = row.get(0)?;
@@ -261,6 +426,8 @@ pub fn get_status(
                 root_path: row.get(1)?,
                 detected: row.get::<_, i64>(2)? != 0,
                 last_scanned_at: row.get(3)?,
+                enabled: row.get::<_, i64>(4)? != 0,
+                sessions: row.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -563,7 +730,8 @@ fn get_overview_for_range(
     // `tokens` is input_tokens + output_tokens, matching the summary token cards.
     // Cache-read tokens are reported separately in model breakdowns.
     let mut daily_stmt = conn.prepare(
-        "SELECT day, model, SUM(input_tokens + output_tokens) AS toks, SUM(estimated_cost_usd) AS cost
+        "SELECT day, model, SUM(input_tokens + output_tokens) AS toks, SUM(estimated_cost_usd) AS cost,
+                SUM(cache_read_tokens + cache_write_tokens)
          FROM model_usage
          WHERE day >= '2020-01-01'
            AND model != '<synthetic>'
@@ -579,6 +747,7 @@ fn get_overview_for_range(
                 model: r.get(1)?,
                 tokens: r.get(2)?,
                 cost_usd: r.get(3)?,
+                cache_tokens: r.get(4)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -634,10 +803,9 @@ fn get_overview_for_range(
          WHERE (?1 IS NULL OR substr(COALESCE(tc.timestamp, s.started_at), 1, 10) >= ?1)
            AND (?2 IS NULL OR substr(COALESCE(tc.timestamp, s.started_at), 1, 10) <= ?2)
          GROUP BY tc.tool_name
-         ORDER BY calls DESC, tc.tool_name ASC
-         LIMIT 15",
+         ORDER BY calls DESC, tc.tool_name ASC",
     )?;
-    let top_tools = tool_stmt
+    let raw_tools: Vec<ToolBreakdown> = tool_stmt
         .query_map(params![from, to], |r| {
             Ok(ToolBreakdown {
                 tool_name: r.get(0)?,
@@ -646,6 +814,28 @@ fn get_overview_for_range(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut by_tool: std::collections::HashMap<String, (i64, i64)> = Default::default();
+    for tool in raw_tools {
+        if let Some(name) = canonical_tool_name(&tool.tool_name) {
+            let total = by_tool.entry(name).or_default();
+            total.0 += tool.calls;
+            total.1 += tool.errors;
+        }
+    }
+    let mut top_tools: Vec<ToolBreakdown> = by_tool
+        .into_iter()
+        .map(|(tool_name, (calls, errors))| ToolBreakdown {
+            tool_name,
+            calls,
+            errors,
+        })
+        .collect();
+    top_tools.sort_by(|a, b| {
+        b.calls
+            .cmp(&a.calls)
+            .then_with(|| a.tool_name.cmp(&b.tool_name))
+    });
+    top_tools.truncate(15);
 
     let comparison = {
         let today = Utc::now().date_naive();
@@ -763,7 +953,22 @@ pub fn list_sessions_page_filtered(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<SessionListItem>, bool)> {
-    list_sessions_page_scoped(conn, source, project_id, quality, None, None, limit, offset)
+    list_sessions_page_scoped(
+        conn, source, project_id, quality, None, None, None, None, limit, offset,
+    )
+}
+
+/// Session that holds an event, so an evidence reference can be opened.
+pub fn session_of_event(conn: &Connection, event_id: i64) -> Result<Option<(String, i64)>> {
+    match conn.query_row(
+        "SELECT session_id, seq FROM events WHERE id = ?1",
+        params![event_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(found) => Ok(Some(found)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Fetch a page of sessions with source, project, quality and optional inclusive
@@ -776,6 +981,8 @@ pub fn list_sessions_page_scoped(
     quality: Option<&str>,
     from: Option<&str>,
     to: Option<&str>,
+    text: Option<&str>,
+    sort: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<SessionListItem>, bool)> {
@@ -795,6 +1002,17 @@ pub fn list_sessions_page_scoped(
         "explicit_project" => " AND s.project_provenance = 'explicit_cwd'",
         _ => "",
     };
+    let order = match sort.unwrap_or("") {
+        "cost" => "s.estimated_cost_usd DESC,",
+        "errors" => "s.error_signals DESC,",
+        "corrections" => "s.correction_signals DESC,",
+        "tokens" => "(s.input_tokens + s.output_tokens) DESC,",
+        _ => "",
+    };
+    let text = text
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase);
     let sql = format!(
         "SELECT
             s.id, s.source_name, p.name, s.title, s.primary_model, s.started_at,
@@ -807,14 +1025,23 @@ pub fn list_sessions_page_scoped(
            AND (?2 IS NULL OR COALESCE(pi.canonical_project_id, s.project_id) = ?2)
            AND (?3 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) >= ?3))
            AND (?4 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) <= ?4))
+           AND (?7 IS NULL OR instr(lower(COALESCE(s.title,'') || ' ' || COALESCE(p.name,'') || ' ' || COALESCE(s.primary_model,'')), ?7) > 0)
            {quality_clause}
-         ORDER BY COALESCE(s.started_at, '') DESC, s.id ASC
+         ORDER BY {order} COALESCE(s.started_at, '') DESC, s.id ASC
          LIMIT ?5 OFFSET ?6"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt
         .query_map(
-            params![source, project_id, from_day, to_day, fetch_limit, offset],
+            params![
+                source,
+                project_id,
+                from_day,
+                to_day,
+                fetch_limit,
+                offset,
+                text
+            ],
             |r| {
                 Ok(SessionListItem {
                     id: r.get(0)?,

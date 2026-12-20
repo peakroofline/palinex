@@ -121,12 +121,9 @@ pub fn evaluate_retrieval(
         let handoff: AssembledHandoff = assemble_task_handoff(conn, &query)?;
         let latency_ms = started.elapsed().as_millis();
 
-        let mut markers = q.expected_markers.clone();
-        for c in &q.critical_constraints {
-            if !markers.contains(c) {
-                markers.push(c.clone());
-            }
-        }
+        // Critical constraints are measured in the final handoff below,
+        // where they must always appear. Ranking is scored on task evidence.
+        let markers = q.expected_markers.clone();
         let recall5 = recall_at(&markers, &ctx.items, 5);
         let recall10 = recall_at(&markers, &ctx.items, 10);
         let irrelevant = irrelevant_rate(&markers, &ctx.items);

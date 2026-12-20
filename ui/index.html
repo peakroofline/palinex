@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,13 +10,8 @@
         saved = localStorage.getItem("palinex-theme");
       } catch {}
 
-      const preferred = matchMedia("(prefers-color-scheme: dark)")
-        .matches ? "dark" : "light";
-
       document.documentElement.dataset.theme =
-        saved === "light" || saved === "dark"
-          ? saved
-          : preferred;
+        saved === "light" || saved === "dark" ? saved : "dark";
     })();
   </script>
   <title>Palinex</title>
@@ -54,8 +49,8 @@
       <path d="m17 5 2 2 3-3"></path>
     </symbol>
     <symbol id="i-search" viewBox="0 0 24 24">
-      <circle cx="11" cy="11" r="6.5"></circle>
-      <path d="m16 16 4.5 4.5"></path>
+      <circle cx="11" cy="11" r="8"></circle>
+      <path d="m21 21-4.34-4.34"></path>
     </symbol>
     <symbol id="i-sources" viewBox="0 0 24 24">
       <ellipse cx="12" cy="6" rx="7" ry="3"></ellipse>
@@ -73,24 +68,30 @@
       <path d="m6 9 6 6 6-6"></path>
     </symbol>
     <symbol id="i-chevron-right" viewBox="0 0 24 24">
-      <path d="m9 6 6 6-6 6"></path>
+      <path d="m9 18 6-6-6-6"></path>
     </symbol>
     <symbol id="i-sidebar" viewBox="0 0 24 24">
-      <rect x="3" y="4" width="18" height="16" rx="2"></rect>
-      <path d="M9 4v16"></path>
+      <rect width="18" height="18" x="3" y="3" rx="2"></rect>
+      <path d="M9 3v18"></path>
     </symbol>
     <symbol id="i-menu" viewBox="0 0 24 24">
-      <path d="M4 7h16M4 12h16M4 17h16"></path>
+      <path d="M4 5h16"></path>
+      <path d="M4 12h16"></path>
+      <path d="M4 19h16"></path>
     </symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24">
-      <path d="M20 12a8 8 0 1 1-2.3-5.6"></path>
-      <path d="M20 4v5h-5"></path>
+      <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+      <path d="M21 3v5h-5"></path>
+      <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+      <path d="M8 16H3v5"></path>
     </symbol>
     <symbol id="i-close" viewBox="0 0 24 24">
-      <path d="m6 6 12 12M18 6 6 18"></path>
+      <path d="M18 6 6 18"></path>
+      <path d="m6 6 12 12"></path>
     </symbol>
     <symbol id="i-back" viewBox="0 0 24 24">
-      <path d="M19 12H5M11 6l-6 6 6 6"></path>
+      <path d="m12 19-7-7 7-7"></path>
+      <path d="M19 12H5"></path>
     </symbol>
     <symbol id="i-optimizer" viewBox="0 0 24 24">
       <path d="M4 7h10M18 7h2M4 17h2M10 17h10"></path>
@@ -113,8 +114,23 @@
       <path d="M12 7v5l3 3"></path>
     </symbol>
     <symbol id="i-settings" viewBox="0 0 24 24">
+      <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path>
       <circle cx="12" cy="12" r="3"></circle>
-      <path d="M12 2.5v3M12 18.5v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2.5 12h3M18.5 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"></path>
+    </symbol>
+    <symbol id="i-doctor" viewBox="0 0 24 24">
+      <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24">
+      <path d="M10 11v6"></path>
+      <path d="M14 11v6"></path>
+      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"></path>
+      <path d="M3 6h18"></path>
+      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+    </symbol>
+    <symbol id="i-external-link" viewBox="0 0 24 24">
+      <path d="M15 3h6v6"></path>
+      <path d="M10 14 21 3"></path>
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
     </symbol>
   </svg>
 
@@ -130,14 +146,6 @@
           :title="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
         >
           <svg class="icon"><use href="#i-sidebar"></use></svg>
-        </button>
-      </div>
-
-      <div class="sidebar-search">
-        <button class="sidebar-action" type="button" @click="openPalette()" :aria-label="'Search sessions (' + shortcutLabel + ')'" title="Search sessions">
-          <svg class="icon"><use href="#i-search"></use></svg>
-          <span class="sidebar-label">Search</span>
-          <kbd class="sidebar-label sidebar-kbd" x-text="shortcutLabel"></kbd>
         </button>
       </div>
 
@@ -162,6 +170,10 @@
           <svg class="icon"><use href="#i-search"></use></svg>
           <span class="sidebar-label">Search</span>
         </a>
+        <a class="nav-item" href="#/doctor" :class="{ active: view === 'doctor' }" :aria-current="view === 'doctor' ? 'page' : null" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-doctor"></use></svg>
+          <span class="sidebar-label">Doctor</span>
+        </a>
       </nav>
 
       <div class="sidebar-divider" role="separator"></div>
@@ -172,30 +184,6 @@
           <span class="sidebar-label">Settings</span>
         </a>
       </nav>
-
-      <div class="sidebar-section">
-        <div class="sidebar-section-header">
-          <span class="sidebar-section-title">Recent projects</span>
-          <button class="link-btn" type="button" @click="projectsExpanded = !projectsExpanded" :aria-expanded="projectsExpanded ? 'true' : 'false'" x-text="projectsExpanded ? 'Collapse' : 'Expand'"></button>
-        </div>
-        <div class="project-list" role="list">
-          <template x-for="p in sidebarProjects" :key="p.id">
-            <button
-              class="project-row"
-              type="button"
-              role="listitem"
-              :class="{ active: view === 'projects' && selectedProjectId === p.id }"
-              :title="p.root_path"
-              @click="openProjectDetail(p.id)"
-            >
-              <svg class="icon project-icon"><use href="#i-projects"></use></svg>
-              <span class="project-row-name" x-text="headingText(p.name)"></span>
-            </button>
-          </template>
-          <div class="project-empty" x-show="projectsLoaded && projects.length === 0">No projects indexed</div>
-          <button class="project-more link-btn" type="button" x-show="projects.length > sidebarProjectLimit" @click="projectsExpanded = !projectsExpanded" x-text="projectsExpanded ? 'Show fewer' : ('Show all ' + projects.length)"></button>
-        </div>
-      </div>
 
       <div class="sidebar-spacer"></div>
 
@@ -275,6 +263,7 @@
       <div class="analytics-toolbar" x-show="showAnalyticsToolbar()" x-cloak>
         <div class="date-range-group">
           <div class="segmented" role="group" aria-label="Date range">
+            <button class="seg-btn" type="button" :class="{ active: isDateRangeKind('24h') }" :aria-pressed="isDateRangeKind('24h') ? 'true' : 'false'" @click="setDateRange('24h')" title="Rolling last 24 hours">24H</button>
             <button class="seg-btn" type="button" :class="{ active: isDateRangeKind('7d') }" :aria-pressed="isDateRangeKind('7d') ? 'true' : 'false'" @click="setDateRange('7d')">7D</button>
             <button class="seg-btn" type="button" :class="{ active: isDateRangeKind('30d') }" :aria-pressed="isDateRangeKind('30d') ? 'true' : 'false'" @click="setDateRange('30d')">30D</button>
             <button class="seg-btn" type="button" :class="{ active: isDateRangeKind('90d') }" :aria-pressed="isDateRangeKind('90d') ? 'true' : 'false'" @click="setDateRange('90d')">90D</button>
@@ -290,6 +279,7 @@
               <div class="date-popover-grid">
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('today') }" @click="setDateRange('today')">Today</button>
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('yesterday') }" @click="setDateRange('yesterday')">Yesterday</button>
+                <button class="date-option" type="button" :class="{ active: isDateRangeKind('24h') }" @click="setDateRange('24h')">Last 24 hours</button>
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('7d') }" @click="setDateRange('7d')">Last 7 days</button>
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('30d') }" @click="setDateRange('30d')">Last 30 days</button>
                 <button class="date-option" type="button" :class="{ active: isDateRangeKind('90d') }" @click="setDateRange('90d')">Last 90 days</button>
@@ -311,7 +301,7 @@
           <span class="date-dates" x-text="dateRangeDatesLabel()"></span>
         </div>
         <div class="analytics-toolbar-right">
-          <label class="inline-field" x-show="view === 'home'">
+          <label class="inline-field" x-show="view === 'home' && dateRangeResolved().kind !== 'all'">
             <span>Compare</span>
             <select class="select-input select-compact" x-model="compareMode" @change="loadOverview()">
               <option value="none">None</option>
@@ -323,7 +313,7 @@
         </div>
       </div>
 
-      <div class="workspace-tabs" x-show="view === 'activity' || view === 'experiments' || view === 'settings' || (view === 'projects' && selectedProjectId)" x-cloak>
+      <div class="workspace-tabs" x-show="view === 'activity' || view === 'experiments' || (view === 'projects' && selectedProjectId)" x-cloak>
         <div class="project-header-bar" x-show="view === 'projects' && selectedProjectId">
             <div class="project-header-row">
               <div class="project-header-main">
@@ -353,6 +343,7 @@
               </div>
               <div class="project-header-actions">
                 <button class="btn btn-primary btn-sm" type="button" @click="setProjectTab('handoff')">Continue in another agent</button>
+                <button class="btn btn-danger btn-sm" type="button" @click="askRemoveProject()" title="Remove this project's indexed sessions. Files on disk are not touched."><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove from index</button>
               </div>
             </div>
             <div class="category-tabs project-subtabs" role="tablist" aria-label="Project sections">
@@ -388,8 +379,7 @@
 
         <div class="workspace-tabs-row" x-show="view === 'settings'">
           <div class="category-tabs" role="tablist" aria-label="Settings sections">
-            <button class="category-tab" type="button" role="tab" :class="{ active: settingsTab === 'sources' }" :aria-selected="settingsTab === 'sources' ? 'true' : 'false'" @click="setSettingsTab('sources')">Sources &amp; Data Quality</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: settingsTab === 'diagnostics' }" :aria-selected="settingsTab === 'diagnostics' ? 'true' : 'false'" @click="setSettingsTab('diagnostics')">Diagnostics (Doctor)</button>
+            <button class="category-tab active" type="button" role="tab" aria-selected="true" @click="setSettingsTab('sources')">Sources &amp; Data Quality</button>
           </div>
         </div>
       </div>
@@ -398,6 +388,344 @@
         <!-- Home -->
         <section class="view view-home" x-show="view === 'home'" x-cloak>
           <div class="view-inner">
+            <div class="overview-controls">
+              <div class="scope-note" x-text="overviewScopeNote()"></div>
+            </div>
+            <div class="summary-strip" aria-label="Summary">
+              <button class="summary-item summary-tile" type="button" @click="openHomeDetail('sessions')" title="Open sessions detail">
+                <span class="summary-label">Sessions</span>
+                <span class="summary-value" x-text="overview ? fmtNum(overview.total_sessions) : '—'"></span>
+                <span class="summary-hint" x-text="overview ? fmtNum(overview.sessions_zero_token) + ' without tokens' : ''"></span>
+              </button>
+              <button class="summary-item summary-tile" type="button" @click="openHomeDetail('projects')" title="Open projects detail">
+                <span class="summary-label">Projects</span>
+                <span class="summary-value" x-text="overview ? fmtNum(overview.total_projects) : '—'"></span>
+                <span class="summary-hint" x-text="overview ? fmtNum(overview.total_models) + ' models in use' : ''"></span>
+              </button>
+              <button class="summary-item summary-tile" type="button" @click="openHomeDetail('tokens')" title="Open token detail">
+                <span class="summary-label">Tokens (in + out)</span>
+                <span class="summary-value" x-text="overview ? fmtCompact((overview.total_input_tokens || 0) + (overview.total_output_tokens || 0)) : '—'"></span>
+                <span class="summary-hint" x-text="overview ? fmtCompact((overview.total_cache_read_tokens || 0) + (overview.total_cache_write_tokens || 0)) + ' cache tokens' : ''"></span>
+              </button>
+              <button class="summary-item summary-tile" type="button" @click="openHomeDetail('cost')" title="Open cost detail">
+                <span class="summary-label">Est. API-equiv cost</span>
+                <span class="summary-value" x-text="overview ? fmtUsd(overview.estimated_cost_usd) : '—'"></span>
+                <span class="summary-hint" x-text="overview ? Math.round((overview.token_pricing_coverage || 0) * 100) + '% tokens priced' : ''"></span>
+              </button>
+            </div>
+            <div class="summary-meta" x-show="overview">
+              <button class="meta-button" type="button" @click="openHomeDetail('tool-calls')">Tool calls <strong x-text="fmtNum(overview?.total_tool_calls)"></strong></button>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <button class="meta-button" type="button" @click="openHomeDetail('corrections')">Correction signals <strong x-text="fmtNum(overview?.total_corrections)"></strong></button>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <button class="meta-button" type="button" @click="openHomeDetail('tool-errors')">Tool errors <strong x-text="fmtNum(overview?.total_errors)"></strong></button>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span>Sessions = started in period; usage = recorded in period</span>
+            </div>
+            <div class="usage-accounting" x-show="overview" aria-label="Usage accounting">
+              <button class="accounting-item accounting-button" type="button" @click="openHomeDetail('input-tokens')" title="Open input token detail">
+                <span class="accounting-label">Input tokens</span>
+                <span class="accounting-value" x-text="fmtCompact(overview?.total_input_tokens)"></span>
+              </button>
+              <button class="accounting-item accounting-button" type="button" @click="openHomeDetail('output-tokens')" title="Open output token detail">
+                <span class="accounting-label">Output tokens</span>
+                <span class="accounting-value" x-text="fmtCompact(overview?.total_output_tokens)"></span>
+              </button>
+              <button class="accounting-item accounting-button" type="button" @click="openHomeDetail('cache-reads')" title="Open cache read detail">
+                <span class="accounting-label">Cache reads</span>
+                <span class="accounting-value" x-text="fmtCompact(overview?.total_cache_read_tokens)"></span>
+              </button>
+              <button class="accounting-item accounting-button" type="button" @click="openHomeDetail('cache-writes')" title="Open cache write detail">
+                <span class="accounting-label">Cache writes</span>
+                <span class="accounting-value" x-text="fmtCompact(overview?.total_cache_write_tokens)"></span>
+              </button>
+              <button class="accounting-item accounting-button" type="button" @click="openHomeDetail('cost')" title="Open cost detail">
+                <span class="accounting-label">Est. API-equiv cost</span>
+                <span class="accounting-value" x-text="fmtUsd(overview?.estimated_cost_usd)"></span>
+              </button>
+              <button class="accounting-item accounting-button" type="button" @click="openHomeDetail('token-sessions')" title="Open token telemetry detail">
+                <span class="accounting-label">Sessions with recorded tokens</span>
+                <span class="accounting-value" x-text="overview ? Math.round((overview.token_telemetry_coverage || 0) * 100) + '%' : '—'"></span>
+              </button>
+              <div class="accounting-note">
+                <span>Modeled list-price estimate, not actual billing.</span>
+                <button class="note-button" type="button" x-show="overview?.pricing_version" @click="openHomeDetail('pricing')" x-text="'Pricing ' + (overview?.pricing_source || '') + ' · ' + (overview?.pricing_version || '')"></button>
+                <button class="note-button" type="button" x-show="overview && overview.unknown_model_tokens > 0" @click="openHomeDetail('unknown-models')" x-text="fmtCompact(overview?.unknown_model_tokens) + ' tokens on unknown/placeholder models are unpriced'"></button>
+                <button class="note-button" type="button" x-show="overview && overview.sessions_zero_token > 0" @click="openHomeDetail('zero-token')" x-text="pluralize(overview?.sessions_zero_token, 'session') + (overview?.sessions_zero_token === 1 ? ' has' : ' have') + ' zero recorded tokens (' + pluralize(overview?.sessions_without_model_usage, 'session') + ' without model usage rows)'"></button>
+              </div>
+            </div>
+            <div class="comparison-panel" x-show="overview?.comparison">
+              <div class="comparison-header">
+                <span class="comparison-title">Comparison: <span x-text="overview?.comparison?.label"></span></span>
+                <span class="comparison-range" x-text="comparisonRangeLabel()"></span>
+              </div>
+              <div class="comparison-grid">
+                <template x-for="change in (overview?.comparison?.changes || [])" :key="change.key">
+                  <div class="comparison-item">
+                    <div class="comparison-label" x-text="change.label"></div>
+                    <div class="comparison-values">
+                      <span class="comparison-current" x-text="fmtMetricValue(change.current, change.unit)"></span>
+                      <span class="comparison-vs">vs <span x-text="fmtMetricValue(change.previous, change.unit)"></span></span>
+                      <span class="comparison-delta" :class="{ muted: change.relative_change_percent === null }" x-text="fmtMetricDelta(change)"></span>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+            <div class="section-divider"></div>
+
+            <template x-if="overviewError">
+              <div class="state state-error" role="alert">
+                <span x-text="overviewError"></span>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadOverview()">Retry</button>
+              </div>
+            </template>
+            <template x-if="overviewLoading && !overview">
+              <div class="state">Loading overview…</div>
+            </template>
+
+            <template x-if="overview">
+              <div>
+                <section class="section">
+                  <div class="section-header">
+                    <h2 class="section-title">Usage</h2>
+                    <div class="usage-controls">
+                      <div class="segmented" role="group" aria-label="Timeline granularity"><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'auto' }" :aria-pressed="usageGranularity === 'auto' ? 'true' : 'false'" @click="setUsageGranularity('auto')">Auto</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'hourly' }" :aria-pressed="usageGranularity === 'hourly' ? 'true' : 'false'" @click="setUsageGranularity('hourly')">Hourly</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'daily' }" :aria-pressed="usageGranularity === 'daily' ? 'true' : 'false'" @click="setUsageGranularity('daily')">Daily</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'weekly' }" :aria-pressed="usageGranularity === 'weekly' ? 'true' : 'false'" @click="setUsageGranularity('weekly')">Weekly</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'monthly' }" :aria-pressed="usageGranularity === 'monthly' ? 'true' : 'false'" @click="setUsageGranularity('monthly')">Monthly</button></div><div class="segmented" role="group" aria-label="Chart display mode">
+                        <button class="seg-btn" type="button" :class="{ active: chartMode === 'total' }" :aria-pressed="chartMode === 'total' ? 'true' : 'false'" @click="setChartMode('total')">Stacked total</button>
+                        <button class="seg-btn" type="button" :class="{ active: chartMode === 'model' }" :aria-pressed="chartMode === 'model' ? 'true' : 'false'" @click="setChartMode('model')">Lines</button>
+                      </div>
+                      <div class="segmented" role="group" aria-label="Group models">
+                        <button class="seg-btn" type="button" :class="{ active: chartGrouping === 'family' }" :aria-pressed="chartGrouping === 'family' ? 'true' : 'false'" @click="setChartGrouping('family')" title="Group models by provider (Claude, Gemini, …) so every provider stays visible">Family</button>
+                        <button class="seg-btn" type="button" :class="{ active: chartGrouping === 'model' }" :aria-pressed="chartGrouping === 'model' ? 'true' : 'false'" @click="setChartGrouping('model')" title="Show individual models">Models</button>
+                      </div>
+                      <div class="segmented" role="group" aria-label="Usage metric">
+                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'tokens' }" :aria-pressed="usageMetric === 'tokens' ? 'true' : 'false'" @click="setUsageMetric('tokens')">Tokens</button>
+                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'tokens_with_cache' }" :aria-pressed="usageMetric === 'tokens_with_cache' ? 'true' : 'false'" @click="setUsageMetric('tokens_with_cache')" title="Input, output, cache reads and cache writes">Tokens + cache</button>
+                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'cost' }" :aria-pressed="usageMetric === 'cost' ? 'true' : 'false'" @click="setUsageMetric('cost')">Est. API-equiv cost</button>
+                      </div>
+                    </div>
+                  </div>
+                  <template x-if="dailyUsageRows().length === 0">
+                    <div class="state">No usage data indexed yet.</div>
+                  </template>
+                  <template x-if="dailyUsageRows().length > 0">
+                    <div>
+                      <div class="chart-wrap">
+                        <div id="chart-daily" class="usage-chart" role="img" aria-label="Usage over time by model. A textual data table is available below."></div>
+                      </div>
+                      <div class="scope-note" x-show="hourlyNote()" x-text="hourlyNote()"></div>
+                      <div class="chart-legend-row" x-show="chartLegend().length > 0">
+                        <div class="chart-legend" aria-label="Models">
+                          <template x-for="item in chartLegend()" :key="item.name">
+                            <button
+                              class="legend-item legend-button"
+                              type="button"
+                              :class="{ dimmed: !isChartModelVisible(item.name) }"
+                              :aria-pressed="isChartModelVisible(item.name) ? 'true' : 'false'"
+                              @click="toggleChartModel(item.name)"
+                            >
+                              <span class="legend-swatch" :style="'background:' + item.color"></span>
+                              <span class="legend-name" x-text="item.label"></span>
+                            </button>
+                          </template>
+                        </div>
+                        <button class="link-btn legend-reset" type="button" x-show="hasHiddenChartModels()" @click="resetChartModels()">Reset</button>
+                      </div>
+                      <details class="data-details">
+                        <summary>Usage data table</summary>
+                        <div class="table-scroll">
+                          <table class="data-table compact">
+                            <thead>
+                              <tr>
+                                <th scope="col">Day</th>
+                                <th scope="col" class="num">Tokens (in + out)</th>
+                                <th scope="col" class="num">Cache read + write</th>
+                                <th scope="col" class="num">Est. API-equiv cost</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <template x-for="row in dailyTotals()" :key="row.day">
+                                <tr>
+                                  <td class="mono" x-text="row.day"></td>
+                                  <td class="num" x-text="fmtNum(row.tokens)"></td>
+                                  <td class="num" x-text="fmtNum(row.cache_tokens)"></td>
+                                  <td class="num" x-text="fmtUsd(row.cost_usd)"></td>
+                                </tr>
+                              </template>
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    </div>
+                  </template>
+                </section>
+
+                <div class="overview-grid">
+                  <section class="section">
+                    <div class="section-header">
+                      <h2 class="section-title">Models</h2>
+                      <div class="models-controls">
+                        <div class="segmented" role="group" aria-label="Sort models by">
+                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'cost' }" :aria-pressed="modelSort === 'cost' ? 'true' : 'false'" @click="setModelSort('cost')">Est. API-equiv cost</button>
+                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'tokens' }" :aria-pressed="modelSort === 'tokens' ? 'true' : 'false'" @click="setModelSort('tokens')">Tokens</button>
+                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'sessions' }" :aria-pressed="modelSort === 'sessions' ? 'true' : 'false'" @click="setModelSort('sessions')">Sessions</button>
+                        </div>
+                        <label class="sr-only" for="model-family-filter">Filter models by family</label>
+                        <select id="model-family-filter" class="select-input select-compact" x-model="modelFamilyFilter" @change="setModelFamilyFilter(modelFamilyFilter)">
+                          <option value="all">All</option>
+                          <option value="claude">Claude</option>
+                          <option value="gemini">Gemini</option>
+                          <option value="openai">OpenAI</option>
+                          <option value="deepseek">DeepSeek</option>
+                          <option value="open">Open</option>
+                          <option value="other">Other</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="family-share" x-show="familyShare().length > 0">
+                      <div class="family-share-bar" role="img" :aria-label="'Model family ' + (modelSort === 'cost' ? 'cost' : 'token') + ' share: ' + familyShare().map(f => f.label + ' ' + Math.round(f.share) + '%').join(', ')">
+                        <template x-for="f in familyShare()" :key="f.family">
+                          <span class="family-share-segment" :style="'width:' + f.share + '%; background:' + f.color" :title="f.label + ': ' + Math.round(f.share) + '%'"></span>
+                        </template>
+                      </div>
+                      <div class="family-share-legend">
+                        <span class="family-share-item" x-text="modelSort === 'cost' ? 'Share of est. cost' : 'Share of tokens'"></span>
+                        <template x-for="f in familyShare()" :key="f.family + '-legend'">
+                          <span class="family-share-item">
+                            <span class="family-share-dot" :style="'background:' + f.color"></span>
+                            <span x-text="f.label + ' ' + Math.round(f.share) + '%'"></span>
+                          </span>
+                        </template>
+                      </div>
+                    </div>
+                    <template x-if="overview.top_models.length === 0">
+                      <div class="state">No model usage indexed yet.</div>
+                    </template>
+                    <template x-if="overview.top_models.length > 0 && sortedFilteredModels().length === 0">
+                      <div class="state state-sm">No models match this family filter.</div>
+                    </template>
+                    <template x-if="sortedFilteredModels().length > 0">
+                      <div>
+                        <div class="table-scroll">
+                          <table class="data-table compact">
+                            <thead>
+                              <tr>
+                                <th scope="col">Model</th>
+                                <th scope="col" class="num">Est. API-equiv cost</th>
+                                <th scope="col" class="num">Sessions</th>
+                                <th scope="col" class="num">Turns</th>
+                                <th scope="col" class="num">Input</th>
+                                <th scope="col" class="num">Output</th>
+                                <th scope="col" class="num">Cache read</th>
+                                <th scope="col" class="num">Cache write</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <template x-for="m in visibleModels()" :key="m.model">
+                                <tr class="clickable" @click="openHomeDetail('model:' + m.model)" :title="'Open details for ' + m.model">
+                                  <td class="cell-main">
+                                    <div class="model-cell">
+                                      <span class="model-dot" :style="'background:' + modelColor(m.model)"></span>
+                                      <span class="mono model-name-text" x-text="m.model"></span>
+                                      <span class="family-tag" x-text="familyLabel(m.model_family || modelFamily(m.model))"></span>
+                                      <span class="family-tag" x-show="m.pricing_status === 'includes_unknown_model'" title="Includes tokens on unknown/placeholder models that are not priced">unpriced rows</span>
+                                    </div>
+                                  </td>
+                                  <td class="num" x-text="fmtUsd(m.estimated_cost_usd)"></td>
+                                  <td class="num" x-text="fmtNum(m.sessions)"></td>
+                                  <td class="num" x-text="fmtNum(m.turns)"></td>
+                                  <td class="num" x-text="fmtCompact(m.input_tokens)"></td>
+                                  <td class="num" x-text="fmtCompact(m.output_tokens)"></td>
+                                  <td class="num" x-text="fmtCompact(m.cache_read_tokens)"></td>
+                                  <td class="num" x-text="fmtCompact(m.cache_write_tokens)"></td>
+                                </tr>
+                              </template>
+                            </tbody>
+                          </table>
+                        </div>
+                        <button class="link-btn models-expand" type="button" x-show="sortedFilteredModels().length > 8" @click="toggleModelsExpanded()" x-text="modelsExpanded ? 'Show fewer models' : ('Show all ' + sortedFilteredModels().length + ' models')"></button>
+                      </div>
+                    </template>
+                  </section>
+
+                  <section class="section">
+                    <div class="section-header">
+                      <h2 class="section-title">Tools</h2>
+                    </div>
+                    <template x-if="overview.top_tools.length === 0">
+                      <div class="state">No tool activity indexed yet.</div>
+                    </template>
+                    <template x-if="overview.top_tools.length > 0">
+                      <div class="table-scroll">
+                        <table class="data-table compact">
+                          <thead>
+                            <tr>
+                              <th scope="col">Tool</th>
+                              <th scope="col" class="num">Calls</th>
+                              <th scope="col" class="num">Error signals</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <template x-for="t in overview.top_tools.slice(0, 10)" :key="t.tool_name">
+                              <tr class="clickable" @click="openHomeDetail('tool:' + t.tool_name)" :title="'Open details for ' + t.tool_name">
+                                <td class="cell-main">
+                                  <span class="mono" x-text="t.tool_name"></span>
+                                </td>
+                                <td class="num">
+                                  <span x-text="fmtNum(t.calls)"></span>
+                                  <div class="bar-track bar-track-right" aria-hidden="true"><span class="bar-fill" :style="'width:' + barWidth(t.calls, maxToolCalls()) + '%'"></span></div>
+                                </td>
+                                <td class="num" x-text="fmtNum(t.errors)"></td>
+                              </tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                    </template>
+                  </section>
+                </div>
+
+                <section class="section">
+                  <div class="section-header">
+                    <h2 class="section-title">Projects</h2>
+                    <a class="link-btn" href="#/projects">All projects</a>
+                  </div>
+                  <template x-if="overview.top_projects.length === 0">
+                    <div class="state">No projects indexed yet.</div>
+                  </template>
+                  <template x-if="overview.top_projects.length > 0">
+                    <div class="table-scroll">
+                      <table class="data-table compact">
+                        <thead>
+                          <tr>
+                            <th scope="col">Project</th>
+                            <th scope="col" class="num">Sessions</th>
+                            <th scope="col" class="num">Tokens</th>
+                            <th scope="col" class="num">Est. API-equiv cost</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <template x-for="p in overview.top_projects.slice(0, 8)" :key="p.id">
+                            <tr class="clickable" @click="openProjectSessions(p.id)">
+                              <td class="cell-main">
+                                <div class="project-cell">
+                                  <span class="monogram" x-text="projectMonogram(p.name)"></span>
+                                  <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
+                                </div>
+                              </td>
+                              <td class="num" x-text="fmtNum(p.sessions)"></td>
+                              <td class="num" x-text="fmtCompact(p.total_tokens)"></td>
+                              <td class="num" x-text="fmtUsd(p.estimated_cost_usd)"></td>
+                            </tr>
+                          </template>
+                        </tbody>
+                      </table>
+                    </div>
+                  </template>
+                </section>
+              </div>
+            </template>
+
             <div class="home-decision-grid">
               <section class="decision-card" aria-label="Good to continue">
                 <div class="decision-card-head">
@@ -448,22 +776,30 @@
                   <h2 class="subsection-title">Worth investigating</h2>
                   <button class="link-btn" type="button" @click="openDiagnosticsTab()">All diagnostics</button>
                 </div>
-                <template x-if="homeRemediationLoading && !homeRemediation.length && !diagnosticsReport">
+                <template x-if="homeRemediationLoading && !homeRemediation.length">
                   <div class="state state-sm">Checking actionable findings…</div>
                 </template>
                 <div class="remediation-mini-list" x-show="(homeRemediation || []).length > 0">
                     <template x-for="rec in homeRemediation" :key="rec.recommendation_id">
-                      <div class="remediation-mini-row">
-                        <div class="diagnostic-mini-head">
+                      <div class="remediation-mini-row" :class="{ expanded: isHomeRemediationExpanded(rec) }">
+                        <button class="remediation-mini-toggle" type="button" :aria-expanded="isHomeRemediationExpanded(rec) ? 'true' : 'false'" @click="toggleHomeRemediation(rec)">
                           <span class="status-pill" :class="remediationStateClass(rec.state)" x-text="rec.state"></span>
                           <span class="family-tag" x-text="rec.category"></span>
                           <strong x-text="rec.problem_description"></strong>
-                        </div>
-                        <p class="diagnostic-mini-summary"><span class="metric-label">Intervention</span> <span x-text="rec.proposed_intervention"></span></p>
-                        <p class="diagnostic-mini-summary"><span class="metric-label">Verify</span> <span x-text="rec.verification_method"></span></p>
-                        <div class="remediation-row-meta">
-                          <span class="scope-note" x-show="(rec.evidence_refs || []).length" x-text="'evidence: ' + (rec.evidence_refs || []).slice(0, 4).join(', ')"></span>
-                          <button class="btn btn-secondary btn-sm" type="button" :disabled="homeRemediationBusy" @click="dismissHomeRemediation(rec)" x-text="homeRemediationBusy ? 'Working…' : 'Dismiss'"></button>
+                          <span class="remediation-mini-caret" x-text="isHomeRemediationExpanded(rec) ? 'Hide details' : 'Show details'"></span>
+                        </button>
+                        <div class="remediation-mini-body" x-show="isHomeRemediationExpanded(rec)">
+                          <p class="diagnostic-mini-summary" x-show="rec.observed_impact"><span class="metric-label">Observed</span> <span x-text="rec.observed_impact"></span></p>
+                          <p class="diagnostic-mini-summary"><span class="metric-label">What to change</span> <span x-text="rec.proposed_intervention"></span></p>
+                          <p class="diagnostic-mini-summary" x-show="rec.expected_tradeoffs"><span class="metric-label">Tradeoffs</span> <span x-text="rec.expected_tradeoffs"></span></p>
+                          <p class="diagnostic-mini-summary"><span class="metric-label">How to verify</span> <span x-text="rec.verification_method"></span></p>
+                          <p class="diagnostic-mini-summary" x-show="rec.confidence"><span class="metric-label">Confidence</span> <span x-text="rec.confidence"></span></p>
+                          <div class="remediation-row-meta">
+                            <template x-for="(ref, ri) in (rec.evidence_refs || []).filter(canOpenEvidence).slice(0, 3)" :key="'rec-ref-' + ri">
+                              <button class="link-btn" type="button" :title="ref" @click="openEvidence(ref)" x-text="'Open evidence ' + (ri + 1)"></button>
+                            </template>
+                            <button class="btn btn-secondary btn-sm" type="button" :disabled="homeRemediationBusy" @click="dismissHomeRemediation(rec)" x-text="homeRemediationBusy ? 'Working…' : 'Dismiss'"></button>
+                          </div>
                         </div>
                       </div>
                     </template>
@@ -492,328 +828,6 @@
                 </div>
               </section>
             </div>
-
-            <div class="overview-controls">
-              <div class="scope-note" x-text="overviewScopeNote()"></div>
-            </div>
-            <div class="summary-strip" aria-label="Summary">
-              <div class="summary-item">
-                <div class="summary-label">Sessions</div>
-                <div class="summary-value" x-text="overview ? fmtNum(overview.total_sessions) : '—'"></div>
-              </div>
-              <div class="summary-item">
-                <div class="summary-label">Projects</div>
-                <div class="summary-value" x-text="overview ? fmtNum(overview.total_projects) : '—'"></div>
-              </div>
-              <div class="summary-item">
-                <div class="summary-label">Tokens (in + out)</div>
-                <div class="summary-value" x-text="overview ? fmtCompact((overview.total_input_tokens || 0) + (overview.total_output_tokens || 0)) : '—'"></div>
-              </div>
-              <div class="summary-item">
-                <div class="summary-label">Est. API-equiv cost</div>
-                <div class="summary-value" x-text="overview ? fmtUsd(overview.estimated_cost_usd) : '—'"></div>
-              </div>
-            </div>
-            <div class="summary-meta" x-show="overview">
-              <span>Tool calls <strong x-text="fmtNum(overview?.total_tool_calls)"></strong></span>
-              <span class="meta-sep" aria-hidden="true">·</span>
-              <span>Correction signals <strong x-text="fmtNum(overview?.total_corrections)"></strong></span>
-              <span class="meta-sep" aria-hidden="true">·</span>
-              <span>Tool errors <strong x-text="fmtNum(overview?.total_errors)"></strong></span>
-              <span class="meta-sep" aria-hidden="true">·</span>
-              <span>Sessions = started in period; usage = recorded in period</span>
-            </div>
-            <div class="usage-accounting" x-show="overview" aria-label="Usage accounting">
-              <div class="accounting-item">
-                <div class="accounting-label">Input tokens</div>
-                <div class="accounting-value" x-text="fmtCompact(overview?.total_input_tokens)"></div>
-              </div>
-              <div class="accounting-item">
-                <div class="accounting-label">Output tokens</div>
-                <div class="accounting-value" x-text="fmtCompact(overview?.total_output_tokens)"></div>
-              </div>
-              <div class="accounting-item">
-                <div class="accounting-label">Cache reads</div>
-                <div class="accounting-value" x-text="fmtCompact(overview?.total_cache_read_tokens)"></div>
-              </div>
-              <div class="accounting-item">
-                <div class="accounting-label">Cache writes</div>
-                <div class="accounting-value" x-text="fmtCompact(overview?.total_cache_write_tokens)"></div>
-              </div>
-              <div class="accounting-item">
-                <div class="accounting-label">Est. API-equiv cost</div>
-                <div class="accounting-value" x-text="fmtUsd(overview?.estimated_cost_usd)"></div>
-              </div>
-              <div class="accounting-item">
-                <div class="accounting-label">Sessions with recorded tokens</div>
-                <div class="accounting-value" x-text="overview ? Math.round((overview.token_telemetry_coverage || 0) * 100) + '%' : '—'"></div>
-              </div>
-              <div class="accounting-note">
-                <span>Modeled list-price estimate, not actual billing.</span>
-                <span x-show="overview?.pricing_version" x-text="'Pricing ' + (overview?.pricing_source || '') + ' · ' + (overview?.pricing_version || '')"></span>
-                <span x-show="overview && overview.unknown_model_tokens > 0" x-text="fmtCompact(overview?.unknown_model_tokens) + ' tokens on unknown/placeholder models are unpriced'"></span>
-                <span x-show="overview && overview.sessions_zero_token > 0" x-text="pluralize(overview?.sessions_zero_token, 'session') + (overview?.sessions_zero_token === 1 ? ' has' : ' have') + ' zero recorded tokens (' + pluralize(overview?.sessions_without_model_usage, 'session') + ' without model usage rows)'"></span>
-              </div>
-            </div>
-            <div class="comparison-panel" x-show="overview?.comparison">
-              <div class="comparison-header">
-                <span class="comparison-title">Comparison: <span x-text="overview?.comparison?.label"></span></span>
-                <span class="comparison-range" x-text="comparisonRangeLabel()"></span>
-              </div>
-              <div class="comparison-grid">
-                <template x-for="change in (overview?.comparison?.changes || [])" :key="change.key">
-                  <div class="comparison-item">
-                    <div class="comparison-label" x-text="change.label"></div>
-                    <div class="comparison-values">
-                      <span class="comparison-current" x-text="fmtMetricValue(change.current, change.unit)"></span>
-                      <span class="comparison-vs">vs <span x-text="fmtMetricValue(change.previous, change.unit)"></span></span>
-                      <span class="comparison-delta" :class="{ muted: change.relative_change_percent === null }" x-text="fmtMetricDelta(change)"></span>
-                    </div>
-                  </div>
-                </template>
-              </div>
-            </div>
-            <div class="section-divider"></div>
-
-            <template x-if="overviewError">
-              <div class="state state-error" role="alert">
-                <span x-text="overviewError"></span>
-                <button class="btn btn-secondary btn-sm" type="button" @click="loadOverview()">Retry</button>
-              </div>
-            </template>
-            <template x-if="overviewLoading && !overview">
-              <div class="state">Loading overview…</div>
-            </template>
-
-            <template x-if="overview">
-              <div>
-                <section class="section">
-                  <div class="section-header">
-                    <h2 class="section-title">Usage</h2>
-                    <div class="usage-controls">
-                      <div class="segmented" role="group" aria-label="Timeline granularity"><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'auto' }" :aria-pressed="usageGranularity === 'auto' ? 'true' : 'false'" @click="setUsageGranularity('auto')">Auto</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'daily' }" :aria-pressed="usageGranularity === 'daily' ? 'true' : 'false'" @click="setUsageGranularity('daily')">Daily</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'weekly' }" :aria-pressed="usageGranularity === 'weekly' ? 'true' : 'false'" @click="setUsageGranularity('weekly')">Weekly</button><button class="seg-btn" type="button" :class="{ active: usageGranularity === 'monthly' }" :aria-pressed="usageGranularity === 'monthly' ? 'true' : 'false'" @click="setUsageGranularity('monthly')">Monthly</button></div><div class="segmented" role="group" aria-label="Chart display mode">
-                        <button class="seg-btn" type="button" :class="{ active: chartMode === 'total' }" :aria-pressed="chartMode === 'total' ? 'true' : 'false'" @click="setChartMode('total')">Stacked total</button>
-                        <button class="seg-btn" type="button" :class="{ active: chartMode === 'model' }" :aria-pressed="chartMode === 'model' ? 'true' : 'false'" @click="setChartMode('model')">Lines</button>
-                      </div>
-                      <div class="segmented" role="group" aria-label="Usage metric">
-                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'tokens' }" :aria-pressed="usageMetric === 'tokens' ? 'true' : 'false'" @click="setUsageMetric('tokens')">Tokens</button>
-                        <button class="seg-btn" type="button" :class="{ active: usageMetric === 'cost' }" :aria-pressed="usageMetric === 'cost' ? 'true' : 'false'" @click="setUsageMetric('cost')">Est. API-equiv cost</button>
-                      </div>
-                    </div>
-                  </div>
-                  <template x-if="dailyUsageRows().length === 0">
-                    <div class="state">No usage data indexed yet.</div>
-                  </template>
-                  <template x-if="dailyUsageRows().length > 0">
-                    <div>
-                      <div class="chart-wrap">
-                        <div id="chart-daily" class="usage-chart" role="img" aria-label="Usage over time by model. A textual data table is available below."></div>
-                      </div>
-                      <div class="chart-legend-row" x-show="chartLegend().length > 0">
-                        <div class="chart-legend" aria-label="Models">
-                          <template x-for="item in chartLegend()" :key="item.name">
-                            <button
-                              class="legend-item legend-button"
-                              type="button"
-                              :class="{ dimmed: !isChartModelVisible(item.name) }"
-                              :aria-pressed="isChartModelVisible(item.name) ? 'true' : 'false'"
-                              @click="toggleChartModel(item.name)"
-                            >
-                              <span class="legend-swatch" :style="'background:' + item.color"></span>
-                              <span class="legend-name" x-text="item.name"></span>
-                            </button>
-                          </template>
-                        </div>
-                        <button class="link-btn legend-reset" type="button" x-show="hasHiddenChartModels()" @click="resetChartModels()">Reset</button>
-                      </div>
-                      <details class="data-details">
-                        <summary>Usage data table</summary>
-                        <div class="table-scroll">
-                          <table class="data-table compact">
-                            <thead>
-                              <tr>
-                                <th scope="col">Day</th>
-                                <th scope="col" class="num">Tokens (in + out)</th>
-                                <th scope="col" class="num">Est. API-equiv cost</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <template x-for="row in dailyTotals()" :key="row.day">
-                                <tr>
-                                  <td class="mono" x-text="row.day"></td>
-                                  <td class="num" x-text="fmtNum(row.tokens)"></td>
-                                  <td class="num" x-text="fmtUsd(row.cost_usd)"></td>
-                                </tr>
-                              </template>
-                            </tbody>
-                          </table>
-                        </div>
-                      </details>
-                    </div>
-                  </template>
-                </section>
-
-                <div class="overview-grid">
-                  <section class="section">
-                    <div class="section-header">
-                      <h2 class="section-title">Models</h2>
-                      <div class="models-controls">
-                        <div class="segmented" role="group" aria-label="Sort models by">
-                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'cost' }" :aria-pressed="modelSort === 'cost' ? 'true' : 'false'" @click="setModelSort('cost')">Est. API-equiv cost</button>
-                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'tokens' }" :aria-pressed="modelSort === 'tokens' ? 'true' : 'false'" @click="setModelSort('tokens')">Tokens</button>
-                          <button class="seg-btn" type="button" :class="{ active: modelSort === 'sessions' }" :aria-pressed="modelSort === 'sessions' ? 'true' : 'false'" @click="setModelSort('sessions')">Sessions</button>
-                        </div>
-                        <label class="sr-only" for="model-family-filter">Filter models by family</label>
-                        <select id="model-family-filter" class="select-input select-compact" x-model="modelFamilyFilter" @change="setModelFamilyFilter(modelFamilyFilter)">
-                          <option value="all">All</option>
-                          <option value="claude">Claude</option>
-                          <option value="gemini">Gemini</option>
-                          <option value="openai">OpenAI</option>
-                          <option value="deepseek">DeepSeek</option>
-                          <option value="open">Open</option>
-                          <option value="other">Other</option>
-                        </select>
-                      </div>
-                    </div>
-                    <div class="family-share" x-show="familyShare().length > 0">
-                      <div class="family-share-bar" role="img" :aria-label="'Model family token share: ' + familyShare().map(f => f.label + ' ' + Math.round(f.share) + '%').join(', ')">
-                        <template x-for="f in familyShare()" :key="f.family">
-                          <span class="family-share-segment" :style="'width:' + f.share + '%; background:' + f.color" :title="f.label + ': ' + Math.round(f.share) + '%'"></span>
-                        </template>
-                      </div>
-                      <div class="family-share-legend">
-                        <template x-for="f in familyShare()" :key="f.family + '-legend'">
-                          <span class="family-share-item">
-                            <span class="family-share-dot" :style="'background:' + f.color"></span>
-                            <span x-text="f.label + ' ' + Math.round(f.share) + '%'"></span>
-                          </span>
-                        </template>
-                      </div>
-                    </div>
-                    <template x-if="overview.top_models.length === 0">
-                      <div class="state">No model usage indexed yet.</div>
-                    </template>
-                    <template x-if="overview.top_models.length > 0 && sortedFilteredModels().length === 0">
-                      <div class="state state-sm">No models match this family filter.</div>
-                    </template>
-                    <template x-if="sortedFilteredModels().length > 0">
-                      <div>
-                        <div class="table-scroll">
-                          <table class="data-table compact">
-                            <thead>
-                              <tr>
-                                <th scope="col">Model</th>
-                                <th scope="col" class="num">Sessions</th>
-                                <th scope="col" class="num">Turns</th>
-                                <th scope="col" class="num">Input</th>
-                                <th scope="col" class="num">Output</th>
-                                <th scope="col" class="num">Cache read</th>
-                                <th scope="col" class="num">Cache write</th>
-                                <th scope="col" class="num">Est. API-equiv cost</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <template x-for="m in visibleModels()" :key="m.model">
-                                <tr>
-                                  <td class="cell-main">
-                                    <div class="model-cell">
-                                      <span class="model-dot" :style="'background:' + modelColor(m.model)"></span>
-                                      <span class="mono model-name-text" x-text="m.model"></span>
-                                      <span class="family-tag" x-text="familyLabel(m.model_family || modelFamily(m.model))"></span>
-                                      <span class="family-tag" x-show="m.pricing_status === 'includes_unknown_model'" title="Includes tokens on unknown/placeholder models that are not priced">unpriced rows</span>
-                                    </div>
-                                  </td>
-                                  <td class="num" x-text="fmtNum(m.sessions)"></td>
-                                  <td class="num" x-text="fmtNum(m.turns)"></td>
-                                  <td class="num" x-text="fmtCompact(m.input_tokens)"></td>
-                                  <td class="num" x-text="fmtCompact(m.output_tokens)"></td>
-                                  <td class="num" x-text="fmtCompact(m.cache_read_tokens)"></td>
-                                  <td class="num" x-text="fmtCompact(m.cache_write_tokens)"></td>
-                                  <td class="num" x-text="fmtUsd(m.estimated_cost_usd)"></td>
-                                </tr>
-                              </template>
-                            </tbody>
-                          </table>
-                        </div>
-                        <button class="link-btn models-expand" type="button" x-show="sortedFilteredModels().length > 8" @click="toggleModelsExpanded()" x-text="modelsExpanded ? 'Show fewer models' : ('Show all ' + sortedFilteredModels().length + ' models')"></button>
-                      </div>
-                    </template>
-                  </section>
-
-                  <section class="section">
-                    <div class="section-header">
-                      <h2 class="section-title">Tools</h2>
-                    </div>
-                    <template x-if="overview.top_tools.length === 0">
-                      <div class="state">No tool activity indexed yet.</div>
-                    </template>
-                    <template x-if="overview.top_tools.length > 0">
-                      <div class="table-scroll">
-                        <table class="data-table compact">
-                          <thead>
-                            <tr>
-                              <th scope="col">Tool</th>
-                              <th scope="col" class="num">Calls</th>
-                              <th scope="col" class="num">Error signals</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            <template x-for="t in overview.top_tools.slice(0, 10)" :key="t.tool_name">
-                              <tr>
-                                <td class="cell-main">
-                                  <span class="mono" x-text="t.tool_name"></span>
-                                </td>
-                                <td class="num">
-                                  <span x-text="fmtNum(t.calls)"></span>
-                                  <div class="bar-track bar-track-right" aria-hidden="true"><span class="bar-fill" :style="'width:' + barWidth(t.calls, maxToolCalls()) + '%'"></span></div>
-                                </td>
-                                <td class="num" x-text="fmtNum(t.errors)"></td>
-                              </tr>
-                            </template>
-                          </tbody>
-                        </table>
-                      </div>
-                    </template>
-                  </section>
-                </div>
-
-                <section class="section">
-                  <div class="section-header">
-                    <h2 class="section-title">Projects</h2>
-                    <a class="link-btn" href="#/projects">All projects</a>
-                  </div>
-                  <template x-if="overview.top_projects.length === 0">
-                    <div class="state">No projects indexed yet.</div>
-                  </template>
-                  <template x-if="overview.top_projects.length > 0">
-                    <div class="table-scroll">
-                      <table class="data-table compact">
-                        <thead>
-                          <tr>
-                            <th scope="col">Project</th>
-                            <th scope="col" class="num">Sessions</th>
-                            <th scope="col" class="num">Tokens</th>
-                            <th scope="col" class="num">Est. API-equiv cost</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <template x-for="p in overview.top_projects.slice(0, 8)" :key="p.id">
-                            <tr class="clickable" @click="openProjectSessions(p.id)">
-                              <td class="cell-main">
-                                <a class="table-link" :href="'#/sessions?project=' + p.id" @click.prevent.stop="openProjectSessions(p.id)" x-text="p.name"></a>
-                              </td>
-                              <td class="num" x-text="fmtNum(p.sessions)"></td>
-                              <td class="num" x-text="fmtCompact(p.total_tokens)"></td>
-                              <td class="num" x-text="fmtUsd(p.estimated_cost_usd)"></td>
-                            </tr>
-                          </template>
-                        </tbody>
-                      </table>
-                    </div>
-                  </template>
-                </section>
-              </div>
-            </template>
 
             <section class="section home-experiments">
               <div class="section-header">
@@ -966,7 +980,11 @@
                         <tr>
                           <td class="cell-main">
                             <span x-text="cap.label"></span>
-                            <div class="cell-sub mono" x-show="cap.evidence_refs && cap.evidence_refs.length" x-text="(cap.evidence_refs || []).slice(0, 6).join(' ') + ((cap.evidence_refs || []).length > 6 ? ' …' : '')"></div>
+                            <div class="cell-sub mono" x-show="cap.evidence_refs && cap.evidence_refs.length">
+                              <template x-for="(ref, ri) in (cap.evidence_refs || []).slice(0, 4)" :key="'cap-ref-' + ri">
+                                <button class="link-btn" type="button" :disabled="!canOpenEvidence(ref)" @click="openEvidence(ref)" x-text="ref"></button>
+                              </template>
+                            </div>
                           </td>
                           <td class="num" x-text="fmtNum(cap.episode_count)"></td>
                           <td class="num" x-text="fmtPercent(cap.frequency_share)"></td>
@@ -1059,7 +1077,10 @@
                   <template x-for="p in (filteredProjects() || [])" :key="p.id">
                     <tr class="clickable" @click="openProjectDetail(p.id)">
                       <td class="cell-main">
-                        <a class="table-link" :href="'#/projects?id=' + p.id" @click.prevent.stop="openProjectDetail(p.id)" x-text="headingText(p.name)"></a>
+                        <div class="project-cell">
+                          <span class="monogram" x-text="projectMonogram(p.name)"></span>
+                          <a class="table-link" :href="'#/projects?id=' + p.id" @click.prevent.stop="openProjectDetail(p.id)" x-text="headingText(p.name)"></a>
+                        </div>
                         <div class="cell-sub mono" :title="p.root_path" x-text="p.root_path"></div>
                         <div class="cell-sub" x-show="p.has_agents_md || p.has_claude_md">
                           <span x-show="p.has_agents_md">AGENTS.md</span>
@@ -1364,6 +1385,15 @@
                     <span class="sr-only">Clear quality filter</span>
                   </button>
                 </div>
+                <div class="filter-row">
+                  <input class="input" type="search" name="session-text" placeholder="Title, project or model" aria-label="Filter sessions by title, project or model" x-model="sessionText" @input.debounce.300ms="onSessionTextOrSort()" />
+                  <select class="select-input" name="session-sort" aria-label="Sort sessions" x-model="sessionSort" @change="onSessionTextOrSort()">
+                    <option value="">Newest</option>
+                    <option value="cost">Highest cost</option>
+                    <option value="tokens">Most tokens</option>
+                    <option value="errors">Most errors</option>
+                  </select>
+                </div>
                 <div class="session-date-filters">
                   <label class="inline-field">
                     <span>From</span>
@@ -1661,13 +1691,14 @@
           <div class="view-inner">
             <div class="search-view-header">
               <h2 class="section-title">Search</h2>
+              <p class="search-view-desc">Search across your indexed sessions and project folders. Pick a project to open its page, or a session hit to open the session.</p>
               <div class="search-field-wrap">
                 <svg class="icon search-field-icon"><use href="#i-search"></use></svg>
                 <input
                   class="input search-view-input"
                   type="search"
-                  placeholder="Search sessions…"
-                  aria-label="Search sessions"
+                  placeholder="Search sessions or projects…"
+                  aria-label="Search sessions or projects"
                   x-model="searchQuery"
                   @input="onSearchInput()"
                   @keydown.down.prevent="moveSearchSelection(1)"
@@ -1680,8 +1711,26 @@
               </div>
             </div>
 
+            <section class="search-projects" aria-label="Matching projects" x-show="(searchProjectResults || []).length > 0">
+              <h3 class="subsection-title">Projects</h3>
+              <div class="search-results" role="list">
+                <template x-for="p in searchProjectResults" :key="'search-proj-' + p.id">
+                  <button class="search-result" type="button" role="listitem" @click="openSearchProject(p.id)">
+                    <div class="search-result-head">
+                      <span class="search-result-title" x-text="headingText(p.name)"></span>
+                      <span class="search-result-meta">
+                        <span class="mono" x-text="p.root_path"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="pluralize(p.sessions, 'session')"></span>
+                      </span>
+                    </div>
+                  </button>
+                </template>
+              </div>
+            </section>
+
             <template x-if="searchState === 'initial'">
-              <div class="state">Type a query to search across indexed session events.</div>
+              <div class="state">Type a query to search across indexed session events and project folders.</div>
             </template>
             <template x-if="searchState === 'searching'">
               <div class="state">Searching…</div>
@@ -1692,7 +1741,7 @@
                 <button class="btn btn-secondary btn-sm" type="button" @click="runSearch()">Retry</button>
               </div>
             </template>
-            <template x-if="searchState === 'empty'">
+            <template x-if="searchState === 'empty' && (searchProjectResults || []).length === 0">
               <div class="state">No results for “<span x-text="lastSearchQuery"></span>”.</div>
             </template>
             <section class="recall-block" aria-label="Recalled knowledge" x-show="(searchState === 'results' || searchState === 'empty') && (recallResults || []).length > 0">
@@ -1752,6 +1801,7 @@
                 <select class="select-input select-compact" x-model="evolutionMetric" @change="loadEvolution()">
                   <option value="sessions">Sessions</option>
                   <option value="tokens">Tokens</option>
+                  <option value="tokens_with_cache">Tokens + cache</option>
                   <option value="cost">Estimated cost</option>
                   <option value="tool_calls">Tool calls</option>
                   <option value="active_projects">Active projects</option>
@@ -1763,6 +1813,7 @@
                 <span>Breakdown</span>
                 <select class="select-input select-compact" x-model="evolutionBreakdown" @change="loadEvolution()">
                   <option value="none">None</option>
+                  <option value="family">Family</option>
                   <option value="model">Model</option>
                   <option value="source">Agent source</option>
                   <option value="project">Project</option>
@@ -2268,7 +2319,7 @@
                         <dt>Time period</dt>
                         <dd x-text="insightPeriodLabel(finding) + (finding.comparison_from ? ' · comparison ' + insightComparisonLabel(finding) : '')"></dd>
                         <dt>Baseline</dt>
-                        <dd x-text="finding.baseline_value !== null && finding.baseline_value !== undefined ? formatInsightMetric(finding.baseline_value, finding) : 'No baseline'"></dd>
+                        <dd x-text="insightBaselineText(finding)"></dd>
                         <dt>Coverage</dt>
                         <dd x-text="finding.coverage !== null && finding.coverage !== undefined ? Math.round(Number(finding.coverage) * 100) + '% (' + fmtNum(finding.sample_size) + ' of ' + fmtNum(finding.eligible_population) + ')' : fmtNum(finding.sample_size) + ' of ' + fmtNum(finding.eligible_population) + ' eligible'"></dd>
                         <dt>Confidence rationale</dt>
@@ -2981,6 +3032,16 @@
         <!-- Benchmarks / Live Arena -->
         <section class="view view-benchmarks" x-show="view === 'experiments' && (experimentsTab === 'benchmarks' || experimentsTab === 'runs')" x-cloak>
           <div class="view-inner">
+            <div class="experiments-intro" x-show="experimentsTab === 'benchmarks'">
+              <h2 class="subsection-title">What is a benchmark?</h2>
+              <p>A benchmark is a set of small tasks with a way to check the answer. Palinex uses it to measure whether extra context helps a coding agent on real work.</p>
+              <p class="scope-note">Start in <strong>Library</strong> to open a benchmark and read its tasks. Use <strong>Create</strong> to build one from a description, a past session, or a replay environment. Nothing runs and nothing is charged until you start a run.</p>
+            </div>
+            <div class="experiments-intro" x-show="experimentsTab === 'runs'">
+              <h2 class="subsection-title">What is a live run?</h2>
+              <p>A run sends a benchmark's tasks to a model and records the score, cost and time. An A/B run does the same tasks twice with two setups, so you can see which one does better.</p>
+              <p class="scope-note">Pick a benchmark, choose the model and settings, then start the run. Results appear here and in the Leaderboard. Runs can call paid model APIs.</p>
+            </div>
             <div class="category-tabs" role="tablist" aria-label="Benchmark sections" x-show="experimentsTab === 'benchmarks'">
               <template x-for="t in benchmarksStudioTabs()" :key="t.key">
                 <button class="category-tab" type="button" role="tab" :class="{ active: benchTab === t.key }" :aria-selected="benchTab === t.key ? 'true' : 'false'" @click="setBenchTab(t.key)" x-text="t.label"></button>
@@ -3242,8 +3303,8 @@
                             <button class="btn btn-secondary btn-sm" type="button" :disabled="benchAuditBusy" @click="runBenchmarkAudit()" x-text="benchAuditBusy ? 'Auditing…' : 'Run Spec Audit'"></button>
                             <button class="btn btn-secondary btn-sm" type="button" @click="toggleBenchTaskEdit()" x-text="benchEditingTasks ? 'Cancel edit' : 'Edit tasks'"></button>
                             <button class="btn btn-secondary btn-sm" type="button" x-show="benchEditingTasks" :disabled="benchSaveBusy" @click="saveBenchTaskEdits()" x-text="benchSaveBusy ? 'Saving…' : 'Save as new benchmark'"></button>
-                            <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=json'" target="_blank" rel="noopener">Export JSON</a>
-                            <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=jsonl'" target="_blank" rel="noopener">Export JSONL</a>
+                            <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=json'" target="_blank" rel="noopener"><svg class="icon icon-sm"><use href="#i-external-link"></use></svg>Export JSON</a>
+                            <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=jsonl'" target="_blank" rel="noopener"><svg class="icon icon-sm"><use href="#i-external-link"></use></svg>Export JSONL</a>
                             <button class="btn btn-secondary btn-sm" type="button" @click="setBenchTab('runs')">Run in arena</button>
                           </div>
                         </div>
@@ -3821,6 +3882,11 @@
         <!-- Leaderboard -->
         <section class="view view-leaderboard" x-show="view === 'experiments' && experimentsTab === 'leaderboard'" x-cloak>
           <div class="view-inner">
+            <div class="experiments-intro">
+              <h2 class="subsection-title">What is the leaderboard?</h2>
+              <p>It ranks models and prompt setups on the same benchmark. Pick a benchmark, an objective (for example best quality or lowest cost) and a mode.</p>
+              <p class="scope-note"><strong>Matched</strong> compares only runs that used identical tasks, so the comparison is fair. <strong>Exploratory</strong> includes every run and is a rough guide.</p>
+            </div>
             <div class="view-toolbar">
               <div class="toolbar-group">
                 <label class="inline-field">
@@ -3976,6 +4042,11 @@
         <!-- Environments -->
         <section class="view view-environments" x-show="view === 'experiments' && experimentsTab === 'environments'" x-cloak>
           <div class="view-inner">
+            <div class="experiments-intro">
+              <h2 class="subsection-title">What is a replay environment?</h2>
+              <p>A replay environment is a real commit from one of your projects, rebuilt so a task can be tested against it. Palinex checks that the project's tests fail before the fix and pass after it, so you know the task is solvable.</p>
+              <p class="scope-note">Click <strong>Discover</strong> to find candidate commits from your history. Open one to inspect it, then turn it into a benchmark task.</p>
+            </div>
             <div class="view-toolbar">
               <div class="toolbar-group">
                 <label class="inline-field">
@@ -4110,16 +4181,26 @@
               </template>
               <div class="source-list" x-show="status">
                 <template x-for="src in (status?.sources || [])" :key="src.name">
-                  <div class="source-item" :class="{ 'source-unavailable': !src.detected }">
+                  <div class="source-item" :class="{ 'source-unavailable': !src.detected || !src.enabled }">
                     <div class="source-row">
                       <div class="source-main">
                         <div class="source-name" x-text="src.display_name || src.name"></div>
                         <button class="link-btn source-path-toggle" type="button" @click="toggleSourcePath(src.name)" :aria-expanded="isSourcePathOpen(src.name) ? 'true' : 'false'" x-text="isSourcePathOpen(src.name) ? 'Hide path' : 'Show path'"></button>
                       </div>
-                      <div class="source-status" x-text="src.detected ? 'Detected' : 'Not detected'"></div>
+                      <div class="source-status" x-text="!src.enabled ? 'Off' : src.detected ? 'Detected' : 'Not detected'"></div>
                       <div class="source-scanned" x-text="src.detected ? formatRelative(src.last_scanned_at) : '—'"></div>
+                      <div class="source-actions">
+                        <span class="source-count" x-text="pluralize(src.sessions, 'session')"></span>
+                        <button class="btn btn-secondary btn-sm" type="button" x-show="!src.enabled && src.sessions > 0 && sourceRemoveConfirm !== src.name" :disabled="Boolean(sourceBusy) || isDemoMode()" @click="sourceRemoveConfirm = src.name"><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove data</button>
+                        <button class="btn btn-secondary btn-sm" type="button" role="switch" :aria-checked="src.enabled ? 'true' : 'false'" :aria-label="'Include ' + (src.display_name || src.name) + ' in analysis'" :disabled="Boolean(sourceBusy)" @click="setSourceEnabled(src, !src.enabled)" x-text="sourceBusy === src.name ? 'Working…' : src.enabled ? 'Turn off' : 'Turn on'"></button>
+                      </div>
                     </div>
                     <div class="source-path mono" x-show="isSourcePathOpen(src.name)" x-text="src.root_path"></div>
+                    <div class="source-confirm" x-show="sourceRemoveConfirm === src.name" role="alert">
+                      <span x-text="'Remove ' + pluralize(src.sessions, 'session') + ' of ' + (src.display_name || src.name) + ' from Palinex? The agent\'s own log files stay, so you can index them again later.'"></span>
+                      <button class="btn btn-primary btn-sm" type="button" :disabled="Boolean(sourceBusy)" @click="removeSourceData(src)"><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove</button>
+                      <button class="btn btn-secondary btn-sm" type="button" @click="sourceRemoveConfirm = ''">Cancel</button>
+                    </div>
                   </div>
                 </template>
               </div>
@@ -4762,15 +4843,40 @@
                 <div class="scope-note" x-show="openrouterSettings && openrouterSettings.config_path" x-text="'Config file: ' + ((openrouterSettings && openrouterSettings.config_path) || '')"></div>
               </div>
             </div>
+            <div class="settings-section">
+              <div class="section-header">
+                <h2 class="section-title">Removed projects</h2>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadRemovedProjects()">Refresh</button>
+              </div>
+              <p class="scope-note">Projects you removed from the index. Their sessions are hidden until you restore them. Palinex never deletes files from disk or the agents' own logs.</p>
+              <div class="state state-sm" x-show="removedProjectsLoading && removedProjects.length === 0">Loading removed projects…</div>
+              <div class="state state-sm" x-show="!removedProjectsLoading && removedProjects.length === 0">No projects have been removed.</div>
+              <div class="source-list" x-show="removedProjects.length > 0">
+                <template x-for="item in removedProjects" :key="'removed-' + item.root_key">
+                  <div class="source-item">
+                    <div class="source-row">
+                      <div class="source-main">
+                        <div class="source-name" x-text="headingText(item.name)"></div>
+                        <div class="source-path mono" x-text="item.root_path"></div>
+                      </div>
+                      <div class="source-scanned" x-text="'Removed ' + formatRelative(item.removed_at)"></div>
+                      <div class="source-actions">
+                        <button class="btn btn-secondary btn-sm" type="button" @click="restoreRemovedProject(item)">Restore to index</button>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
           </div>
         </section>
 
         <!-- Diagnostics -->
-        <section class="view view-diagnostics" x-show="view === 'settings' && settingsTab === 'diagnostics'" x-cloak>
+        <section class="view view-diagnostics" x-show="view === 'doctor'" x-cloak>
           <div class="view-inner">
             <div class="view-toolbar">
               <div class="toolbar-group">
-                <h2 class="section-title">Diagnostics (Doctor)</h2>
+                <h2 class="section-title">Doctor</h2>
                 <label class="inline-field">
                   <span>Project</span>
                   <select class="select-input select-compact" x-model="diagnosticsProjectId" @change="setDiagnosticsProjectFilter()" aria-label="Diagnostics project filter">
@@ -4817,7 +4923,7 @@
                       <div class="evidence-chip-row" x-show="(diag.evidence_refs || []).length > 0">
                         <span class="metric-label">Evidence</span>
                         <template x-for="(ref, ri) in (diag.evidence_refs || [])" :key="'diag-ref-' + ri">
-                          <span class="evidence-chip mono" x-text="ref"></span>
+                          <button class="evidence-chip mono" type="button" :disabled="!canOpenEvidence(ref)" :title="canOpenEvidence(ref) ? 'Open this session' : null" @click="openEvidence(ref)" x-text="ref"></button>
                         </template>
                       </div>
                     </article>
@@ -5162,11 +5268,767 @@
     </div>
   </aside>
 
-  <div class="toast" x-show="scanNotice" x-cloak :class="{ 'toast-error': scanNoticeIsError }" role="status" aria-live="polite">
+  <div class="drawer-backdrop" x-show="homeDetailKey" x-cloak @click="closeHomeDetail()"></div>
+  <aside class="drawer" x-show="homeDetailKey" x-cloak role="dialog" aria-modal="true" :aria-label="homeDetailTitle() + ' detail'">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-eyebrow" x-text="homeDetailEyebrow()"></div>
+        <h2 class="drawer-title" x-text="homeDetailTitle()"></h2>
+        <div class="detail-meta" x-show="overview">
+          <span x-text="homeDetailScope()"></span>
+        </div>
+      </div>
+      <button class="icon-btn" type="button" @click="closeHomeDetail()" aria-label="Close detail">
+        <svg class="icon"><use href="#i-close"></use></svg>
+      </button>
+    </div>
+    <div class="drawer-body">
+      <template x-if="!overview">
+        <div class="state state-sm" x-text="overviewError || 'Loading summary…'"></div>
+      </template>
+      <template x-if="overview">
+        <div class="workspace-stack">
+          <template x-if="homeDetailKey === 'sessions'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Sessions started</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_sessions)"></span>
+                  <span class="metric-sub" x-text="pluralize(overview.total_projects, 'project') + ' in scope'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions with recorded tokens</span>
+                  <span class="metric-value" x-text="Math.round((overview.token_telemetry_coverage || 0) * 100) + '%'"></span>
+                  <span class="metric-sub" x-text="fmtNum(overview.sessions_without_model_usage) + ' without model usage rows'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Zero-token sessions</span>
+                  <span class="metric-value" x-text="fmtNum(overview.sessions_zero_token)"></span>
+                  <span class="metric-sub" x-text="homeDetailPct(overview.sessions_zero_token, overview.total_sessions) + ' of sessions started'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Avg tokens per session</span>
+                  <span class="metric-value" x-text="overview.total_sessions > 0 ? fmtCompact(homeDetailAvg(homeDetailBillableTokens(), overview.total_sessions)) : '—'"></span>
+                  <span class="metric-sub">Recorded usage in period / sessions started</span>
+                </div>
+              </div>
+              <div class="home-detail-list" x-show="homeDetailSessions.length > 0">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Sessions by cost (top 10)</span>
+                  <button class="link-btn" type="button" @click="openSessionsFromHome()">Open all sessions</button>
+                </div>
+                <template x-for="s in homeDetailSessions" :key="'hd-s-' + s.id">
+                  <button class="home-detail-row" type="button" @click="jumpFromHomeToSession(s.id)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title" x-text="headingText(s.title || s.id)"></span>
+                      <span class="home-detail-row-sub">
+                        <span x-text="sourceLabel(s.source_name)"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="s.project_name || 'No project'"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="formatRelativeShort(s.started_at) || 'no timestamp'"></span>
+                      </span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtUsd(s.estimated_cost_usd)"></span>
+                      <span class="home-detail-row-sub" x-text="fmtCompact((s.input_tokens || 0) + (s.output_tokens || 0)) + ' tok'"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="state state-sm" x-show="homeDetailSessionsLoading">Loading sessions…</div>
+              <div class="state state-error state-sm" role="alert" x-show="homeDetailSessionsError" x-text="homeDetailSessionsError"></div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openSessionsFromHome()">Open all sessions</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openSessionsFromHome({ quality: 'zero_tokens' })">Zero-token sessions</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openSessionsFromHome({ quality: 'no_model_usage' })">No model usage</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'projects'">
+            <div class="workspace-stack">
+              <p class="scope-note">
+                Projects come from indexed sessions started in the selected period. Open a project to inspect its intelligence, handoff and session list.
+              </p>
+              <div class="home-detail-list">
+                <template x-for="p in homeDetailProjectRows('sessions')" :key="'hd-p-' + p.id">
+                  <button class="home-detail-row" type="button" @click="openProjectFromHome(p.id)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title project-cell">
+                        <span class="monogram" x-text="projectMonogram(p.name)"></span>
+                        <span x-text="headingText(p.name)"></span>
+                      </span>
+                      <span class="home-detail-row-sub mono" x-text="p.root_path"></span>
+                      <span class="home-detail-bar"><span class="home-detail-bar-fill" :style="'width:' + p.barPct + '%'"></span></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="pluralize(p.sessions, 'session')"></span>
+                      <span class="home-detail-row-sub" x-text="fmtUsd(p.estimated_cost_usd) + ' · ' + fmtCompact(p.total_tokens) + ' tok'"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openProjectsFromHome()">Open all projects</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'tokens'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Input tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.total_input_tokens)"></span>
+                  <span class="metric-sub" x-text="homeDetailPct(overview.total_input_tokens, homeDetailBillableTokens()) + ' of billable tokens'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Output tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.total_output_tokens)"></span>
+                  <span class="metric-sub" x-text="homeDetailPct(overview.total_output_tokens, homeDetailBillableTokens()) + ' of billable tokens'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Cache read tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.total_cache_read_tokens)"></span>
+                  <span class="metric-sub">Recorded separately from input and output</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Cache write tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.total_cache_write_tokens)"></span>
+                  <span class="metric-sub">Recorded separately from input and output</span>
+                </div>
+              </div>
+              <p class="scope-note">
+                Tokens (in + out) adds input and output tokens. Cache reads and writes are tracked in the usage accounting strip separately.
+              </p>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Tokens (in + out) by model</span>
+                  <span class="scope-note" x-text="pluralize(overview.total_models, 'model')"></span>
+                </div>
+                <template x-for="m in homeDetailModelRows('tokens')" :key="'hd-tm-' + m.model">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('model:' + m.model)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="m.model"></span>
+                      <span class="home-detail-bar"><span class="home-detail-bar-fill" :style="'width:' + m.barPct + '%'"></span></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(m.sessions, 'session') + ' · ' + fmtCompact(m.input_tokens) + ' in · ' + fmtCompact(m.output_tokens) + ' out'"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtCompact(m.detailValue)"></span>
+                      <span class="home-detail-row-sub" x-text="m.share.toFixed(1) + '%'"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openActivityFromHome('timeline')">Open timeline</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('cost')">Cost breakdown</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'cost'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Est. API-equiv cost</span>
+                  <span class="metric-value" x-text="fmtUsd(overview.estimated_cost_usd)"></span>
+                  <span class="metric-sub">Modeled list-price estimate, not actual billing</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tokens with a list price</span>
+                  <span class="metric-value" x-text="Math.round((overview.token_pricing_coverage || 0) * 100) + '%'"></span>
+                  <span class="metric-sub" x-text="overview.pricing_source + ' · ' + overview.pricing_version"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Unpriced tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.unknown_model_tokens)"></span>
+                  <span class="metric-sub">On unknown/placeholder models</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Avg cost per session</span>
+                  <span class="metric-value" x-text="overview.total_sessions > 0 ? fmtUsd(homeDetailAvg(overview.estimated_cost_usd, overview.total_sessions)) : '—'"></span>
+                  <span class="metric-sub">In period</span>
+                </div>
+              </div>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Cost by model</span>
+                  <span class="scope-note" x-text="pluralize(overview.total_models, 'model')"></span>
+                </div>
+                <template x-for="m in homeDetailModelRows('cost')" :key="'hd-cm-' + m.model">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('model:' + m.model)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="m.model"></span>
+                      <span class="home-detail-bar"><span class="home-detail-bar-fill" :style="'width:' + m.barPct + '%'"></span></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(m.sessions, 'session') + ' · ' + fmtCompact(m.detailValue > 0 ? m.input_tokens + m.output_tokens : 0) + ' tok'"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtUsd(m.estimated_cost_usd)"></span>
+                      <span class="home-detail-row-sub" x-text="m.share.toFixed(1) + '% of cost'"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openHomeDetail('pricing')">Pricing model</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('unknown-models')" x-show="overview.unknown_model_tokens > 0">Unpriced models</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openActivityFromHome('timeline')">Open timeline</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'tool-calls'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Tool calls</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_tool_calls)"></span>
+                  <span class="metric-sub" x-text="overview.total_sessions > 0 ? homeDetailAvg(overview.total_tool_calls, overview.total_sessions).toFixed(1) + ' per session started' : 'No sessions in scope'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tools in table</span>
+                  <span class="metric-value" x-text="fmtNum((overview.top_tools || []).length)"></span>
+                  <span class="metric-sub">Distinct tool names recorded in period</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tool errors</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_errors)"></span>
+                  <span class="metric-sub" x-text="homeDetailPct(overview.total_errors, overview.total_tool_calls) + ' of calls'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Top tool</span>
+                  <span class="metric-value mono" x-text="(overview.top_tools || [])[0]?.tool_name || '—'"></span>
+                  <span class="metric-sub" x-text="(overview.top_tools || [])[0] ? fmtNum(overview.top_tools[0].calls) + ' calls' : 'No tool calls'"></span>
+                </div>
+              </div>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Calls by tool</span>
+                  <span class="scope-note">Select a tool for details</span>
+                </div>
+                <template x-for="t in homeDetailToolRows('calls')" :key="'hd-tc-' + t.tool_name">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('tool:' + t.tool_name)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="t.tool_name"></span>
+                      <span class="home-detail-bar"><span class="home-detail-bar-fill" :style="'width:' + t.barPct + '%'"></span></span>
+                      <span class="home-detail-row-sub" x-text="fmtNum(t.errors) + ' errors · ' + t.errorRate.toFixed(1) + '% error rate'"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtNum(t.calls)"></span>
+                      <span class="home-detail-row-sub">calls</span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openActivityFromHome('timeline')">Open timeline</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('tool-errors')">Tool errors</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'corrections'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Correction signals</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_corrections)"></span>
+                  <span class="metric-sub">Detected in user turns in scope</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Per session started</span>
+                  <span class="metric-value" x-text="overview.total_sessions > 0 ? homeDetailAvg(overview.total_corrections, overview.total_sessions).toFixed(2) : '0'"></span>
+                  <span class="metric-sub">Average across sessions</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions started</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_sessions)"></span>
+                  <span class="metric-sub">Denominator for the period</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tool errors</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_errors)"></span>
+                  <span class="metric-sub">Learn more in the tool errors detail</span>
+                </div>
+              </div>
+              <p class="scope-note">
+                Correction signals are phrase matches in user messages (for example "wrong file" or "revert"). They point to sessions worth reviewing, not confirmed mistakes.
+              </p>
+              <div class="home-detail-list" x-show="homeDetailSessions.length > 0">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Sessions by correction signals</span>
+                  <button class="link-btn" type="button" @click="openSessionsFromHome()">Open all sessions</button>
+                </div>
+                <template x-for="s in homeDetailSessions" :key="'hd-c-' + s.id">
+                  <button class="home-detail-row" type="button" @click="jumpFromHomeToSession(s.id)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title" x-text="headingText(s.title || s.id)"></span>
+                      <span class="home-detail-row-sub" x-text="(s.project_name || 'No project') + ' · ' + (sourceLabel(s.source_name) || '') + ' · ' + (formatRelativeShort(s.started_at) || 'no timestamp')"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="pluralize(s.correction_signals, 'signal')"></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(s.error_signals, 'error')"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="state state-sm" x-show="homeDetailSessionsLoading">Loading sessions…</div>
+              <div class="state state-error state-sm" role="alert" x-show="homeDetailSessionsError" x-text="homeDetailSessionsError"></div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openSessionsFromHome()">Open all sessions</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'tool-errors'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Tool errors</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_errors)"></span>
+                  <span class="metric-sub" x-text="overview.total_tool_calls > 0 ? homeDetailAvg(overview.total_errors, overview.total_tool_calls).toFixed(2) + ' per tool call' : 'No tool calls'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Error rate</span>
+                  <span class="metric-value" x-text="homeDetailPct(overview.total_errors, overview.total_tool_calls)"></span>
+                  <span class="metric-sub">Errors / recorded tool calls</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tools with errors</span>
+                  <span class="metric-value" x-text="fmtNum(homeDetailToolRows('errors').filter((t) => t.errors > 0).length)"></span>
+                  <span class="metric-sub">Distinct tool names</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Top error tool</span>
+                  <span class="metric-value mono" x-text="homeDetailToolRows('errors')[0]?.tool_name || '—'"></span>
+                  <span class="metric-sub" x-text="homeDetailToolRows('errors')[0] ? pluralize(homeDetailToolRows('errors')[0].errors, 'error') : 'No errors'"></span>
+                </div>
+              </div>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Errors by tool</span>
+                  <span class="scope-note">Select a tool for details</span>
+                </div>
+                <template x-for="t in homeDetailToolRows('errors')" :key="'hd-te-' + t.tool_name">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('tool:' + t.tool_name)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="t.tool_name"></span>
+                      <span class="home-detail-bar"><span class="home-detail-bar-fill" :style="'width:' + t.barPct + '%'"></span></span>
+                      <span class="home-detail-row-sub" x-text="fmtNum(t.calls) + ' calls · ' + t.errorRate.toFixed(1) + '% error rate'"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtNum(t.errors)"></span>
+                      <span class="home-detail-row-sub">errors</span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="home-detail-list" x-show="homeDetailSessions.length > 0">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Sessions by error signals</span>
+                  <button class="link-btn" type="button" @click="openSessionsFromHome()">Open all sessions</button>
+                </div>
+                <template x-for="s in homeDetailSessions" :key="'hd-te-s-' + s.id">
+                  <button class="home-detail-row" type="button" @click="jumpFromHomeToSession(s.id)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title" x-text="headingText(s.title || s.id)"></span>
+                      <span class="home-detail-row-sub" x-text="(s.project_name || 'No project') + ' · ' + (formatRelativeShort(s.started_at) || 'no timestamp')"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="pluralize(s.error_signals, 'error')"></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(s.correction_signals, 'signal')"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="state state-sm" x-show="homeDetailSessionsLoading">Loading sessions…</div>
+              <div class="state state-error state-sm" role="alert" x-show="homeDetailSessionsError" x-text="homeDetailSessionsError"></div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openSessionsFromHome()">Open all sessions</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('tool-calls')">All tool calls</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailTokenAccounting()">
+            <div class="workspace-stack" x-data="{ acct: homeDetailTokenAccounting() }">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label" x-text="acct.label"></span>
+                  <span class="metric-value" x-text="fmtCompact(acct.total)"></span>
+                  <span class="metric-sub" x-text="fmtNum(acct.total) + ' tokens'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Share of billable tokens</span>
+                  <span class="metric-value" x-text="homeDetailPct(acct.total, acct.billable)"></span>
+                  <span class="metric-sub" x-text="fmtCompact(acct.billable) + ' billable tokens total'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Models with recorded tokens</span>
+                  <span class="metric-value" x-text="fmtNum(acct.rows.filter((r) => r.detailValue > 0).length)"></span>
+                  <span class="metric-sub" x-text="'of ' + pluralize(acct.rows.length, 'model') + ' in scope'"></span>
+                </div>
+              </div>
+              <p class="scope-note" x-text="acct.note"></p>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label" x-text="acct.label + ' by model'"></span>
+                  <span class="scope-note">Select a model for full details</span>
+                </div>
+                <template x-for="r in acct.rows" :key="'hd-acct-' + r.model">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('model:' + r.model)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="r.model"></span>
+                      <span class="home-detail-bar"><span class="home-detail-bar-fill" :style="'width:' + homeDetailShareWidth(r.detailValue, acct.total)"></span></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(r.sessions, 'session') + ' · ' + fmtNum(r.turns || 0) + ' turns'"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtCompact(r.detailValue)"></span>
+                      <span class="home-detail-row-sub" x-text="homeDetailPct(r.detailValue, acct.total) + ' of total'"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openHomeDetail('tokens')">All token usage</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('cost')">Cost breakdown</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openActivityFromHome('timeline')">Open timeline</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'token-sessions'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Token telemetry coverage</span>
+                  <span class="metric-value" x-text="Math.round((overview.token_telemetry_coverage || 0) * 100) + '%'"></span>
+                  <span class="metric-sub">Sessions with model usage rows / sessions started</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions with recorded tokens</span>
+                  <span class="metric-value" x-text="fmtNum(Math.max(0, overview.total_sessions - overview.sessions_without_model_usage))"></span>
+                  <span class="metric-sub" x-text="'of ' + pluralize(overview.total_sessions, 'session') + ' started'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions without model usage rows</span>
+                  <span class="metric-value" x-text="fmtNum(overview.sessions_without_model_usage)"></span>
+                  <span class="metric-sub">No usage rows found for these sessions</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Zero-token sessions</span>
+                  <span class="metric-value" x-text="fmtNum(overview.sessions_zero_token)"></span>
+                  <span class="metric-sub" x-text="homeDetailPct(overview.sessions_zero_token, overview.total_sessions) + ' of sessions started'"></span>
+                </div>
+              </div>
+              <p class="scope-note">
+                Sessions without model usage rows and zero-token sessions are counted separately. A session can have usage rows whose token counters are all zero. Run the Doctor checks to find sources that do not record token telemetry.
+              </p>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openSessionsFromHome({ quality: 'no_model_usage' })">No model usage sessions</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openSessionsFromHome({ quality: 'zero_tokens' })">Zero-token sessions</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openDoctorFromHome()">Open Doctor</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'pricing'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Pricing source</span>
+                  <span class="metric-value mono" x-text="overview.pricing_source || 'unknown'"></span>
+                  <span class="metric-sub">Local static list prices</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Pricing version</span>
+                  <span class="metric-value mono" x-text="overview.pricing_version || 'unknown'"></span>
+                  <span class="metric-sub">Bump refreshes cached model pricing on rescan</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tokens with a list price</span>
+                  <span class="metric-value" x-text="Math.round((overview.token_pricing_coverage || 0) * 100) + '%'"></span>
+                  <span class="metric-sub">Share of recorded tokens</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Unpriced tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.unknown_model_tokens)"></span>
+                  <span class="metric-sub">On unknown/placeholder models</span>
+                </div>
+              </div>
+              <p class="scope-note">
+                Cost is a modeled list-price estimate for the selected period, not actual provider billing. Tokens on unknown or placeholder models have no list price and are excluded from cost. A rescan refreshes stale model pricing.
+              </p>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Model pricing status</span>
+                  <span class="scope-note">Select a model for details</span>
+                </div>
+                <template x-for="m in homeDetailModelRows('cost')" :key="'hd-price-' + m.model">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('model:' + m.model)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="m.model"></span>
+                      <span class="home-detail-row-sub">
+                        <span class="family-tag" x-text="m.pricing_status === 'includes_unknown_model' ? 'includes unpriced rows' : 'priced'"></span>
+                        <span x-text="' ' + fmtCompact(m.input_tokens + m.output_tokens) + ' tokens (in + out)'"></span>
+                      </span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtUsd(m.estimated_cost_usd)"></span>
+                      <span class="home-detail-row-sub" x-text="m.pricing_status === 'includes_unknown_model' ? 'partial' : 'list price'"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openHomeDetail('unknown-models')" x-show="overview.unknown_model_tokens > 0">Unpriced models</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openSettingsFromHome()">Open settings</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openDoctorFromHome()">Open Doctor</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'unknown-models'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Unpriced tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(overview.unknown_model_tokens)"></span>
+                  <span class="metric-sub" x-text="fmtNum(overview.unknown_model_tokens) + ' tokens'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Share of billable tokens</span>
+                  <span class="metric-value" x-text="homeDetailPct(overview.unknown_model_tokens, homeDetailBillableTokens())"></span>
+                  <span class="metric-sub">No list price, excluded from cost</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Flagged models</span>
+                  <span class="metric-value" x-text="fmtNum(homeDetailUnpricedModels().length)"></span>
+                  <span class="metric-sub">Unknown or placeholder model names</span>
+                </div>
+              </div>
+              <p class="scope-note">
+                These model rows include tokens on unknown or placeholder model names. Palinex does not invent a list price for them, so their cost is $0.00 and they lower token pricing coverage.
+              </p>
+              <div class="home-detail-list">
+                <template x-for="m in homeDetailUnpricedModels()" :key="'hd-um-' + m.model">
+                  <button class="home-detail-row" type="button" @click="openHomeDetail('model:' + m.model)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title mono" x-text="m.model"></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(m.sessions, 'session') + ' · ' + fmtNum(m.turns || 0) + ' turns · ' + m.pricing_status"></span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="fmtCompact(m.billable)"></span>
+                      <span class="home-detail-row-sub">tokens</span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openHomeDetail('pricing')">Pricing model</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openSettingsFromHome()">Open settings</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailKey === 'zero-token'">
+            <div class="workspace-stack">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Zero-token sessions</span>
+                  <span class="metric-value" x-text="fmtNum(overview.sessions_zero_token)"></span>
+                  <span class="metric-sub" x-text="homeDetailPct(overview.sessions_zero_token, overview.total_sessions) + ' of sessions started'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions without model usage rows</span>
+                  <span class="metric-value" x-text="fmtNum(overview.sessions_without_model_usage)"></span>
+                  <span class="metric-sub">Part of the zero-token sessions above</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions started</span>
+                  <span class="metric-value" x-text="fmtNum(overview.total_sessions)"></span>
+                  <span class="metric-sub">In the selected period</span>
+                </div>
+              </div>
+              <p class="scope-note">
+                Zero-token sessions have no recorded model usage rows, or usage rows with all token counters at zero. They count in session totals but add no tokens or cost.
+              </p>
+              <div class="home-detail-list" x-show="homeDetailSessions.length > 0">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Zero-token sessions</span>
+                  <button class="link-btn" type="button" @click="openSessionsFromHome({ quality: 'zero_tokens' })">Open all</button>
+                </div>
+                <template x-for="s in homeDetailSessions" :key="'hd-z-' + s.id">
+                  <button class="home-detail-row" type="button" @click="jumpFromHomeToSession(s.id)">
+                    <span class="home-detail-row-main">
+                      <span class="home-detail-row-title" x-text="headingText(s.title || s.id)"></span>
+                      <span class="home-detail-row-sub">
+                        <span x-text="sourceLabel(s.source_name)"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="s.project_name || 'No project'"></span>
+                        <span aria-hidden="true">·</span>
+                        <span x-text="formatRelativeShort(s.started_at) || 'no timestamp'"></span>
+                      </span>
+                    </span>
+                    <span class="home-detail-row-metric">
+                      <span class="mono" x-text="pluralize(s.message_count, 'message')"></span>
+                      <span class="home-detail-row-sub" x-text="pluralize(s.tool_call_count, 'tool call')"></span>
+                    </span>
+                  </button>
+                </template>
+              </div>
+              <div class="state state-sm" x-show="homeDetailSessionsLoading">Loading sessions…</div>
+              <div class="state state-error state-sm" role="alert" x-show="homeDetailSessionsError" x-text="homeDetailSessionsError"></div>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openSessionsFromHome({ quality: 'zero_tokens' })">Open zero-token sessions</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openDoctorFromHome()">Open Doctor</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailModel()">
+            <div class="workspace-stack" x-data="{ m: homeDetailModel() }">
+              <div class="detail-meta">
+                <span class="model-dot" :style="'background:' + modelColor(m.model)"></span>
+                <span class="mono" x-text="m.model"></span>
+                <span class="family-tag" x-text="familyLabel(m.model_family || modelFamily(m.model))"></span>
+                <span class="family-tag" x-show="m.pricing_status === 'includes_unknown_model'">includes unpriced tokens</span>
+              </div>
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Est. API-equiv cost</span>
+                  <span class="metric-value" x-text="fmtUsd(m.estimated_cost_usd)"></span>
+                  <span class="metric-sub" x-text="m.costShare.toFixed(1) + '% of cost in scope'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tokens (in + out)</span>
+                  <span class="metric-value" x-text="fmtCompact(m.tokens)"></span>
+                  <span class="metric-sub" x-text="m.tokenShare.toFixed(1) + '% of tokens (in + out)'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Cache tokens</span>
+                  <span class="metric-value" x-text="fmtCompact(m.cacheTokens)"></span>
+                  <span class="metric-sub" x-text="fmtCompact(m.cache_read_tokens) + ' read · ' + fmtCompact(m.cache_write_tokens) + ' write'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Sessions / turns</span>
+                  <span class="metric-value" x-text="fmtNum(m.sessions) + ' / ' + fmtNum(m.turns)"></span>
+                  <span class="metric-sub">Sessions with usage rows in scope</span>
+                </div>
+              </div>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Token breakdown</span>
+                  <span class="scope-note" x-text="m.pricing_status === 'includes_unknown_model' ? 'Includes unpriced rows' : 'List priced'"></span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Input tokens</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="fmtNum(m.input_tokens)"></span></span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Output tokens</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="fmtNum(m.output_tokens)"></span></span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Cache reads</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="fmtNum(m.cache_read_tokens)"></span></span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Cache writes</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="fmtNum(m.cache_write_tokens)"></span></span>
+                </div>
+              </div>
+              <p class="scope-note" x-show="m.pricing_status === 'includes_unknown_model'">
+                This model row includes tokens on unknown or placeholder model names. Those tokens are excluded from cost.
+              </p>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openHomeDetail('cost')">Back to cost</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('tokens')">Back to tokens</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('pricing')">Pricing model</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openSessionsFromHome()">Open sessions</button>
+              </div>
+            </div>
+          </template>
+
+          <template x-if="homeDetailTool()">
+            <div class="workspace-stack" x-data="{ t: homeDetailTool() }">
+              <div class="metric-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Tool calls</span>
+                  <span class="metric-value" x-text="fmtNum(t.calls)"></span>
+                  <span class="metric-sub" x-text="t.shareOfTopActions.toFixed(1) + '% of calls in the top-tools table'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Tool errors</span>
+                  <span class="metric-value" x-text="fmtNum(t.errors)"></span>
+                  <span class="metric-sub" x-text="t.errorRate.toFixed(1) + '% error rate'"></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Successful calls (implied)</span>
+                  <span class="metric-value" x-text="fmtNum(Math.max(0, t.calls - t.errors))"></span>
+                  <span class="metric-sub">Calls without an error signal</span>
+                </div>
+              </div>
+              <div class="home-detail-list">
+                <div class="home-detail-list-head">
+                  <span class="accounting-label">Call breakdown</span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Calls</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="fmtNum(t.calls)"></span></span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Errors</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="fmtNum(t.errors)"></span></span>
+                </div>
+                <div class="home-detail-row home-detail-row-static">
+                  <span class="home-detail-row-main"><span class="home-detail-row-title">Error rate</span></span>
+                  <span class="home-detail-row-metric"><span class="mono" x-text="t.errorRate.toFixed(1) + '%'"></span></span>
+                </div>
+              </div>
+              <p class="scope-note">
+                Counts come from recorded tool calls in the selected period. Error counts use recorded error signals on those calls.
+              </p>
+              <div class="insight-actions">
+                <button class="btn btn-primary btn-sm" type="button" @click="openHomeDetail('tool-errors')">Tool errors</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openHomeDetail('tool-calls')">All tool calls</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="openActivityFromHome('timeline')">Open timeline</button>
+              </div>
+            </div>
+          </template>
+        </div>
+      </template>
+    </div>
+  </aside>
+
+  <div class="toast step-in" x-show="scanNotice" x-cloak :class="{ 'toast-error': scanNoticeIsError }" role="status" aria-live="polite">
+    <span class="toast-icon" x-html="scanNoticeIsError ? icon('circle-alert') : icon('check')" aria-hidden="true"></span>
     <span class="toast-text" x-text="scanNotice"></span>
     <button class="icon-btn icon-btn-sm" type="button" @click="dismissToast()" aria-label="Dismiss notification">
       <svg class="icon"><use href="#i-close"></use></svg>
     </button>
+  </div>
+
+  <div class="confirm-backdrop" x-show="removeProjectTarget" x-cloak @click.self="cancelRemoveProject()" @keydown.escape.window="cancelRemoveProject()">
+    <div class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="remove-project-title" aria-describedby="remove-project-desc">
+      <h2 class="confirm-title" id="remove-project-title">Remove project from indexing?</h2>
+      <p class="confirm-text" id="remove-project-desc">
+        This removes <strong x-text="headingText(removeProjectTarget?.name || 'this project')"></strong>
+        (<span class="mono" x-text="removeProjectTarget?.root_path || ''"></span>) and all its indexed sessions from Palinex.
+      </p>
+      <ul class="confirm-list">
+        <li>Files in the project folder are <strong>not</strong> deleted or changed.</li>
+        <li>The agents' own log files are <strong>not</strong> deleted. You can restore the project from Settings later, then run Rescan.</li>
+        <li>New scans skip this project until you restore it.</li>
+      </ul>
+      <div class="state state-error state-sm" role="alert" x-show="removeProjectError" x-text="removeProjectError"></div>
+      <div class="confirm-actions">
+        <button class="btn btn-secondary btn-sm" type="button" @click="cancelRemoveProject()" :disabled="removeProjectBusy">Cancel</button>
+        <button class="btn btn-danger btn-sm" type="button" @click="confirmRemoveProject()" :disabled="removeProjectBusy"><svg class="icon icon-sm"><use href="#i-trash"></use></svg><span x-text="removeProjectBusy ? 'Removing…' : 'Remove from index'"></span></button>
+      </div>
+    </div>
   </div>
 
   <div class="palette-backdrop" x-show="searchPaletteOpen" x-cloak @click.self="closePalette()">
@@ -5176,7 +6038,7 @@
         <input
           class="palette-input"
           type="search"
-          placeholder="Search sessions…"
+          placeholder="Search sessions or projects…"
           aria-label="Search sessions"
           x-ref="paletteInput"
           x-model="paletteQuery"
@@ -5192,8 +6054,24 @@
         <kbd class="palette-kbd">Esc</kbd>
       </div>
       <div class="palette-body">
+        <template x-if="(paletteProjectResults || []).length > 0">
+          <div class="palette-results palette-project-results" role="listbox" aria-label="Matching projects">
+            <template x-for="p in paletteProjectResults" :key="'palette-proj-' + p.id">
+              <button class="palette-result" type="button" role="option" aria-selected="false" @click="openPaletteProject(p.id)">
+                <div class="search-result-head">
+                  <span class="search-result-title" x-text="headingText(p.name)"></span>
+                  <span class="search-result-meta">
+                    <span class="mono" x-text="p.root_path"></span>
+                    <span aria-hidden="true">·</span>
+                    <span x-text="pluralize(p.sessions, 'session')"></span>
+                  </span>
+                </div>
+              </button>
+            </template>
+          </div>
+        </template>
         <template x-if="paletteState === 'initial'">
-          <div class="state state-sm">Type to search indexed session events.</div>
+          <div class="state state-sm">Type to search sessions and project folders.</div>
         </template>
         <template x-if="paletteState === 'searching'">
           <div class="state state-sm">Searching…</div>
@@ -5204,8 +6082,8 @@
             <button class="btn btn-secondary btn-sm" type="button" @click="runPaletteSearch()">Retry</button>
           </div>
         </template>
-        <template x-if="paletteState === 'empty'">
-          <div class="state state-sm">No results for “<span x-text="lastPaletteQuery"></span>”.</div>
+        <template x-if="paletteState === 'empty' && (paletteProjectResults || []).length === 0">
+          <div class="state state-sm">No results for "<span x-text="lastPaletteQuery"></span>".</div>
         </template>
         <template x-if="paletteState === 'results'">
           <div class="palette-results" role="listbox" aria-label="Search results">

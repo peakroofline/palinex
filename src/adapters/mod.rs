@@ -31,6 +31,11 @@ pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
 /// currently share [`PARSER_VERSION`]; source-specific overrides can be added
 /// here later without breaking existing callers.
 pub fn source_parser_version(source_name: &str) -> i64 {
+    // 6: a response copied into a resumed session is counted once; Cursor
+    // bubbles read ISO dates and ignore monotonic timing values.
+    if source_name == "claude_code" || source_name == "cursor" {
+        return 6;
+    }
     let _ = source_name;
     PARSER_VERSION
 }
@@ -151,7 +156,14 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     };
 
     for src in &sources {
-        if !src.detected {
+        let switched_on: bool = conn
+            .query_row(
+                "SELECT enabled FROM sources WHERE name = ?1",
+                params![src.name],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok_and(|enabled| enabled != 0);
+        if !src.detected || !switched_on {
             continue;
         }
         let sessions_before = summary.sessions_indexed;
@@ -199,6 +211,10 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
             summary.errors.push(format!("{}: {e}", src.name));
         }
         let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE sources SET last_scanned_at = ?2 WHERE name = ?1",
+            params![src.name, now],
+        )?;
         for message in summary.errors.iter().skip(errors_before) {
             let _ = conn.execute(
                 "INSERT INTO scan_issues (source_name, message, created_at) VALUES (?1, ?2, ?3)",
@@ -208,6 +224,10 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     }
 
     let _ = conn.execute("DELETE FROM insight_findings", []);
+    crate::database::normalize_legacy_epoch_timestamps(conn)?;
+    // Pricing rules can change between scans; fix stored costs written under
+    // older rules even when no source file changed.
+    let _ = crate::pricing::refresh_stale_pricing(conn);
     crate::discovery::recompute_project_identities(conn)?;
     Ok(summary)
 }
@@ -288,12 +308,11 @@ pub fn persist_parsed_session(
         let model_for_usage = ev_model.clone().or_else(|| primary_model.clone());
         if has_tokens || (is_assistant_turn && model_for_usage.is_some()) {
             let model_name = model_for_usage.unwrap_or_else(|| "unknown".to_string());
-            let day = ev
-                .timestamp
-                .as_deref()
-                .and_then(|s| s.get(0..10))
-                .unwrap_or("1970-01-01")
-                .to_string();
+            let day = valid_usage_day(ev.timestamp.as_deref())
+                .or_else(|| valid_usage_day(started_at.as_deref()))
+                .or_else(|| valid_usage_day(ended_at.as_deref()))
+                .or_else(|| valid_usage_day(session.started_at.as_deref()))
+                .or_else(|| valid_usage_day(session.ended_at.as_deref()));
             let cost = pricing::estimate_cost_usd(
                 &model_name,
                 ev.input_tokens,
@@ -304,31 +323,33 @@ pub fn persist_parsed_session(
             .cost_usd
             .unwrap_or(0.0);
             total_cost += cost;
-            let entry = usage_by_model_day
-                .entry((model_name, day))
-                .or_insert((0, 0, 0, 0, 0, 0.0));
-            entry.0 += ev.input_tokens;
-            entry.1 += ev.output_tokens;
-            entry.2 += ev.cache_read_tokens;
-            entry.3 += ev.cache_write_tokens;
-            entry.4 += 1;
-            entry.5 += cost;
+            if let Some(day) = day {
+                let entry = usage_by_model_day
+                    .entry((model_name, day))
+                    .or_insert((0, 0, 0, 0, 0, 0.0));
+                entry.0 += ev.input_tokens;
+                entry.1 += ev.output_tokens;
+                entry.2 += ev.cache_read_tokens;
+                entry.3 += ev.cache_write_tokens;
+                entry.4 += 1;
+                entry.5 += cost;
+            }
         }
     }
 
     // Zero-token sessions still contribute a model row when a real model name is known.
     if total_in + total_out + total_cache_r + total_cache_w == 0 {
         if let Some(ref model) = primary_model {
-            let session_day = started_at
-                .as_deref()
-                .or(ended_at.as_deref())
-                .and_then(|s| s.get(0..10))
-                .unwrap_or("1970-01-01")
-                .to_string();
-            let entry = usage_by_model_day
-                .entry((model.clone(), session_day))
-                .or_insert((0, 0, 0, 0, 0, 0.0));
-            entry.4 = entry.4.max(assistant_turns.max(1));
+            let session_day = valid_usage_day(started_at.as_deref())
+                .or_else(|| valid_usage_day(ended_at.as_deref()))
+                .or_else(|| valid_usage_day(session.started_at.as_deref()))
+                .or_else(|| valid_usage_day(session.ended_at.as_deref()));
+            if let Some(session_day) = session_day {
+                let entry = usage_by_model_day
+                    .entry((model.clone(), session_day))
+                    .or_insert((0, 0, 0, 0, 0, 0.0));
+                entry.4 = entry.4.max(assistant_turns.max(1));
+            }
         }
     }
 
@@ -352,6 +373,11 @@ pub fn persist_parsed_session(
     } else {
         (None, None, 0.0f64)
     };
+    if let Some(cwd) = resolved_cwd.as_deref() {
+        if crate::removed_projects::skip_session(conn, cwd, session.file_path.as_deref())? {
+            return Ok(());
+        }
+    }
     let project_id = match resolved_cwd.as_deref() {
         Some(c) => upsert_project_for_cwd(conn, c)?,
         None => None,
@@ -552,6 +578,20 @@ pub fn persist_parsed_session(
     summary.sessions_indexed += 1;
     summary.events_indexed += session.events.len();
     Ok(())
+}
+
+/// A date that can label usage rows. Timestamps without a real date (or with a
+/// legacy 1970 epoch date) are rejected so they never pollute daily analytics.
+fn valid_usage_day(value: Option<&str>) -> Option<String> {
+    let day = value?.trim().get(0..10)?;
+    let bytes = day.as_bytes();
+    let shaped = bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    (shaped && day >= "2020-01-01").then(|| day.to_string())
 }
 
 pub fn file_needs_indexing(conn: &Connection, path: &Path) -> Result<(bool, i64, i64)> {
@@ -1060,6 +1100,7 @@ pub mod test_support {
             CONTEXT_AB_MIGRATION,
             EXECUTABLE_BENCHMARKS_MIGRATION,
             PERF_INDEXES_MIGRATION,
+            include_str!("../../migrations/015_claude_usage_owners.sql"),
         ] {
             conn.execute_batch(migration).expect("apply schema");
         }
@@ -1176,6 +1217,59 @@ mod tests {
         assert_eq!(gemini.turns, 1);
         assert_eq!(gemini.input_tokens, 0);
         assert_eq!(overview.total_models, 1);
+    }
+
+    #[test]
+    fn usage_never_gets_a_1970_day() {
+        assert_eq!(valid_usage_day(Some("2026-08-26T05:10:40Z")), Some("2026-08-26".to_string()));
+        assert_eq!(valid_usage_day(Some("1970-01-01T00:00:00Z")), None);
+        assert_eq!(valid_usage_day(Some("1969-12-31")), None);
+        assert_eq!(valid_usage_day(Some("")), None);
+        assert_eq!(valid_usage_day(None), None);
+
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        let mut session = ParsedSession::new("test:no-event-ts", "deepseek_dsh");
+        session.started_at = Some("2026-09-01T10:00:00Z".to_string());
+        session.primary_model = Some("deepseek-v4-flash".to_string());
+        let mut ev = ParsedEvent::new(1, "assistant", "message", "No event time");
+        ev.model = Some("deepseek-v4-flash".to_string());
+        session.events = vec![ev];
+        persist_parsed_session(&mut conn, session, &mut summary).unwrap();
+
+        let day: String = conn
+            .query_row(
+                "SELECT day FROM model_usage WHERE session_id = 'test:no-event-ts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(day, "2026-09-01");
+
+        let mut untimed = ParsedSession::new("test:untimed", "deepseek_dsh");
+        untimed.primary_model = Some("deepseek-v4-flash".to_string());
+        let mut untimed_ev = ParsedEvent::new(1, "assistant", "message", "No time at all");
+        untimed_ev.model = Some("deepseek-v4-flash".to_string());
+        untimed_ev.input_tokens = 12;
+        untimed_ev.output_tokens = 3;
+        untimed.events = vec![untimed_ev];
+        persist_parsed_session(&mut conn, untimed, &mut summary).unwrap();
+        let untimed_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_usage WHERE session_id = 'test:untimed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untimed_rows, 0);
+        let pre_2020: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_usage WHERE day < '2020-01-01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_2020, 0);
     }
 
     #[test]
@@ -1440,8 +1534,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(indexed_version, PARSER_VERSION);
-        assert_eq!(indexed_version, 5);
+        assert_eq!(indexed_version, source_parser_version("claude_code"));
 
         let mut fresh = memory_db();
         let mut fresh_summary = ScanSummary::default();

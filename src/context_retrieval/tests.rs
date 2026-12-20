@@ -21,7 +21,7 @@ const FORBIDDEN_FOR_PROJECT_A: &[&str] = &[
     "ops@synthetic-fixture.example",
 ];
 
-fn seeded_db() -> Connection {
+pub(crate) fn seeded_db() -> Connection {
     let conn = memory_db();
     let summary = load_retrieval_fixture(&conn, FIXTURE).expect("load fixture");
     assert_eq!(summary.projects, 2);
@@ -900,14 +900,11 @@ fn verified_commands_require_confirmed_success() {
         cargo_test_verified.is_some(),
         "cargo test --release should be verified"
     );
-    let node_cmd = ctx
-        .items
-        .iter()
-        .find(|i| i.content == "node --check ui/app.js")
-        .expect("node --check item");
-    assert_ne!(
-        node_cmd.kind, "verified_command",
-        "non-verification command must not be promoted to verified"
+    assert!(
+        ctx.items
+            .iter()
+            .any(|i| i.kind == "verified_command" && i.content == "node --check ui/app.js"),
+        "a passing syntax check is a verification command"
     );
 
     let unconfirmed = ctx
@@ -937,11 +934,12 @@ fn verified_commands_require_confirmed_success() {
     assert!(env.content.contains("vcvars64.bat"));
     assert!(env.session_count >= 2);
 
-    // Error recovery is recorded for the command that failed then passed.
-    assert!(ctx
+    // A command that failed once and then passed is simply verified. The
+    // failure is not repeated as a separate, uninformative entry.
+    assert!(!ctx
         .items
         .iter()
-        .any(|i| i.kind == "error_recovery" && i.content.contains("cargo test --release")));
+        .any(|i| i.kind == "failed_command" && i.content == "cargo test --release"));
 }
 
 // ---------------------------------------------------------------------------

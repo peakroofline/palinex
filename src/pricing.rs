@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 pub const PRICING_SOURCE: &str = "palinex_static_list_price";
-pub const PRICING_VERSION: &str = "2026-12-16.1";
+pub const PRICING_VERSION: &str = "2026-12-20.1";
 /// Calendar date of the per-version list-price table below.
 #[allow(dead_code)]
 pub const PRICE_TABLE_DATE: &str = "2026-12-19";
@@ -38,10 +38,10 @@ fn normalize_model_id(raw: &str) -> (String, bool) {
         }
     }
     let mut free_tier = false;
-    for suffix in [":free", ":batch"] {
+    for suffix in [":free", "-free", ":batch"] {
         if let Some(rest) = m.strip_suffix(suffix) {
             m = rest.to_string();
-            if suffix == ":free" {
+            if suffix != ":batch" {
                 free_tier = true;
             }
         }
@@ -363,6 +363,20 @@ pub fn recompute_pricing(conn: &mut Connection) -> Result<PricingRecomputeSummar
     }
     tx.commit()?;
     Ok(summary)
+}
+
+/// Re-price stored usage when the pricing rules changed since it was written.
+pub fn refresh_stale_pricing(conn: &mut Connection) -> Result<Option<PricingRecomputeSummary>> {
+    let stale: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM model_usage
+         WHERE pricing_status IS NULL OR pricing_version IS NULL OR pricing_version != ?1",
+        params![PRICING_VERSION],
+        |r| r.get(0),
+    )?;
+    if stale == 0 {
+        return Ok(None);
+    }
+    recompute_pricing(conn).map(Some)
 }
 
 #[derive(Debug, Serialize)]

@@ -2553,6 +2553,9 @@ fn compute_drafts(
             "SELECT e.session_id, e.tool_name, COUNT(*)
              FROM events e JOIN sessions s ON s.id = e.session_id
              WHERE e.event_type = 'tool_use' AND e.tool_name IS NOT NULL AND e.content IS NOT NULL AND e.content != ''
+               AND lower(e.tool_name) NOT GLOB '*plan*' AND lower(e.tool_name) NOT GLOB '*todo*'
+               AND lower(e.tool_name) NOT GLOB '*board*' AND lower(e.tool_name) NOT GLOB '*status*'
+               AND lower(e.tool_name) NOT GLOB '*output*' AND lower(e.tool_name) NOT GLOB '*wait*'
                AND {clause}
              GROUP BY e.session_id, e.tool_name, e.content
              HAVING COUNT(*) >= 3
@@ -2570,6 +2573,9 @@ fn compute_drafts(
         while let Some(r) = rows.next()? {
             groups.push((r.get(0)?, r.get(1)?, r.get(2)?));
         }
+        // One entry per session: the title counts sessions.
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        groups.retain(|(sid, _, _)| seen.insert(sid.clone()));
         let (total_sessions, _, _, _, _) = period_session_stats(conn, &ctx)?;
         if !groups.is_empty() && total_sessions >= min_period_sessions {
             let evidence: Vec<EvidenceRef> = groups

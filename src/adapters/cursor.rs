@@ -83,7 +83,7 @@ pub fn index_cursor_dir(
         let created = comp
             .get("createdAt")
             .or_else(|| comp.get("created_at"))
-            .and_then(|v| v.as_i64());
+            .and_then(epoch_value_to_ms);
         if let Some(ms) = created {
             session.started_at = ms_to_iso(ms);
         }
@@ -124,9 +124,32 @@ pub fn index_cursor_dir(
         }
         list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+        // Bubbles without a usable clock time take the time of the bubble before
+        // them (or after them, when none precedes), so events keep one timeline.
+        let known_ts: Vec<Option<String>> = list
+            .iter()
+            .map(|(created, _, _)| if *created > 0 { ms_to_iso(*created) } else { None })
+            .collect();
+        let mut previous_ts: Vec<Option<String>> = vec![None; list.len()];
+        let mut cursor_ts = session.started_at.clone();
+        for (idx, ts) in known_ts.iter().enumerate() {
+            if ts.is_some() {
+                cursor_ts = ts.clone();
+            }
+            previous_ts[idx] = cursor_ts.clone();
+        }
+        let mut next_ts: Vec<Option<String>> = vec![None; list.len()];
+        let mut upcoming: Option<String> = None;
+        for (idx, ts) in known_ts.iter().enumerate().rev() {
+            if ts.is_some() {
+                upcoming = ts.clone();
+            }
+            next_ts[idx] = upcoming.clone();
+        }
+        let latest_known = known_ts.iter().flatten().max().cloned();
+
         let mut seq = 0i64;
-        let mut last_ts: Option<String> = None;
-        for (created, _bid, data) in list {
+        for (idx, (_created, _bid, data)) in list.into_iter().enumerate() {
             let bubble_type = data.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
             let role = match bubble_type {
                 1 => "user",
@@ -137,14 +160,10 @@ pub fn index_cursor_dir(
                     .map(|r| if r == "user" { "user" } else { "assistant" })
                     .unwrap_or("assistant"),
             };
-            let ts = if created > 0 {
-                ms_to_iso(created)
-            } else {
-                None
-            };
-            if ts.is_some() {
-                last_ts = ts.clone();
-            }
+            let ts = known_ts[idx]
+                .clone()
+                .or_else(|| previous_ts[idx].clone())
+                .or_else(|| next_ts[idx].clone());
             let text = extract_bubble_text(&data);
             let model = data
                 .get("modelInfo")
@@ -242,7 +261,7 @@ pub fn index_cursor_dir(
             }
         }
         if session.ended_at.is_none() {
-            session.ended_at = last_ts;
+            session.ended_at = latest_known.or_else(|| previous_ts.last().cloned().flatten());
         }
         if session.events.is_empty() {
             continue;
@@ -356,33 +375,82 @@ fn value_to_text(v: &Value) -> String {
 }
 
 fn extract_bubble_timestamp(data: &Value) -> Option<i64> {
-    let direct = data
-        .get("createdAt")
-        .or_else(|| data.get("timestamp"))
-        .or_else(|| data.get("created_at"))
-        .or_else(|| data.get("unixTimestamp"))
-        .or_else(|| {
-            data.get("timingInfo")
-                .and_then(|t| t.get("clientStartTime"))
-        })
-        .or_else(|| {
-            data.get("timingInfo")
-                .and_then(|t| t.get("serverStartTime"))
-        })
-        .or_else(|| data.get("timingInfo").and_then(|t| t.get("startTime")));
-    match direct {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
+    for key in ["createdAt", "timestamp", "created_at", "unixTimestamp"] {
+        if let Some(ms) = data.get(key).and_then(epoch_value_to_ms) {
+            return Some(ms);
+        }
+    }
+    // `timingInfo` mixes real epoch times (`clientRpcSendTime`) with monotonic
+    // uptime values (`clientStartTime`). Only plausible epoch times are used.
+    let timing = data.get("timingInfo")?;
+    for key in [
+        "clientRpcSendTime",
+        "clientEndTime",
+        "clientSettleTime",
+        "serverRpcSendTime",
+        "serverEndTime",
+        "serverSettleTime",
+    ] {
+        if let Some(ms) = timing.get(key).and_then(epoch_value_to_ms) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+/// 2000-01-01T00:00:00Z. Anything earlier comes from an uptime or counter, not a clock.
+const MIN_PLAUSIBLE_EPOCH_MS: i64 = 946_684_800_000;
+
+fn plausible_epoch_ms(ms: i64) -> Option<i64> {
+    let horizon = Utc::now().timestamp_millis() + 86_400_000;
+    if (MIN_PLAUSIBLE_EPOCH_MS..=horizon).contains(&ms) {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+fn epoch_number_to_ms(n: f64) -> Option<i64> {
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    let ms = if n < 100_000_000_000.0 {
+        (n * 1000.0).round() as i64
+    } else {
+        n.round() as i64
+    };
+    plausible_epoch_ms(ms)
+}
+
+fn epoch_value_to_ms(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_f64().and_then(epoch_number_to_ms),
+        Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() {
+                return None;
+            }
+            if let Ok(n) = text.parse::<f64>() {
+                if let Some(ms) = epoch_number_to_ms(n) {
+                    return Some(ms);
+                }
+            }
+            if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
+                return plausible_epoch_ms(dt.timestamp_millis());
+            }
+            for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+                if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(text, format) {
+                    return plausible_epoch_ms(naive.and_utc().timestamp_millis());
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
 
 fn ms_to_iso(ms: i64) -> Option<String> {
-    let ms = if ms < 10_000_000_000 { ms * 1000 } else { ms };
+    let ms = plausible_epoch_ms(ms)?;
     DateTime::<Utc>::from_timestamp_millis(ms).map(|dt| dt.to_rfc3339())
 }
 
@@ -454,6 +522,68 @@ mod tests {
             .unwrap();
         assert_eq!(tool_error, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_iso_dates_and_ignores_monotonic_timing_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_cursor_dates_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+        let db_path = global.join("state.vscdb");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);")
+                .unwrap();
+            db.execute(
+                "INSERT INTO cursorDiskKV VALUES ('composerData:comp-dates', ?1)",
+                [r#"{"composerId":"comp-dates","name":"Dates","createdAt":"2026-01-01T10:00:00.000Z","workspaceFolder":"/tmp/dates"}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-dates:b1', ?1)",
+                [r#"{"type":1,"text":"first","createdAt":"2026-01-01T10:00:01.000Z"}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-dates:b2', ?1)",
+                [r#"{"type":2,"text":"reply","timingInfo":{"clientStartTime":101191.9,"clientRpcSendTime":1767261602000},"tokenCount":{"inputTokens":100,"outputTokens":40}}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-dates:b3', ?1)",
+                [r#"{"type":1,"text":"no clock"}"#],
+            )
+            .unwrap();
+        }
+
+        let mut conn = memory_db();
+        index_cursor_dir(&mut conn, &dir, &mut ScanSummary::default()).unwrap();
+
+        let (started, ended): (String, String) = conn
+            .query_row(
+                "SELECT started_at, ended_at FROM sessions WHERE id = 'cursor:comp-dates'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(started.starts_with("2026-01-01T10:00:00"));
+        assert!(ended.starts_with("2026-01-01T10:00:02"));
+        let (old, missing): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN timestamp < '2020-01-01' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN timestamp IS NULL OR timestamp = '' THEN 1 ELSE 0 END), 0)
+                 FROM events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
+        assert_eq!(missing, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

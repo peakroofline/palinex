@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
-use super::query::{normalize_path_key, tokenize, ContextItem, QueryTerms};
+use super::query::{normalize_path_key, stem, tokenize, ContextItem, QueryTerms};
 
 const OVERLAP_CAP: f64 = 3.0;
 const EXACT_CAP: f64 = 2.4;
@@ -66,7 +66,21 @@ fn parse_ts(raw: &str) -> Option<DateTime<Utc>> {
 
 fn item_token_set(item: &ContextItem) -> HashSet<String> {
     let text = format!("{} {} {}", item.title, item.content, item.paths.join(" "));
-    tokenize(&text).into_iter().collect()
+    // Placeholders such as [REDACTED_PATH_4] are not evidence about redaction.
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("[REDACTED_") {
+        clean.push_str(&rest[..start]);
+        clean.push(' ');
+        rest = rest[start..]
+            .find(']')
+            .map_or("", |end| &rest[start + end + 1..]);
+    }
+    clean.push_str(rest);
+    let mut set: HashSet<String> = tokenize(&clean).into_iter().collect();
+    let stems: Vec<String> = set.iter().map(|t| stem(t)).collect();
+    set.extend(stems);
+    set
 }
 
 fn path_overlaps(query_key: &str, item_key: &str) -> bool {
@@ -139,9 +153,11 @@ pub(crate) fn rank_items(
         // 1. Task term overlap (IDF-weighted).
         let mut matched: Vec<&String> = Vec::new();
         let mut overlap_raw = 0.0_f64;
+        let mut seen_stems: HashSet<String> = HashSet::new();
         for term in &query_terms.terms {
-            if tokens.contains(term) {
-                let doc_freq = df.get(term).copied().unwrap_or(1).max(1) as f64;
+            let root = stem(term);
+            if tokens.contains(&root) && seen_stems.insert(root.clone()) {
+                let doc_freq = df.get(&root).copied().unwrap_or(1).max(1) as f64;
                 let idf = (1.0 + total / doc_freq).ln();
                 overlap_raw += idf;
                 matched.push(term);
@@ -155,6 +171,16 @@ pub(crate) fn rank_items(
                 "task term overlap: {} (idf {:.2})",
                 shown.join(", "),
                 overlap_raw
+            ));
+        }
+
+        // 1b. Task terms in defined names and recorded edits. Finds the right
+        // file even when its name says nothing about the task.
+        if item.content_match >= 0.25 {
+            score += 4.0 * item.content_match;
+            reasons.push(format!(
+                "file covers {:.0}% of the task by name, definitions and edits",
+                item.content_match * 100.0
             ));
         }
 
@@ -280,7 +306,10 @@ pub(crate) fn rank_items(
         }
 
         // 10. Unrelated same-repository work penalty.
-        let task_related = overlap > 0.0 || !exact_hits.is_empty() || !path_hits.is_empty();
+        let task_related = overlap > 0.0
+            || item.content_match >= 0.25
+            || !exact_hits.is_empty()
+            || !path_hits.is_empty();
         if !task_related
             && !item.authoritative
             && item.kind != "instruction_file"

@@ -11,11 +11,17 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::context_retrieval::{retrieve_context, ContextBudget, ContextQuery};
+use crate::context_retrieval::query::LocalRedactor;
+use crate::context_retrieval::{
+    name_stems, recorded_recipes, retrieve_context, ContextBudget, ContextQuery,
+};
 use crate::project_memory::{
     get_troubleshooting_resolutions, search_project_memory, FreshnessState, KnowledgeKind,
     KnowledgeRecord,
 };
+
+/// Share of the query's words a result must contain.
+const MIN_QUERY_COVERAGE: f64 = 0.5;
 
 pub const CLASSIFICATION_CONFIRMED_MEMORY: &str = "confirmed_memory";
 pub const CLASSIFICATION_TROUBLESHOOTING_RECIPE: &str = "troubleshooting_recipe";
@@ -51,6 +57,30 @@ pub struct RecallResponse {
 }
 
 impl RecallResponse {
+    /// Compact form for coding agents: what worked and when, without ids.
+    pub fn format_brief(&self) -> String {
+        use std::fmt::Write as _;
+        if self.items.is_empty() {
+            return "No matching record in earlier sessions.".to_string();
+        }
+        let mut out = String::new();
+        for item in &self.items {
+            let body = item.command.as_deref().unwrap_or(&item.snippet);
+            let day = item
+                .timestamp
+                .as_deref()
+                .and_then(|t| t.get(..10))
+                .unwrap_or("date unknown");
+            let _ = writeln!(
+                out,
+                "- {} ({day}): {}",
+                item.title,
+                truncate_prose(&body.split_whitespace().collect::<Vec<_>>().join(" "), 300)
+            );
+        }
+        out
+    }
+
     pub fn format_cli(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -185,6 +215,18 @@ fn push_memory_item(
     record: &KnowledgeRecord,
     base_score: i64,
 ) {
+    // "The next command that passed" is only useful when it builds, tests or
+    // sets something up. `git status` after an error explains nothing.
+    let resolution = if record.kind == KnowledgeKind::TroubleshootingResolution {
+        let raw = command_from_resolution(record).unwrap_or_default();
+        let found = recorded_recipes(&raw);
+        if found.is_empty() {
+            return;
+        }
+        Some(found.join(" && "))
+    } else {
+        None
+    };
     if matches!(
         record.freshness_state,
         FreshnessState::Rejected | FreshnessState::Superseded
@@ -198,10 +240,11 @@ fn push_memory_item(
         return;
     }
     let classification = memory_classification(record.kind).to_string();
-    let command = memory_command(record);
+    let is_sequence = resolution.is_some();
+    let command = resolution.or_else(|| memory_command(record));
     let snippet = truncate_prose(&record.display_content, 240);
     let mut score = base_score;
-    if record.freshness_state == FreshnessState::Confirmed {
+    if record.freshness_state == FreshnessState::Confirmed && !is_sequence {
         score += 15;
     }
     if record.user_confirmation_state.as_str() == "confirmed" {
@@ -216,11 +259,16 @@ fn push_memory_item(
         .or_else(|| Some(record.updated_at.clone()));
     items.push(RecallItem {
         classification,
-        title: format!(
-            "{} ({})",
-            record.kind.as_str(),
-            record.freshness_state.as_str()
-        ),
+        title: if is_sequence {
+            // Order is observed; that this command fixed the error is not.
+            "Next passing command after this error".to_string()
+        } else {
+            format!(
+                "{} ({})",
+                record.kind.as_str(),
+                record.freshness_state.as_str()
+            )
+        },
         snippet,
         command,
         project_id: Some(record.canonical_project_id),
@@ -338,7 +386,12 @@ struct FtsRow {
     content: String,
 }
 
-fn search_events_fts(conn: &Connection, match_expr: &str, limit: usize) -> Result<Vec<FtsRow>> {
+fn search_events_fts(
+    conn: &Connection,
+    project_id: Option<i64>,
+    match_expr: &str,
+    limit: usize,
+) -> Result<Vec<FtsRow>> {
     if !crate::adapters::table_exists(conn, "events_fts")? {
         return Ok(Vec::new());
     }
@@ -364,12 +417,13 @@ fn search_events_fts(conn: &Connection, match_expr: &str, limit: usize) -> Resul
          LEFT JOIN projects p ON p.id = {canonical_expr}
          WHERE events_fts MATCH ?1
            AND (e.role = 'user' OR e.event_type = 'tool_use')
+           AND (?3 IS NULL OR {canonical_expr} = ?3)
          ORDER BY rank
          LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
     let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-    let rows = stmt.query_map(params![match_expr, limit_i64], |r| {
+    let rows = stmt.query_map(params![match_expr, limit_i64, project_id], |r| {
         Ok(FtsRow {
             event_id: r.get(0)?,
             session_id: r.get(1)?,
@@ -447,16 +501,27 @@ pub fn run_recall(
                 project_root: None,
             };
             if let Ok(ctx) = retrieve_context(conn, &ctx_query) {
-                for item in ctx.items.into_iter().take(limit.saturating_mul(4)) {
+                let top = limit.saturating_mul(4);
+                for (rank, item) in ctx.items.into_iter().enumerate() {
+                    // A required build setup is always considered: it is the
+                    // usual answer to a missing tool.
+                    let is_setup = item.kind == "environment_prerequisite";
+                    if rank >= top && !is_setup {
+                        continue;
+                    }
                     if item.kind == "project_memory" {
                         // Already covered by project memory search above.
                         continue;
                     }
                     let classification = context_classification(&item.kind).to_string();
-                    let base = match classification.as_str() {
-                        CLASSIFICATION_VERIFIED_COMMAND => 90,
-                        CLASSIFICATION_DECISION => 82,
-                        _ => 55,
+                    let base = if is_setup {
+                        110
+                    } else {
+                        match classification.as_str() {
+                            CLASSIFICATION_VERIFIED_COMMAND => 90,
+                            CLASSIFICATION_DECISION => 82,
+                            _ => 55,
+                        }
                     };
                     let score = base + (item.score.min(20.0) as i64);
                     items.push(RecallItem {
@@ -479,11 +544,20 @@ pub fn run_recall(
             }
         }
 
-        // 4. Direct FTS5 transcript search for cross-project recall.
-        if project_id.is_none() {
+        // 4. Direct FTS5 transcript search.
+        {
             if let Some(match_expr) = build_fts_match(query) {
-                let rows = search_events_fts(conn, &match_expr, limit.saturating_mul(4))?;
-                for (idx, row) in rows.into_iter().enumerate() {
+                let project_id = project_id
+                    .map(|id| crate::project_memory::canonical_project_id(conn, id))
+                    .transpose()?;
+                let rows =
+                    search_events_fts(conn, project_id, &match_expr, limit.saturating_mul(8))?;
+                // Transcript text is raw, so secrets are removed before any
+                // of it is shown or handed to an agent.
+                let mut redactor = LocalRedactor::new("");
+                for (idx, mut row) in rows.into_iter().enumerate() {
+                    row.snippet = redactor.redact(&row.snippet);
+                    row.content = redactor.redact(&row.content);
                     let is_tool = row.event_type == "tool_use";
                     let command = if is_tool {
                         if is_shell_tool_name(&row.tool_name) {
@@ -532,6 +606,25 @@ pub fn run_recall(
         }
     }
 
+    // Keep only results that actually talk about the query. Ranking bonuses
+    // such as "confirmed" must never carry an unrelated entry into the answer.
+    let wanted = name_stems(query);
+    if !wanted.is_empty() {
+        let coverage = |item: &RecallItem| {
+            let text = format!(
+                "{} {} {}",
+                item.title,
+                item.snippet,
+                item.command.as_deref().unwrap_or("")
+            );
+            name_stems(&text).intersection(&wanted).count() as f64 / wanted.len() as f64
+        };
+        items.retain(|item| coverage(item) >= MIN_QUERY_COVERAGE);
+        for item in &mut items {
+            item.score += (coverage(item) * 40.0) as i64;
+        }
+    }
+
     // Deduplicate by classification + canonical content (command when present).
     items.sort_by(|a, b| {
         b.score
@@ -565,4 +658,27 @@ pub fn run_recall(
         generated_at: Utc::now().to_rfc3339(),
         items: deduped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_confirmed_entries_are_not_returned() {
+        let conn = crate::context_retrieval::tests::seeded_db();
+        let none = run_recall(&conn, Some(1), "kubernetes ingress certificate", 5).unwrap();
+        assert!(none.items.is_empty(), "{:?}", none.items);
+        assert!(none.format_brief().starts_with("No matching record"));
+    }
+
+    #[test]
+    fn missing_linker_finds_the_build_setup() {
+        let conn = crate::context_retrieval::tests::seeded_db();
+        let found = run_recall(&conn, Some(1), "link.exe not found", 5).unwrap();
+        assert!(found.format_brief().contains("vcvars64.bat"));
+        for item in &found.items {
+            assert_eq!(item.project_id, Some(1));
+        }
+    }
 }

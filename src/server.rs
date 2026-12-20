@@ -91,7 +91,7 @@ where
 {
     let joined = tokio::task::spawn_blocking(move || {
         if db.path.as_os_str() != ":memory:" && db.path.is_file() {
-            if let Ok(conn) = db.concurrent_rw_conn() {
+            if let Ok(conn) = db.filtered_rw_conn() {
                 return query(&conn);
             }
         }
@@ -103,6 +103,89 @@ where
     joined.map_err(|e| e.to_string())
 }
 
+/// Like `run_concurrent_rw`, limited to the past 24 hours when `range_kind`
+/// asks for it. In-memory test databases always use the whole history.
+pub(crate) async fn run_ranged<T, F>(db: Database, range_kind: &str, query: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
+{
+    let windowed = range_kind == "24h" && db.path.is_file();
+    run_concurrent_rw(db, move |conn| {
+        if windowed {
+            crate::window::apply(conn, &crate::window::since())?;
+        }
+        query(conn)
+    })
+    .await
+}
+
+/// Serve an expensive report from the prepared facts until the data changes.
+fn cached_report<T: Serialize>(
+    conn: &rusqlite::Connection,
+    key: &str,
+    build: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<serde_json::Value> {
+    let fingerprint = format!(
+        "{}|{}",
+        env!("CARGO_PKG_VERSION"),
+        insights::data_fingerprint(conn)?
+    );
+    crate::prepared::get_or_build(conn, &format!("report:{key}"), &fingerprint, || {
+        Ok(serde_json::to_value(build()?)?)
+    })
+}
+
+pub(crate) fn diagnostics_report(
+    conn: &rusqlite::Connection,
+    project_id: Option<i64>,
+) -> anyhow::Result<serde_json::Value> {
+    cached_report(conn, &format!("diagnostics:{project_id:?}"), || {
+        project_intel::compute_config_diagnostics(conn, project_id)
+    })
+}
+
+fn workload_report(
+    conn: &rusqlite::Connection,
+    kind: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    cached_report(conn, &format!("workload:{kind}:{from:?}:{to:?}"), || {
+        workload::compute_workload_fingerprint(conn, from, to)
+    })
+}
+
+/// Refresh recommendations when the data changed, and return the summary.
+fn remediation_summary(
+    conn: &rusqlite::Connection,
+    project_id: Option<i64>,
+) -> anyhow::Result<serde_json::Value> {
+    cached_report(conn, &format!("remediation:{project_id:?}"), || {
+        let refreshed = remediation::refresh_recommendations(conn, project_id)?;
+        Ok(serde_json::json!({
+            "generated_at": refreshed.generated_at,
+            "summary": refreshed.summary,
+        }))
+    })
+}
+
+/// Prepare the slow reports in the background once a scan has finished, so
+/// the first visit to a page does not wait for them.
+pub fn warm_caches(db: Database) {
+    tokio::task::spawn_blocking(move || {
+        let Ok(conn) = db.filtered_rw_conn() else {
+            return;
+        };
+        let _ = remediation_summary(&conn, None);
+        let _ = diagnostics_report(&conn, None);
+        for kind in ["7d", "30d", "all"] {
+            let range = DateRange::resolve(Some(kind), None, None);
+            let _ = workload_report(&conn, kind, range.from.as_deref(), range.to.as_deref());
+        }
+    });
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SessionsQuery {
     pub source: Option<String>,
@@ -112,6 +195,8 @@ pub struct SessionsQuery {
     pub quality: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,6 +270,7 @@ pub struct SearchQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct WorkloadQuery {
+    pub range: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
 }
@@ -199,6 +285,7 @@ pub struct RefineWorkloadRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct ActivityQuery {
+    pub range: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub project_id: Option<i64>,
@@ -209,9 +296,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/status", get(api_status))
         .route("/api/overview", get(api_overview))
+        .route("/api/usage/hourly", get(api_usage_hourly))
         .route("/api/projects", get(api_projects))
         .route("/api/sessions", get(api_sessions))
         .route("/api/sessions/{id}", get(api_session_detail))
+        .route("/api/events/{id}/session", get(api_event_session))
         .route("/api/search", get(api_search))
         .route("/api/data-quality", get(api_data_quality))
         .route("/api/evolution", get(api_evolution))
@@ -259,6 +348,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/projects/{id}/memory/{memory_id}/confirm",
             post(api_project_memory_confirm),
         )
+        .merge(crate::sources::routes())
+        .merge(crate::removed_projects::routes())
         .merge(optimizer::api::routes())
         .merge(benchmarks::api::routes())
         .merge(environments::api::routes())
@@ -308,8 +399,25 @@ async fn api_overview(
 ) -> impl IntoResponse {
     let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
     let compare = q.compare.as_deref().unwrap_or("none").to_string();
-    match run_read_only(state.db.clone(), move |conn| {
+    let kind = range.kind.clone();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
         analytics::get_overview_with_options(conn, &range, &compare)
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_usage_hourly(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<OverviewQuery>,
+) -> impl IntoResponse {
+    let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
+    let kind = range.kind.clone();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
+        analytics::get_hourly_usage(conn, &range)
     })
     .await
     {
@@ -348,6 +456,8 @@ async fn api_sessions(
             quality.as_deref(),
             from.as_deref(),
             to.as_deref(),
+            q.q.as_deref(),
+            q.sort.as_deref(),
             limit,
             offset,
         )
@@ -362,6 +472,26 @@ async fn api_sessions(
             );
             (StatusCode::OK, headers, Json(v)).into_response()
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_event_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match run_read_only(state.db.clone(), move |conn| {
+        analytics::session_of_event(conn, id)
+    })
+    .await
+    {
+        Ok(Some((session_id, seq))) => {
+            Json(serde_json::json!({ "session_id": session_id, "seq": seq })).into_response()
+        }
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "This event is no longer in the index.".to_string(),
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
@@ -416,7 +546,8 @@ async fn api_evolution(
     Query(q): Query<EvolutionQuery>,
 ) -> impl IntoResponse {
     let range = DateRange::resolve(q.range.as_deref(), q.from.as_deref(), q.to.as_deref());
-    match run_read_only(state.db.clone(), move |conn| {
+    let kind = range.kind.clone();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
         evolution::get_evolution(
             conn,
             &range,
@@ -442,7 +573,8 @@ async fn api_insights(
         project_id: q.project_id,
         source: q.source.clone(),
     };
-    match run_concurrent_rw(state.db.clone(), move |conn| {
+    let kind = range.kind.clone();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
         insights::get_insights(conn, &range, &filter)
     })
     .await
@@ -497,7 +629,8 @@ async fn api_opportunities(
         project_id: q.project_id,
         source: q.source.clone(),
     };
-    match run_concurrent_rw(state.db.clone(), move |conn| {
+    let kind = range.kind.clone();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
         opportunities::get_opportunities(conn, &range, &filter)
     })
     .await
@@ -555,8 +688,16 @@ async fn api_semantic_fixture(Query(q): Query<SemanticDevQuery>) -> impl IntoRes
         .into_response()
 }
 
+/// Connection for repairs that write to tables a source filter would hide.
+fn unfiltered_conn(db: &Database) -> anyhow::Result<rusqlite::Connection> {
+    db.concurrent_rw_conn()
+}
+
 async fn api_projects_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut conn = state.db.conn.lock().unwrap();
+    let mut conn = match unfiltered_conn(&state.db) {
+        Ok(conn) => conn,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     match recompute_project_attributions(&mut conn) {
         Ok(v) => {
             let _ = insights::invalidate_cache(&conn);
@@ -591,7 +732,10 @@ async fn api_telemetry_integrity(State(state): State<Arc<AppState>>) -> impl Int
 }
 
 async fn api_provenance_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut conn = state.db.conn.lock().unwrap();
+    let mut conn = match unfiltered_conn(&state.db) {
+        Ok(conn) => conn,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     match provenance::recompute_provenance(&mut conn) {
         Ok(v) => {
             let _ = insights::invalidate_cache(&conn);
@@ -602,7 +746,10 @@ async fn api_provenance_recompute(State(state): State<Arc<AppState>>) -> impl In
 }
 
 async fn api_pricing_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut conn = state.db.conn.lock().unwrap();
+    let mut conn = match unfiltered_conn(&state.db) {
+        Ok(conn) => conn,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     match pricing::recompute_pricing(&mut conn) {
         Ok(v) => {
             let _ = insights::invalidate_cache(&conn);
@@ -613,7 +760,10 @@ async fn api_pricing_recompute(State(state): State<Arc<AppState>>) -> impl IntoR
 }
 
 async fn api_project_identity_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut conn = state.db.conn.lock().unwrap();
+    let mut conn = match unfiltered_conn(&state.db) {
+        Ok(conn) => conn,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     match discovery::recompute_project_identities(&mut conn) {
         Ok(v) => {
             let _ = insights::invalidate_cache(&conn);
@@ -624,7 +774,10 @@ async fn api_project_identity_recompute(State(state): State<Arc<AppState>>) -> i
 }
 
 async fn api_telemetry_recompute(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut conn = state.db.conn.lock().unwrap();
+    let mut conn = match unfiltered_conn(&state.db) {
+        Ok(conn) => conn,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     let result = (|| -> anyhow::Result<serde_json::Value> {
         let identities = discovery::recompute_project_identities(&mut conn)?;
         let provenance = provenance::recompute_provenance(&mut conn)?;
@@ -648,8 +801,10 @@ async fn api_workload_fingerprint(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkloadQuery>,
 ) -> impl IntoResponse {
-    match run_read_only(state.db.clone(), move |conn| {
-        workload::compute_workload_fingerprint(conn, q.from.as_deref(), q.to.as_deref())
+    let kind = q.range.unwrap_or_default();
+    let report_kind = kind.clone();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
+        workload_report(conn, &report_kind, q.from.as_deref(), q.to.as_deref())
     })
     .await
     {
@@ -722,7 +877,8 @@ async fn api_analytics_activity(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ActivityQuery>,
 ) -> impl IntoResponse {
-    match run_read_only(state.db.clone(), move |conn| {
+    let kind = q.range.clone().unwrap_or_default();
+    match run_ranged(state.db.clone(), &kind, move |conn| {
         activity::compute_activity_metrics(
             conn,
             q.from.as_deref(),
@@ -801,6 +957,7 @@ async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 status.last_completed_at = Some(chrono::Utc::now().to_rfc3339());
                 status.last_error = None;
             }
+            warm_caches(state.db.clone());
             (StatusCode::OK, Json(summary)).into_response()
         }
         Ok(Err(e)) => {
@@ -1166,13 +1323,13 @@ async fn api_remediation(
     let include_dismissed = q.include_dismissed.unwrap_or(false);
     let limit = q.limit.unwrap_or(5).clamp(1, 100) as usize;
     match run_concurrent_rw(state.db.clone(), move |conn| {
-        let refreshed = remediation::refresh_recommendations(conn, project_id)?;
+        let refreshed = remediation_summary(conn, project_id)?;
         let recommendations =
             remediation::list_recommendations(conn, project_id, include_dismissed, limit)?;
         Ok(serde_json::json!({
-            "generated_at": refreshed.generated_at,
+            "generated_at": refreshed["generated_at"],
             "project_id": project_id,
-            "summary": refreshed.summary,
+            "summary": refreshed["summary"],
             "recommendations": recommendations,
         }))
     })

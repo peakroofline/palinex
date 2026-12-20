@@ -321,10 +321,37 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         }
     }
 
+    if events.is_empty() {
+        return Ok(());
+    }
+
+    // Subagent transcripts share their parent `sessionId`; give each one a
+    // distinct id so subagent telemetry never overwrites the parent session.
+    let session_id = if is_subagent {
+        match parent_session_id.as_deref() {
+            Some(sid) => format!("claude:{sid}:subagent:{file_stem}"),
+            None => format!("claude:subagent:{file_stem}"),
+        }
+    } else {
+        match parent_session_id.as_deref() {
+            Some(sid) => format!("claude:{sid}"),
+            None => format!("claude:{file_stem}"),
+        }
+    };
+
+    // A response copied from another session is already counted there.
+    let mut response_keys: Vec<Option<&str>> = vec![None; usage_aggregates.len()];
+    for (key, slot) in &usage_slots {
+        if !key.starts_with("line:") {
+            response_keys[*slot] = Some(key);
+        }
+    }
+    let claimed_elsewhere = claim_responses(conn, &session_id, &response_keys)?;
+
     // Emit the deduplicated max usage once per unique response key, on the
     // first event attributed to that key. All later events of the same
     // response stay at zero so tokens are never double-counted.
-    let mut usage_applied = vec![false; usage_aggregates.len()];
+    let mut usage_applied = claimed_elsewhere;
     for (idx, ev) in events.iter_mut().enumerate() {
         let Some(slot) = event_usage_slot.get(idx).copied().flatten() else {
             continue;
@@ -345,24 +372,6 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             ev.timestamp = agg.timestamp.clone();
         }
     }
-
-    if events.is_empty() {
-        return Ok(());
-    }
-
-    // Subagent transcripts share their parent `sessionId`; give each one a
-    // distinct id so subagent telemetry never overwrites the parent session.
-    let session_id = if is_subagent {
-        match parent_session_id.as_deref() {
-            Some(sid) => format!("claude:{sid}:subagent:{file_stem}"),
-            None => format!("claude:subagent:{file_stem}"),
-        }
-    } else {
-        match parent_session_id.as_deref() {
-            Some(sid) => format!("claude:{sid}"),
-            None => format!("claude:{file_stem}"),
-        }
-    };
 
     // Attribute subagent sessions to the same project root as their parent
     // session when the transcript itself carries no `cwd`.
@@ -394,6 +403,33 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     session.events = events;
 
     persist_parsed_session(conn, session, summary)
+}
+
+/// Record this session as the owner of each response that has no owner yet.
+/// Returns, per response, whether a different session already owns it.
+fn claim_responses(
+    conn: &mut Connection,
+    session_id: &str,
+    response_keys: &[Option<&str>],
+) -> Result<Vec<bool>> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM claude_usage_owners WHERE session_id = ?1",
+        [session_id],
+    )?;
+    let mut taken = vec![false; response_keys.len()];
+    {
+        let mut claim = tx.prepare(
+            "INSERT OR IGNORE INTO claude_usage_owners (response_key, session_id) VALUES (?1, ?2)",
+        )?;
+        for (slot, key) in response_keys.iter().enumerate() {
+            if let Some(key) = key {
+                taken[slot] = claim.execute([*key, session_id])? == 0;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(taken)
 }
 
 struct ClaudeToolUse {
@@ -635,6 +671,45 @@ mod tests {
         assert_eq!(usage_out, 120);
         assert_eq!(usage_cache, 5000);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counts_a_response_copied_into_a_resumed_session_once() {
+        let dir =
+            std::env::temp_dir().join(format!("palinex_claude_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |session: &str, id: &str| {
+            format!(
+                r#"{{"type":"assistant","sessionId":"{session}","requestId":"r-{id}","timestamp":"2026-01-02T10:00:00Z","message":{{"id":"{id}","role":"assistant","model":"claude-sonnet-4","content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+            )
+        };
+        std::fs::write(dir.join("one.jsonl"), line("one", "a")).unwrap();
+        std::fs::write(
+            dir.join("two.jsonl"),
+            [line("two", "a"), line("two", "b")].join("\n"),
+        )
+        .unwrap();
+        let mut conn = memory_db();
+        let total = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT SUM(input_tokens) FROM model_usage", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        index_claude_dir(&mut conn, &dir, &mut ScanSummary::default()).unwrap();
+        assert_eq!(total(&conn), 200, "responses a and b, once each");
+        // Indexing one file again must not move or repeat its usage.
+        for name in ["one", "two"] {
+            index_claude_file(
+                &mut conn,
+                &dir.join(format!("{name}.jsonl")),
+                &mut ScanSummary::default(),
+            )
+            .unwrap();
+            assert_eq!(total(&conn), 200, "after indexing {name} again");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,6 +6,8 @@
 //! `projects` table), never the process cwd.
 
 pub mod clipboard;
+pub mod init;
+pub mod mcp;
 pub mod recall;
 
 use anyhow::{anyhow, bail, Result};
@@ -157,11 +159,56 @@ fn resolve_project_scope(conn: &Connection, explicit: Option<i64>) -> Result<Opt
     }
 }
 
+/// Manifests whose change can make recorded commands stale.
+const MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "package-lock.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "go.mod",
+    "AGENTS.md",
+    "CLAUDE.md",
+];
+
+/// Resolve the recorded project root and bring project memory up to date.
+/// The refresh is skipped while neither the indexed evidence nor a manifest
+/// has changed, for at most one hour.
+pub(crate) fn prepare_project(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Option<std::path::PathBuf>> {
+    let root = project_intel::project_root_path(conn, project_id)?;
+    let mut fingerprint =
+        crate::prepared::evidence_fingerprint(conn, project_id, "s.project_id = ?1")?;
+    fingerprint.push_str(&format!("|{}", chrono::Utc::now().timestamp() / 3600));
+    for name in MANIFESTS {
+        let modified = root
+            .as_ref()
+            .and_then(|r| std::fs::metadata(r.join(name)).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        fingerprint.push_str(&format!("|{modified}"));
+    }
+    crate::prepared::get_or_build(
+        conn,
+        &format!("memory_refresh:{project_id}"),
+        &fingerprint,
+        || project_memory::refresh_project_memory(conn, project_id, root.as_deref()).map(|_| true),
+    )
+    .ok();
+    Ok(root)
+}
+
 pub fn run_status(args: &[String]) -> Result<()> {
     let explicit = parse_project_id(args)?;
     let json_output = has_flag(args, "--json");
     let db = Database::open_default()?;
     let conn = db.conn.lock().unwrap();
+    crate::sources::apply_filter(&conn, true)?;
     let cwd = std::env::current_dir()?;
     let project_id = resolve_project_scope(&conn, explicit)?;
     let Some(project_id) = project_id else {
@@ -231,6 +278,7 @@ pub fn run_resume(args: &[String]) -> Result<()> {
 
     let db = Database::open_default()?;
     let conn = db.conn.lock().unwrap();
+    crate::sources::apply_filter(&conn, true)?;
     let cwd = std::env::current_dir()?;
     let project_id = match explicit {
         Some(id) => id,
@@ -244,9 +292,7 @@ pub fn run_resume(args: &[String]) -> Result<()> {
 
     // Freshness checks always use the recorded project root path, never the
     // process cwd (which may be a nested subdirectory or a worktree).
-    let root = project_intel::project_root_path(&conn, project_id)?;
-    // Watermark-based incremental project memory refresh (fast when unchanged).
-    let _ = project_memory::refresh_project_memory(&conn, project_id, root.as_deref());
+    let root = prepare_project(&conn, project_id)?;
 
     let query = ContextQuery {
         project_id,
@@ -293,6 +339,7 @@ pub fn run_doctor(args: &[String]) -> Result<()> {
 
     let db = Database::open_default()?;
     let conn = db.conn.lock().unwrap();
+    crate::sources::apply_filter(&conn, true)?;
     let project_id = if all {
         None
     } else {
@@ -406,6 +453,7 @@ pub fn run_recall_cli(args: &[String]) -> Result<()> {
 
     let db = Database::open_default()?;
     let conn = db.conn.lock().unwrap();
+    crate::sources::apply_filter(&conn, true)?;
     let project_id = if all {
         None
     } else if let Some(id) = explicit {
@@ -423,8 +471,7 @@ pub fn run_recall_cli(args: &[String]) -> Result<()> {
     };
 
     if let Some(pid) = project_id {
-        let root = project_intel::project_root_path(&conn, pid)?;
-        let _ = project_memory::refresh_project_memory(&conn, pid, root.as_deref());
+        prepare_project(&conn, pid)?;
     }
 
     let response = recall::run_recall(&conn, project_id, query, limit)?;

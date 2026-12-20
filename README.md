@@ -9,6 +9,8 @@ palinex status                         # Inspect canonical project intelligence 
 palinex resume --task "Fix ..." --copy # Generate a task-focused offline handoff brief and copy to clipboard
 palinex recall "MSVC linker error"     # Recover previously discovered commands, fixes, and decisions offline
 palinex doctor                         # Surface actionable diagnostics with interventions and verification steps
+palinex init                           # Show what is known about this project and how to connect your agent
+palinex mcp                            # Local MCP server: agents fetch project context themselves
 ```
 
 Palinex is a local-first engineering workbench for coding-agent history. It is a single Rust binary with an embedded HTML/CSS/JavaScript dashboard and bundled SQLite/FTS5. No Node.js, external database, or API key is required for local indexing, search, project intelligence, handoff briefs, diagnostics, or deterministic verification.
@@ -28,6 +30,24 @@ Palinex is a local-first engineering workbench for coding-agent history. It is a
 ---
 
 ## Measured Results & Reproducibility
+
+### Experiment F — Does a handoff beat a handwritten notes file?
+
+180 read-only runs: 9 "find the code that does this" tasks in 3 repositories (Rust, Python, JavaScript), 4 conditions, 5 repeats each. Every run used the same agent and model (Claude Code, `claude-haiku-5-5`) in random order. Tasks, answer keys and the handwritten notes were fixed before any handoff for them was generated, and handoffs were not edited.
+
+| Context given to the agent | Correct | Tool calls | Agent time | Input tokens | Cost per run |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| None | 43 / 45 | 7.8 | 16.0 s | 84,100 | $0.0048 |
+| Short handwritten notes | 43 / 45 | 5.7 | 12.6 s | 57,200 | $0.0039 |
+| Previous `palinex resume` | 42 / 45 | 5.1 | 13.3 s | 61,200 | $0.0044 |
+| **Current `palinex resume`** | 42 / 45 | 5.2 | 12.7 s | 56,200 | $0.0036 |
+
+- **Against no context:** 34% fewer tool calls (95% interval 22% to 45%) and 25% lower cost (15% to 34%), with similar accuracy.
+- **Against handwritten notes:** no significant difference. Palinex produced context of similar value without anyone writing it.
+- **Against the previous version:** no fewer tool calls, but 19% lower cost (5% to 31%).
+- **A miss:** on one task the handoff named a similar function in the wrong file, and 3 of 5 runs followed it. Handoffs are hints to verify.
+
+Limits: one small model, lookup tasks only, three repositories by one developer. Time excludes about one second to create a handoff.
 
 ### Experiment A — Cross-Agent Handoff Evaluation (`palinex resume`)
 
@@ -102,7 +122,7 @@ Everything needed to inspect and verify the result without spending API credits 
 - **Activity** — Workload fingerprint, bounded active-time accounting, adoption evolution, deterministic insights, and session transcript explorer (with optional `raven-1` trajectory evidence auditing).
 - **Experiments** — Commit Replay / Environments (historical Git fail-to-pass reconstruction), Executable Python Benchmarks (`python_exec`, including mutation-killing test authoring), Live Model Arena & Context A/B, and Matched Personal Leaderboard with immutable experimental identity.
 - **Search** — Offline knowledge recall (historical solutions, command recipes, and project memory) paired with local FTS5 full-text search across all indexed agent transcripts.
-- **Settings** — Source discovery, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
+- **Settings** — Source discovery, switching a coding agent off or removing its indexed data, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
 
 ---
 
@@ -122,11 +142,24 @@ palinex recall "<query>" [--project-id <id>] [--all] [--limit <n>] [--json]
                                                 # Recall historical fixes, compound command recipes, and decisions offline
 palinex doctor [--all] [--dismiss <id>] [--reactivate <id>] [--json]
                                                 # Surface actionable configuration and workflow remediation findings
+palinex init [--write]                          # Show project knowledge and agent setup; --write adds a marked block to AGENTS.md
+palinex mcp [--no-scan]                         # Local stdio MCP server (tools: palinex_context, palinex_recall)
 palinex --help                                  # Show usage, flags, and environment variables
 palinex --version                               # Print the crate version
 ```
 
 `palinex status`, `palinex resume`, `palinex recall`, and `palinex doctor` default to the canonical project containing the current working directory (including nested subdirectories and Git worktrees) and accept `--project-id <id>` to target any indexed project explicitly. `palinex doctor --all` produces a global diagnostic report instead of a single-project report.
+
+---
+
+## Connect a Coding Agent
+
+```bash
+claude mcp add palinex -- palinex mcp    # Claude Code
+codex mcp add palinex -- palinex mcp     # Codex
+```
+
+The agent can then call `palinex_context` at the start of a task and `palinex_recall` when a command fails. Answers come from the local index and cover only the project in the working directory. The text an agent receives becomes part of its conversation, so it reaches that agent's model provider. Secrets are redacted first, and general chat messages are not offered as project rules.
 
 ---
 

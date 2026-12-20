@@ -1346,6 +1346,7 @@ async fn api_list_audits(State(state): State<Arc<AppState>>, Path(id): Path<i64>
 
 #[derive(Debug, Deserialize)]
 pub struct HarnessAttributionQuery {
+    pub range: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub project_id: Option<i64>,
@@ -1356,7 +1357,8 @@ async fn api_harness_attribution(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HarnessAttributionQuery>,
 ) -> Response {
-    match run_read_only(state.db.clone(), move |conn| {
+    let kind = q.range.unwrap_or_default();
+    match crate::server::run_ranged(state.db.clone(), &kind, move |conn| {
         get_harness_attribution(
             conn,
             q.from.as_deref(),
@@ -1670,6 +1672,7 @@ mod tests {
         let resp = api_harness_attribution(
             State(state),
             Query(HarnessAttributionQuery {
+                range: None,
                 from: None,
                 to: None,
                 project_id: None,

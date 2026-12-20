@@ -32,6 +32,39 @@ function cleanBenchmarkDescription(raw) {
   return splitBenchmarkDescription(raw).description;
 }
 
+let hourlyReq = 0;
+
+// "2026-12-20 14:00" in the viewer's time zone. Sorts as text.
+function localHourKey(date) {
+  const two = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:00`;
+}
+
+// Every hour from the first to the last key. When `from` and `to` are given
+// (the rolling 24 hour window), every hour between them is included so empty
+// hours appear as zero values.
+function hourRange(keys, from, to) {
+  const out = new Set();
+  const startMs = from ? new Date(from).getTime() : NaN;
+  const endMs = to ? new Date(to).getTime() : NaN;
+  if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+    // Step in absolute time so daylight-saving changes cannot loop or skip.
+    for (let t = startMs; t <= endMs; t += 3600000) {
+      out.add(localHourKey(new Date(t)));
+    }
+  }
+  const sorted = Array.from(keys).sort();
+  if (!out.size && sorted.length < 2) return sorted;
+  if (!out.size) {
+    const end = new Date(sorted[sorted.length - 1].replace(" ", "T")).getTime();
+    for (let t = new Date(sorted[0].replace(" ", "T")).getTime(); t <= end; t += 3600000) {
+      out.add(localHourKey(new Date(t)));
+    }
+  }
+  sorted.forEach((key) => out.add(key));
+  return Array.from(out).sort();
+}
+
 function uiApiCacheUrl(endpoint, params) {
   if (!params) return endpoint;
   const query = params instanceof URLSearchParams ? params.toString() : String(params || "");
@@ -165,6 +198,7 @@ function isoDayUTC(date) {
 const DATE_RANGE_LABELS = {
   today: "Today",
   yesterday: "Yesterday",
+  "24h": "Last 24 hours",
   "7d": "Last 7 days",
   "30d": "Last 30 days",
   "90d": "Last 90 days",
@@ -202,6 +236,10 @@ function resolveDateRangeDates(kind, customFrom, customTo) {
   } else if (k === "yesterday") {
     from = shift(-1);
     to = shift(-1);
+  } else if (k === "24h") {
+    // Day-level approximation; the backend narrows this to the exact hour.
+    from = shift(-1);
+    to = today;
   } else if (k === "7d") {
     from = shift(-6);
     to = today;
@@ -290,6 +328,9 @@ function bucketMetricValue(bucket, metric) {
   if (!bucket) return 0;
   if (metric === "sessions") return Number(bucket.sessions || 0);
   if (metric === "tokens") return Number(bucket.tokens || 0);
+  if (metric === "tokens_with_cache") {
+    return Number(bucket.tokens || 0) + Number(bucket.cache_tokens || 0);
+  }
   if (metric === "cost") return Number(bucket.cost_usd || 0);
   if (metric === "tool_calls") return Number(bucket.tool_calls || 0);
   if (metric === "active_projects") return Number(bucket.active_projects || 0);
@@ -301,7 +342,9 @@ function bucketMetricValue(bucket, metric) {
 function formatEvolutionValue(value, metric, axis = false) {
   const v = Number(value || 0);
   if (metric === "cost") return formatUsd(v);
-  if (metric === "tokens") return axis ? formatCompact(v) : formatNumber(Math.round(v));
+  if (metric === "tokens" || metric === "tokens_with_cache") {
+    return axis ? formatCompact(v) : formatNumber(Math.round(v));
+  }
   if (axis) return formatCompact(v);
   return formatNumber(Math.round(v));
 }
@@ -311,6 +354,53 @@ function formatDayShort(day) {
   const d = new Date(day + "T00:00:00");
   if (Number.isNaN(d.getTime())) return day;
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+// Lucide icons (lucide-static 0.564.0, ISC license) — stroke-based and inherit
+// text color. Path data mirrors the T3 Code UI report (section 2.2); the SVG
+// sprite symbols in index.html use the same paths, so keep the two in sync.
+const ICON_PATHS = {
+  "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.34-4.34"/>',
+  "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  "check": '<path d="M20 6 9 17l-5-5"/>',
+  "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  "minus": '<path d="M5 12h14"/>',
+  "chevron-down": '<path d="m6 9 6 6 6-6"/>',
+  "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+  "chevron-left": '<path d="m15 18-6-6 6-6"/>',
+  "chevron-up": '<path d="m18 15-6-6-6 6"/>',
+  "arrow-right": '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  "arrow-left": '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  "arrow-up-right": '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
+  "external-link": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  "settings": '<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/>',
+  "trash-2": '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  "refresh-cw": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  "activity": '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
+  "bar-chart-3": '<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>',
+  "circle-alert": '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+  "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  "panel-left": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+  "menu": '<path d="M4 5h16"/><path d="M4 12h16"/><path d="M4 19h16"/>',
+  "calendar": '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>',
+  "clock": '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  "zap": '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+  "database": '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
+};
+
+// Returns an inline SVG string for the named lucide icon, or "" when unknown.
+// `cls` is appended to the base "lucide-icon" class for contextual sizing,
+// e.g. icon('check', 'icon-sm'). Usable from Alpine via x-html="icon('check')".
+function icon(name, cls = "") {
+  const paths = ICON_PATHS[name];
+  if (!paths) return "";
+  return (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide-icon ' + cls + '" aria-hidden="true">' +
+    paths +
+    "</svg>"
+  );
 }
 
 function classificationLabel(value) {
@@ -351,7 +441,7 @@ const FAMILY_LABELS = {
   gemini: "Gemini",
   openai: "OpenAI",
   deepseek: "DeepSeek",
-  open: "Open",
+  open: "Open models",
   other: "Other",
 };
 
@@ -359,7 +449,8 @@ function modelFamily(name) {
   const m = String(name || "").toLowerCase();
   if (/(claude|opus|sonnet|haiku|fable)/.test(m)) return "claude";
   if (/(gemini|hydrogen|neon)/.test(m)) return "gemini";
-  if (/(gpt|codex)/.test(m) || /(^|[^a-z0-9])(o1|o3|o4)([^a-z0-9]|$)/.test(m)) return "openai";
+  // Keep in sync with model_family() in src/analytics.rs (bare substrings).
+  if (/(gpt|codex|o1|o3|o4)/.test(m)) return "openai";
   if (m.includes("deepseek")) return "deepseek";
   if (/(minimax|qwen|llama|kimi|mistral|openrouter|space-bunny|muse|beam|auto)/.test(m)) return "open";
   return "other";
@@ -416,6 +507,7 @@ function palinexApp() {
   let detailReq = 0;
   let ravenEvalReq = 0;
   let overviewReq = 0;
+  let homeDetailReq = 0;
   let evolutionReq = 0;
   let insightsReq = 0;
   let insightDetailReq = 0;
@@ -430,10 +522,9 @@ function palinexApp() {
   let handoffCopiedTimer = null;
   let toastTimer = null;
   let hashHandler = null;
-  let themeMql = null;
-  let themeMqlHandler = null;
+  let nowTimer = null;
 
-  let initialTheme = "light";
+  let initialTheme = "dark";
   let initialCollapsed = false;
   let initialDateRange = { kind: "all", from: "", to: "" };
   let initialCompareMode = "none";
@@ -487,6 +578,7 @@ function palinexApp() {
     homeRemediation: [],
     homeRemediationLoading: false,
     homeRemediationBusy: false,
+    expandedHomeRemediation: null,
     recallResults: [],
     memoryDraftBusy: false,
     memoryMachineLocal: "",
@@ -495,6 +587,11 @@ function palinexApp() {
     homeIntelError: "",
     homeIntelProjectId: null,
     homeHandoffBusy: false,
+    homeDetailKey: "",
+    homeDetailSessions: [],
+    homeDetailSessionsLoading: false,
+    homeDetailSessionsError: "",
+    nowTick: Date.now(),
     diagnosticsReport: null,
     diagnosticsLoading: false,
     diagnosticsError: "",
@@ -512,6 +609,7 @@ function palinexApp() {
     overview: null,
     overviewLoading: false,
     overviewError: "",
+    overviewKey: "",
     dateRange: initialDateRange,
     rangePopoverOpen: false,
     customRangeOpen: false,
@@ -520,7 +618,13 @@ function palinexApp() {
     compareMode: initialCompareMode,
     usageMetric: "tokens",
     chartMode: "total",
+    chartGrouping: "family",
     usageGranularity: "auto",
+    hourlyUsage: null,
+    hourlyLoading: false,
+    hourlyError: "",
+    sourceBusy: "",
+    sourceRemoveConfirm: "",
     hiddenChartModels: {},
     modelSort: "cost",
     modelFamilyFilter: "all",
@@ -536,6 +640,11 @@ function palinexApp() {
     sidebarProjectLimit: 6,
     projectSortKey: "estimated_cost_usd",
     projectSortDir: "desc",
+    removedProjects: [],
+    removedProjectsLoading: false,
+    removeProjectTarget: null,
+    removeProjectBusy: false,
+    removeProjectError: "",
 
     sessions: [],
     sessionsLoading: false,
@@ -544,6 +653,8 @@ function palinexApp() {
     sessionOffset: 0,
     hasMore: false,
     loadedSessionsKey: null,
+    sessionText: "",
+    sessionSort: "",
     sessionFilter: {
       source: "",
       projectId: null,
@@ -594,6 +705,7 @@ function palinexApp() {
     lastSearchQuery: "",
     searchResults: [],
     searchSelectedIndex: 0,
+    searchProjectResults: [],
 
     searchPaletteOpen: false,
     paletteQuery: "",
@@ -601,6 +713,7 @@ function palinexApp() {
     paletteError: "",
     lastPaletteQuery: "",
     paletteResults: [],
+    paletteProjectResults: [],
     paletteSelectedIndex: 0,
 
     sourcePathsOpen: {},
@@ -614,7 +727,7 @@ function palinexApp() {
     evolutionLoading: false,
     evolutionError: "",
     evolutionMetric: "tokens",
-    evolutionBreakdown: "model",
+    evolutionBreakdown: "family",
     evolutionMode: "stacked",
     evolutionGranularity: "auto",
     harnessAttribution: null,
@@ -927,34 +1040,16 @@ function palinexApp() {
       hashHandler = () => this.applyRoute();
       window.addEventListener("hashchange", hashHandler);
       this.setupChartObserver();
-      if (window.matchMedia) {
-        themeMql = window.matchMedia("(prefers-color-scheme: dark)");
-        themeMqlHandler = (event) => {
-          let saved = null;
-          try {
-            saved = localStorage.getItem("palinex-theme");
-          } catch {}
-          if (saved !== "light" && saved !== "dark") {
-            const next = event.matches ? "dark" : "light";
-            this.theme = next;
-            document.documentElement.dataset.theme = next;
-            this.$nextTick(() => {
-              this.renderCharts();
-              this.renderEvolutionChart();
-            });
-          }
-        };
-        if (themeMql.addEventListener) themeMql.addEventListener("change", themeMqlHandler);
-      }
+      nowTimer = setInterval(() => {
+        this.nowTick = Date.now();
+      }, 30000);
       await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings()]);
       await this.applyRoute();
     },
 
     destroy() {
       if (hashHandler) window.removeEventListener("hashchange", hashHandler);
-      if (themeMql && themeMqlHandler && themeMql.removeEventListener) {
-        themeMql.removeEventListener("change", themeMqlHandler);
-      }
+      if (nowTimer) clearInterval(nowTimer);
       if (charts.observer) charts.observer.disconnect();
       if (charts.daily && !charts.daily.isDisposed()) charts.daily.dispose();
       if (charts.evolutionObserver) charts.evolutionObserver.disconnect();
@@ -1000,6 +1095,16 @@ function palinexApp() {
 
     headingText(value) {
       return decodeHeadingText(value);
+    },
+
+    projectMonogram(name) {
+      const words = String(name || "")
+        .trim()
+        .split(/[\s_\-./]+/)
+        .filter(Boolean);
+      if (words.length === 0) return "PX";
+      if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+      return (words[0][0] + words[1][0]).toUpperCase();
     },
 
     searchSnippetHtml(snippet) {
@@ -1066,6 +1171,9 @@ function palinexApp() {
           event.preventDefault();
           this.rangePopoverOpen = false;
           this.customRangeOpen = false;
+        } else if (this.homeDetailKey) {
+          event.preventDefault();
+          this.closeHomeDetail();
         } else if (this.envSelectedId) {
           event.preventDefault();
           this.closeEnvironmentDrawer();
@@ -1114,6 +1222,7 @@ function palinexApp() {
         activity: "Activity",
         experiments: "Experiments",
         search: "Search",
+        doctor: "Doctor",
         settings: "Settings",
       };
       return titles[this.view] || "Palinex";
@@ -1197,9 +1306,11 @@ function palinexApp() {
           await this.loadEnvironments();
         }
       } else if (this.view === "settings") {
-        if (this.settingsTab === "sources" && this.dataQuality) await this.loadDataQuality();
-        else if (this.settingsTab === "diagnostics") await this.loadDiagnostics();
-        if (this.settingsTab === "sources") this.loadOpenRouterSettings();
+        await this.loadDataQuality();
+        await this.loadRemovedProjects();
+        this.loadOpenRouterSettings();
+      } else if (this.view === "doctor") {
+        await this.loadDiagnostics();
       } else if (this.view === "search" && this.searchQuery.trim()) {
         await this.runSearch();
       }
@@ -1226,6 +1337,79 @@ function palinexApp() {
       }
     },
 
+    async loadRemovedProjects() {
+      this.removedProjectsLoading = true;
+      try {
+        const data = await fetchJson("/api/removed-projects");
+        this.removedProjects = Array.isArray(data) ? data : [];
+      } catch {
+        this.removedProjects = [];
+      } finally {
+        this.removedProjectsLoading = false;
+      }
+    },
+
+    askRemoveProject() {
+      const project = this.selectedProject() || (this.selectedProjectIntel() ? { id: this.selectedProjectId, name: this.selectedProjectIntel().name, root_path: this.selectedProjectIntel().path } : null);
+      if (!project?.id) return;
+      this.removeProjectError = "";
+      this.removeProjectTarget = project;
+    },
+
+    cancelRemoveProject() {
+      if (this.removeProjectBusy) return;
+      this.removeProjectTarget = null;
+      this.removeProjectError = "";
+    },
+
+    async confirmRemoveProject() {
+      const target = this.removeProjectTarget;
+      if (!target?.id || this.removeProjectBusy) return;
+      this.removeProjectBusy = true;
+      this.removeProjectError = "";
+      try {
+        const result = await fetchJson("/api/projects/" + target.id + "/remove", { method: "POST" });
+        clearUiApiCache();
+        this.removeProjectTarget = null;
+        await this.loadProjects();
+        await this.loadRemovedProjects();
+        this.selectedProjectId = null;
+        this.setToast(
+          `Removed ${result?.name || target.name} from the index (${result?.sessions_removed || 0} sessions). Files on disk were not touched.`
+        );
+        this.navigate("#/projects");
+      } catch (err) {
+        this.removeProjectError = "Could not remove project: " + err.message;
+      } finally {
+        this.removeProjectBusy = false;
+      }
+    },
+
+    async restoreRemovedProject(item) {
+      if (!item?.root_key) return;
+      try {
+        await fetchJson("/api/removed-projects/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ root_key: item.root_key }),
+        });
+        clearUiApiCache();
+        await Promise.all([this.loadRemovedProjects(), this.loadProjects()]);
+        this.setToast(`Restored ${item.name}. Run Rescan to index its sessions again.`);
+      } catch (err) {
+        this.setToast("Could not restore project: " + err.message, true);
+      }
+    },
+
+    toggleHomeRemediation(rec) {
+      const id = rec?.recommendation_id || null;
+      this.expandedHomeRemediation = this.expandedHomeRemediation === id ? null : id;
+    },
+
+    isHomeRemediationExpanded(rec) {
+      return !!rec?.recommendation_id && this.expandedHomeRemediation === rec.recommendation_id;
+    },
+
     async loadOverview() {
       const token = ++overviewReq;
       this.overviewLoading = true;
@@ -1239,6 +1423,11 @@ function palinexApp() {
         const data = await this.cachedApiJson("/api/overview", params);
         if (token !== overviewReq) return;
         this.overview = data;
+        this.overviewKey = params.toString();
+        if (this.usageGranularity === "hourly") this.loadHourlyUsage();
+        if (this.homeDetailKey && this.homeDetailNeedsSessions(this.homeDetailKey)) {
+          this.loadHomeDetailSessions();
+        }
         this.registerModelNames((data.top_models || []).map((m) => m.model));
         await this.$nextTick(() => {
           this.setupChartObserver();
@@ -1252,6 +1441,15 @@ function palinexApp() {
       }
     },
 
+    // The params the loaded overview was fetched with. Home re-renders from
+    // this state, so navigating back with a different range must reload it,
+    // not redraw old numbers under the new label.
+    currentOverviewParams() {
+      const params = dateRangeParamsFromState(this.dateRange);
+      if (this.compareMode && this.compareMode !== "none") params.set("compare", this.compareMode);
+      return params;
+    },
+
     dateRangeResolved() {
       return resolveDateRangeDates(this.dateRange.kind, this.dateRange.from, this.dateRange.to);
     },
@@ -1263,6 +1461,7 @@ function palinexApp() {
 
     dateRangeDatesLabel() {
       const resolved = this.dateRangeResolved();
+      if (resolved.kind === "24h") return "Rolling last 24 hours · exact timestamps";
       if (resolved.kind === "all") return "All recorded dates · UTC calendar days";
       if (!resolved.from && !resolved.to) return "Custom range · UTC calendar days";
       if (resolved.from && resolved.to) return `${resolved.from} → ${resolved.to} · UTC calendar days`;
@@ -1283,7 +1482,7 @@ function palinexApp() {
     viewUsesDateRange() {
       if (this.view === "home") return true;
       if (this.view === "activity") {
-        return ["timeline", "workload", "insights"].includes(this.activityTab);
+        return ["timeline", "workload", "attribution", "insights"].includes(this.activityTab);
       }
       return false;
     },
@@ -1320,6 +1519,7 @@ function palinexApp() {
       } else if (this.view === "activity") {
         if (this.activityTab === "workload") this.loadWorkloadView();
         else if (this.activityTab === "timeline") this.loadEvolution();
+        else if (this.activityTab === "attribution") this.loadHarnessAttribution();
         else if (this.activityTab === "insights") {
           if (this.insightsSection === "opportunities") this.loadOpportunities();
           else this.loadInsights();
@@ -1398,7 +1598,7 @@ function palinexApp() {
       const scope =
         "Scope: " +
         period +
-        " · sessions started in period · tokens/cost = recorded usage in period · models, projects and tools scoped to period" +
+        " · sessions, tool calls, corrections and errors = sessions started in period · tokens/cost = recorded usage in period · models, projects and tools = period" +
         compare;
       return this.overviewLoading && this.overview ? scope + " · updating…" : scope;
     },
@@ -1417,6 +1617,30 @@ function palinexApp() {
       return labels[value] || value || "";
     },
 
+    onSessionTextOrSort() {
+      this.sessionOffset = 0;
+      this.loadSessions(true);
+    },
+
+    canOpenEvidence(ref) {
+      return /^(event:\d+|session:.+|E\d+)$/.test(String(ref || ""));
+    },
+
+    // Open the session behind an evidence reference.
+    async openEvidence(ref) {
+      const text = String(ref || "");
+      try {
+        let id = text.startsWith("session:") ? text.slice(8) : "";
+        if (!id) {
+          const event = text.replace(/^(event:|E)/, "");
+          id = (await fetchJson("/api/events/" + encodeURIComponent(event) + "/session")).session_id;
+        }
+        this.navigate("#/sessions/" + encodeURIComponent(id));
+      } catch (err) {
+        this.setToast("Could not open this evidence: " + err.message, true);
+      }
+    },
+
     async loadSessions(resetScroll = false) {
       const token = ++sessionsReq;
       this.sessionsLoading = true;
@@ -1427,6 +1651,8 @@ function palinexApp() {
       if (this.sessionFilter.quality) params.set("quality", this.sessionFilter.quality);
       if (this.sessionFilter.from) params.set("from", this.sessionFilter.from);
       if (this.sessionFilter.to) params.set("to", this.sessionFilter.to);
+      if (this.sessionText.trim()) params.set("q", this.sessionText.trim());
+      if (this.sessionSort) params.set("sort", this.sessionSort);
       try {
         const res = await fetch("/api/sessions?" + params.toString());
         if (!res.ok) {
@@ -2190,17 +2416,21 @@ function palinexApp() {
         }
       } else if (seg0 === "search") {
         view = "search";
+      } else if (seg0 === "doctor") {
+        view = "doctor";
       } else if (seg0 === "settings") {
         view = "settings";
         const tabParam = params.get("tab");
-        settingsTab = tabParam === "diagnostics" ? "diagnostics" : "sources";
+        // Old links to the Diagnostics tab now open the Doctor page.
+        if (tabParam === "diagnostics") view = "doctor";
+        settingsTab = "sources";
       } else if (seg0 === "sources") {
         view = "settings";
         settingsTab = "sources";
       }
 
       const usesDateRange =
-        view === "home" || (view === "activity" && ["timeline", "workload", "insights"].includes(activityTab));
+        view === "home" || (view === "activity" && ["timeline", "workload", "attribution", "insights"].includes(activityTab));
       // URL date range takes precedence for analytical views; otherwise keep the persisted selection.
       if (usesDateRange && (params.get("range") || params.get("from") || params.get("to"))) {
         const kind = normalizeDateRangeKind(params.get("range") || "custom");
@@ -2263,13 +2493,13 @@ function palinexApp() {
       if (view === "home") {
         this.updateUrlWithDateRange();
         if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
-        if (!this.overview && !this.overviewLoading) {
-          await this.loadOverview();
-        } else {
+        if (this.overview && !this.overviewLoading && this.overviewKey === this.currentOverviewParams().toString()) {
           await this.$nextTick(() => {
             this.setupChartObserver();
             this.renderCharts();
           });
+        } else {
+          await this.loadOverview();
         }
         await this.loadHomeData();
         await this.$nextTick(() => {
@@ -2420,19 +2650,18 @@ function palinexApp() {
           if (this.envSelectedId) await this.openEnvironmentDetail(this.envSelectedId);
         }
       } else if (view === "settings") {
-        if (settingsTab === "sources") {
-          await this.loadDataQuality();
-          if (!this.semanticStatus && !this.semanticLoading) {
-            await this.loadSemanticStatus();
-          }
-          if (!this.openrouterSettings && !this.openrouterLoading) {
-            this.loadOpenRouterSettings();
-          }
-        } else {
-          const projectParam = params.get("project_id");
-          this.diagnosticsProjectId = projectParam && /^\d+$/.test(projectParam) ? projectParam : "";
-          await this.loadDiagnostics(this.diagnosticsProjectId);
+        await this.loadDataQuality();
+        await this.loadRemovedProjects();
+        if (!this.semanticStatus && !this.semanticLoading) {
+          await this.loadSemanticStatus();
         }
+        if (!this.openrouterSettings && !this.openrouterLoading) {
+          this.loadOpenRouterSettings();
+        }
+      } else if (view === "doctor") {
+        const projectParam = params.get("project_id");
+        this.diagnosticsProjectId = projectParam && /^\d+$/.test(projectParam) ? projectParam : "";
+        await this.loadDiagnostics(this.diagnosticsProjectId);
       } else if (view === "search") {
         const q = params.get("q") || "";
         this.searchQuery = q;
@@ -2566,9 +2795,7 @@ function palinexApp() {
         this.projectHandoff = null;
       }
       const task = String(this.handoffTask || "").trim();
-      const endpoint = task
-        ? "/api/projects/" + id + "/context-handoff"
-        : "/api/projects/" + id + "/handoff";
+      const endpoint = "/api/projects/" + id + "/context-handoff";
       const payload = { budget: budget || "standard" };
       if (task) payload.task = task;
       try {
@@ -2712,6 +2939,362 @@ function palinexApp() {
     projectActivityMs(project) {
       const parsed = parseDate(this.projectLastActive(project));
       return parsed ? parsed.getTime() : 0;
+    },
+
+    // Home summary tiles, accounting items and table rows open a detail drawer.
+    // Each drawer explains one number from the overview and links to the page
+    // where the underlying records live.
+    openHomeDetail(key) {
+      this.homeDetailKey = key;
+      this.homeDetailSessions = [];
+      this.homeDetailSessionsError = "";
+      this.homeDetailSessionsLoading = false;
+      if (this.homeDetailNeedsSessions(key)) this.loadHomeDetailSessions();
+    },
+
+    closeHomeDetail() {
+      homeDetailReq++;
+      this.homeDetailKey = "";
+      this.homeDetailSessions = [];
+      this.homeDetailSessionsLoading = false;
+      this.homeDetailSessionsError = "";
+    },
+
+    homeDetailNeedsSessions(key) {
+      return ["sessions", "corrections", "tool-errors", "zero-token"].includes(String(key || ""));
+    },
+
+    async loadHomeDetailSessions() {
+      const key = this.homeDetailKey;
+      if (!this.homeDetailNeedsSessions(key)) return;
+      const token = ++homeDetailReq;
+      this.homeDetailSessionsLoading = true;
+      this.homeDetailSessionsError = "";
+      const params = new URLSearchParams({ limit: "10", offset: "0" });
+      if (this.overview?.range_from) params.set("from", this.overview.range_from);
+      if (this.overview?.range_to) params.set("to", this.overview.range_to);
+      if (key === "zero-token") params.set("quality", "zero_tokens");
+      if (key === "corrections") params.set("sort", "corrections");
+      if (key === "tool-errors") params.set("sort", "errors");
+      try {
+        const data = await fetchJson("/api/sessions?" + params.toString());
+        if (token !== homeDetailReq || key !== this.homeDetailKey) return;
+        this.homeDetailSessions = Array.isArray(data) ? data : [];
+      } catch (err) {
+        if (token !== homeDetailReq) return;
+        this.homeDetailSessions = [];
+        this.homeDetailSessionsError = "Could not load sessions: " + err.message;
+      } finally {
+        if (token === homeDetailReq) this.homeDetailSessionsLoading = false;
+      }
+    },
+
+    homeDetailTitle() {
+      const key = String(this.homeDetailKey || "");
+      if (key.startsWith("model:")) return key.slice(6);
+      if (key.startsWith("tool:")) return key.slice(5);
+      const titles = {
+        sessions: "Sessions in scope",
+        projects: "Projects in scope",
+        tokens: "Tokens (in + out)",
+        cost: "Est. API-equiv cost",
+        "tool-calls": "Tool calls",
+        corrections: "Correction signals",
+        "tool-errors": "Tool errors",
+        "input-tokens": "Input tokens",
+        "output-tokens": "Output tokens",
+        "cache-reads": "Cache reads",
+        "cache-writes": "Cache writes",
+        "token-sessions": "Sessions with recorded tokens",
+        pricing: "Pricing model",
+        "unknown-models": "Unknown-model tokens",
+        "zero-token": "Zero-token sessions",
+      };
+      return titles[key] || "Home detail";
+    },
+
+    homeDetailEyebrow() {
+      const key = String(this.homeDetailKey || "");
+      if (key.startsWith("model:")) return "Model";
+      if (key.startsWith("tool:")) return "Tool";
+      if (
+        [
+          "input-tokens",
+          "output-tokens",
+          "cache-reads",
+          "cache-writes",
+          "token-sessions",
+          "pricing",
+          "unknown-models",
+          "zero-token",
+        ].includes(key)
+      ) {
+        return "Usage accounting";
+      }
+      if (["tool-calls", "corrections", "tool-errors"].includes(key)) return "Activity signals";
+      return "Home";
+    },
+
+    homeDetailScope() {
+      const resolved = this.dateRangeResolved();
+      const period =
+        resolved.kind === "all"
+          ? "All time"
+          : `${this.dateRangeLabel()} (${resolved.from || "…"} → ${resolved.to || "…"} UTC)`;
+      const compare = this.compareMode && this.compareMode !== "none" ? " · comparison enabled" : "";
+      return "Scope: " + period + compare;
+    },
+
+    homeDetailBillableTokens() {
+      const o = this.overview;
+      if (!o) return 0;
+      return (
+        Number(o.total_input_tokens || 0) +
+        Number(o.total_output_tokens || 0) +
+        Number(o.total_cache_read_tokens || 0) +
+        Number(o.total_cache_write_tokens || 0)
+      );
+    },
+
+    homeDetailModelRows(metric) {
+      const models = (this.overview?.top_models || []).slice();
+      const value = (m) => {
+        if (metric === "cost") return Number(m.estimated_cost_usd || 0);
+        if (metric === "input_tokens") return Number(m.input_tokens || 0);
+        if (metric === "output_tokens") return Number(m.output_tokens || 0);
+        if (metric === "cache_read_tokens") return Number(m.cache_read_tokens || 0);
+        if (metric === "cache_write_tokens") return Number(m.cache_write_tokens || 0);
+        if (metric === "cache_tokens") {
+          return Number(m.cache_read_tokens || 0) + Number(m.cache_write_tokens || 0);
+        }
+        if (metric === "sessions") return Number(m.sessions || 0);
+        if (metric === "turns") return Number(m.turns || 0);
+        return Number(m.input_tokens || 0) + Number(m.output_tokens || 0);
+      };
+      const total = models.reduce((sum, m) => sum + value(m), 0);
+      const max = models.reduce((top, m) => Math.max(top, value(m)), 0);
+      return models
+        .map((m) => {
+          const v = value(m);
+          return {
+            ...m,
+            detailValue: v,
+            share: total > 0 ? (v / total) * 100 : 0,
+            barPct: max > 0 ? Math.max(2, Math.round((v / max) * 100)) : 0,
+          };
+        })
+        .sort((a, b) => b.detailValue - a.detailValue || String(a.model).localeCompare(String(b.model)));
+    },
+
+    homeDetailProjectRows(metric) {
+      const projects = (this.overview?.top_projects || []).slice();
+      const value = (p) => {
+        if (metric === "sessions") return Number(p.sessions || 0);
+        if (metric === "cost") return Number(p.estimated_cost_usd || 0);
+        if (metric === "corrections") return Number(p.corrections || 0);
+        if (metric === "errors") return Number(p.errors || 0);
+        return Number(p.total_tokens || 0);
+      };
+      const max = projects.reduce((top, p) => Math.max(top, value(p)), 0);
+      return projects
+        .map((p) => {
+          const v = value(p);
+          return {
+            ...p,
+            detailValue: v,
+            barPct: max > 0 ? Math.max(2, Math.round((v / max) * 100)) : 0,
+          };
+        })
+        .sort((a, b) => b.detailValue - a.detailValue || String(a.name).localeCompare(String(b.name)));
+    },
+
+    homeDetailToolRows(sortBy = "calls") {
+      const tools = (this.overview?.top_tools || []).slice();
+      const value = sortBy === "errors" ? (t) => Number(t.errors || 0) : (t) => Number(t.calls || 0);
+      const max = tools.reduce((top, t) => Math.max(top, value(t)), 0);
+      return tools
+        .map((t) => {
+          const calls = Number(t.calls || 0);
+          const errors = Number(t.errors || 0);
+          return {
+            ...t,
+            detailValue: value(t),
+            errorRate: calls > 0 ? (errors / calls) * 100 : 0,
+            barPct: max > 0 ? Math.max(2, Math.round((value(t) / max) * 100)) : 0,
+          };
+        })
+        .sort(
+          (a, b) =>
+            b.detailValue - a.detailValue ||
+            b.calls - a.calls ||
+            String(a.tool_name).localeCompare(String(b.tool_name))
+        );
+    },
+
+    homeDetailUnpricedModels() {
+      return (this.overview?.top_models || [])
+        .filter(
+          (m) =>
+            m.pricing_status === "includes_unknown_model" ||
+            /unknown/i.test(String(m.model || ""))
+        )
+        .map((m) => ({
+          ...m,
+          billable:
+            Number(m.input_tokens || 0) +
+            Number(m.output_tokens || 0) +
+            Number(m.cache_read_tokens || 0) +
+            Number(m.cache_write_tokens || 0),
+        }))
+        .sort((a, b) => b.billable - a.billable || String(a.model).localeCompare(String(b.model)));
+    },
+
+    homeDetailTool() {
+      const key = String(this.homeDetailKey || "");
+      if (!key.startsWith("tool:")) return null;
+      const name = key.slice(5);
+      const tool = (this.overview?.top_tools || []).find((t) => t.tool_name === name);
+      if (!tool) return null;
+      const calls = Number(tool.calls || 0);
+      const errors = Number(tool.errors || 0);
+      const totalCalls = (this.overview?.top_tools || []).reduce(
+        (sum, t) => sum + Number(t.calls || 0),
+        0
+      );
+      return {
+        ...tool,
+        errorRate: calls > 0 ? (errors / calls) * 100 : 0,
+        shareOfTopActions: totalCalls > 0 ? (calls / totalCalls) * 100 : 0,
+      };
+    },
+
+    homeDetailModel() {
+      const key = String(this.homeDetailKey || "");
+      if (!key.startsWith("model:")) return null;
+      const name = key.slice(6);
+      const model = (this.overview?.top_models || []).find((m) => m.model === name);
+      if (!model) return null;
+      const tokenTotal = (this.overview?.top_models || []).reduce(
+        (sum, m) => sum + Number(m.input_tokens || 0) + Number(m.output_tokens || 0),
+        0
+      );
+      const tokens = Number(model.input_tokens || 0) + Number(model.output_tokens || 0);
+      return {
+        ...model,
+        tokens,
+        cacheTokens: Number(model.cache_read_tokens || 0) + Number(model.cache_write_tokens || 0),
+        tokenShare: tokenTotal > 0 ? (tokens / tokenTotal) * 100 : 0,
+        costShare:
+          Number(this.overview?.estimated_cost_usd || 0) > 0
+            ? (Number(model.estimated_cost_usd || 0) / Number(this.overview.estimated_cost_usd)) * 100
+            : 0,
+      };
+    },
+
+    homeDetailTokenAccounting() {
+      const map = {
+        "input-tokens": {
+          label: "Input tokens",
+          field: "total_input_tokens",
+          metric: "input_tokens",
+          note: "Recorded input tokens from model usage rows for the selected period.",
+        },
+        "output-tokens": {
+          label: "Output tokens",
+          field: "total_output_tokens",
+          metric: "output_tokens",
+          note: "Recorded output tokens from model usage rows for the selected period.",
+        },
+        "cache-reads": {
+          label: "Cache reads",
+          field: "total_cache_read_tokens",
+          metric: "cache_read_tokens",
+          note: "Prompt-cache reads, recorded separately from input and output tokens and priced at the cache-read rate.",
+        },
+        "cache-writes": {
+          label: "Cache writes",
+          field: "total_cache_write_tokens",
+          metric: "cache_write_tokens",
+          note: "Prompt-cache writes, recorded separately from input and output tokens and priced at the cache-write rate.",
+        },
+      };
+      const cfg = map[this.homeDetailKey];
+      if (!cfg) return null;
+      return {
+        ...cfg,
+        total: Number(this.overview?.[cfg.field] || 0),
+        billable: this.homeDetailBillableTokens(),
+        rows: this.homeDetailModelRows(cfg.metric),
+      };
+    },
+
+    homeDetailPct(part, total) {
+      const t = Number(total || 0);
+      if (!t) return "0%";
+      return ((Number(part || 0) / t) * 100).toFixed(1) + "%";
+    },
+
+    homeDetailShareWidth(part, total) {
+      const t = Number(total || 0);
+      if (!t) return "0%";
+      return Math.max(0, Math.min(100, (Number(part || 0) / t) * 100)).toFixed(1) + "%";
+    },
+
+    homeDetailAvg(total, sessions) {
+      const n = Number(sessions || 0);
+      if (!n) return 0;
+      return Number(total || 0) / n;
+    },
+
+    openSessionsFromHome(opts = {}) {
+      const from = opts.from !== undefined ? opts.from : this.overview?.range_from || "";
+      const to = opts.to !== undefined ? opts.to : this.overview?.range_to || "";
+      const quality = opts.quality || "";
+      this.closeHomeDetail();
+      this.navigate(
+        this.sessionsHash({
+          id: null,
+          source: "",
+          projectId: null,
+          quality,
+          from,
+          to,
+          offset: 0,
+        })
+      );
+    },
+
+    openActivityFromHome(tab) {
+      this.closeHomeDetail();
+      const params = dateRangeParamsFromState(this.dateRange);
+      if (tab && tab !== "timeline") params.set("tab", tab);
+      this.navigate("#/activity?" + params.toString());
+    },
+
+    openSettingsFromHome() {
+      this.closeHomeDetail();
+      this.navigate("#/settings");
+    },
+
+    openDoctorFromHome() {
+      this.closeHomeDetail();
+      this.navigate("#/doctor");
+    },
+
+    openProjectsFromHome() {
+      this.closeHomeDetail();
+      this.navigate("#/projects");
+    },
+
+    openProjectFromHome(id) {
+      this.closeHomeDetail();
+      this.openProjectDetail(id);
+    },
+
+    jumpFromHomeToSession(id) {
+      if (!id) return;
+      this.closeHomeDetail();
+      this.jumpToSession(id);
     },
 
     homeProject() {
@@ -2907,18 +3490,18 @@ function palinexApp() {
 
     inspectDiagnostic(diag) {
       this.selectedDiagnosticId = this.diagnosticKey(diag);
-      this.navigate("#/settings?tab=diagnostics");
+      this.navigate("#/doctor");
     },
 
     openDiagnosticsTab() {
-      this.navigate("#/settings?tab=diagnostics");
+      this.navigate("#/doctor");
     },
 
     setDiagnosticsProjectFilter() {
       const params = new URLSearchParams();
-      params.set("tab", "diagnostics");
       if (this.diagnosticsProjectId) params.set("project_id", String(this.diagnosticsProjectId));
-      this.navigate("#/settings?" + params.toString());
+      const q = params.toString();
+      this.navigate("#/doctor" + (q ? "?" + q : ""));
     },
 
     displayModel(model) {
@@ -3173,10 +3756,15 @@ function palinexApp() {
 
     setSettingsTab(tab) {
       if (!["sources", "diagnostics"].includes(tab)) return;
-      this.settingsTab = tab;
+      this.settingsTab = "sources";
       this.closeMobileSidebar();
-      if (tab === "sources") this.loadOpenRouterSettings();
-      this.navigate(tab === "diagnostics" ? "#/settings?tab=diagnostics" : "#/settings");
+      if (tab === "diagnostics") {
+        this.navigate("#/doctor");
+        return;
+      }
+      this.loadOpenRouterSettings();
+      this.loadRemovedProjects();
+      this.navigate("#/settings");
     },
 
     selectSession(id) {
@@ -3384,19 +3972,21 @@ function palinexApp() {
       let grand = 0;
       for (const m of models) {
         const family = m.model_family || modelFamily(m.model);
-        const tokens = Number(m.input_tokens || 0) + Number(m.output_tokens || 0);
-        totals.set(family, (totals.get(family) || 0) + tokens);
-        grand += tokens;
+        const value =
+          this.modelSort === "cost"
+            ? Number(m.estimated_cost_usd || 0)
+            : Number(m.input_tokens || 0) + Number(m.output_tokens || 0);
+        totals.set(family, (totals.get(family) || 0) + value);
+        grand += value;
       }
       if (grand <= 0) return [];
       return Array.from(totals.entries())
-        .filter(([, tokens]) => tokens > 0)
+        .filter(([, value]) => value > 0)
         .sort((a, b) => b[1] - a[1])
-        .map(([family, tokens]) => ({
+        .map(([family, value]) => ({
           family,
           label: familyLabel(family),
-          tokens,
-          share: (tokens / grand) * 100,
+          share: (value / grand) * 100,
           color: familyColor(family),
         }));
     },
@@ -3440,8 +4030,9 @@ function palinexApp() {
     dailyTotals() {
       const map = new Map();
       for (const row of this.dailyUsageRows()) {
-        const prev = map.get(row.day) || { day: row.day, tokens: 0, cost_usd: 0 };
+        const prev = map.get(row.day) || { day: row.day, tokens: 0, cache_tokens: 0, cost_usd: 0 };
         prev.tokens += Number(row.tokens || 0);
+        prev.cache_tokens += Number(row.cache_tokens || 0);
         prev.cost_usd += Number(row.cost_usd || 0);
         map.set(row.day, prev);
       }
@@ -3464,24 +4055,40 @@ function palinexApp() {
       return vars.map((name, idx) => cssVar(name) || fallback[idx]);
     },
 
+    // Value of the selected metric for one usage row.
+    usageMetricValue(row) {
+      if (this.usageMetric === "cost") return Number(row.cost_usd || 0);
+      if (this.usageMetric === "tokens_with_cache") {
+        return Number(row.tokens || 0) + Number(row.cache_tokens || 0);
+      }
+      return Number(row.tokens || 0);
+    },
+
     chartModelNames() {
-      const rows = this.dailyUsageRows();
+      // Derive the legend from the same rows being charted (hourly rows come
+      // from a different table than daily rows), so no series is silently
+      // dropped or misbucketed in any granularity mode.
+      const rows = this.chartUsageRows(this.usageGranularity);
+      const familyMode = this.chartGrouping === "family";
       const totals = new Map();
-      const metric = this.usageMetric;
       for (const row of rows) {
-        const value = metric === "tokens" ? Number(row.tokens || 0) : Number(row.cost_usd || 0);
-        totals.set(row.model, (totals.get(row.model) || 0) + value);
+        const key = this.chartSeriesKey(row);
+        totals.set(key, (totals.get(key) || 0) + this.usageMetricValue(row));
       }
       const sorted = Array.from(totals.entries()).sort((a, b) => b[1] - a[1]).map(([name]) => name);
-      if (sorted.length <= 10) return sorted;
-      return [...sorted.slice(0, 10), "Other"];
+      // Families are few (~6); never truncate them. Individual models keep a
+      // top-N cap so the legend stays readable.
+      if (familyMode) return sorted;
+      if (sorted.length <= 15) return sorted;
+      return [...sorted.slice(0, 15), "Other"];
     },
 
     chartLegend() {
       const names = this.chartModelNames();
       return names.map((name) => ({
         name,
-        color: this.modelColor(name),
+        label: this.chartSeriesLabel(name),
+        color: this.chartSeriesColor(name),
       }));
     },
 
@@ -3513,24 +4120,115 @@ function palinexApp() {
       this.$nextTick(() => this.renderCharts());
     },
 
+    setChartGrouping(grouping) {
+      if (grouping !== "family" && grouping !== "model") return;
+      if (this.chartGrouping === grouping) return;
+      this.chartGrouping = grouping;
+      this.hiddenChartModels = {};
+      this.$nextTick(() => this.renderCharts());
+    },
+
+    // Series key for a usage row: the model family when grouping by family,
+    // otherwise the raw model name. Families keep every provider visible
+    // regardless of which metric is selected.
+    chartSeriesKey(row) {
+      if (this.chartGrouping === "family") return modelFamily(row.model);
+      return row.model;
+    },
+
+    chartSeriesLabel(key) {
+      if (this.chartGrouping === "family") return familyLabel(key);
+      return key;
+    },
+
+    chartSeriesColor(key) {
+      if (this.chartGrouping === "family") return familyColor(key);
+      return this.modelColor(key);
+    },
+
     setUsageMetric(metric) {
-      if (metric !== "tokens" && metric !== "cost") return;
+      if (!["tokens", "tokens_with_cache", "cost"].includes(metric)) return;
       if (this.usageMetric === metric) return;
       this.usageMetric = metric;
       this.$nextTick(() => this.renderCharts());
     },
 
     setUsageGranularity(granularity) {
-      if (!["auto", "daily", "weekly", "monthly"].includes(granularity)) return;
+      if (!["auto", "hourly", "daily", "weekly", "monthly"].includes(granularity)) return;
       if (this.usageGranularity === granularity) return;
       this.usageGranularity = granularity;
+      if (granularity === "hourly") this.loadHourlyUsage();
       this.$nextTick(() => this.renderCharts());
     },
 
-    resolvedUsageGranularity(daysCount) {
+    async loadHourlyUsage() {
+      const token = ++hourlyReq;
+      this.hourlyLoading = true;
+      this.hourlyError = "";
+      try {
+        const params = dateRangeParamsFromState(this.dateRange);
+        const data = await this.cachedApiJson("/api/usage/hourly", params);
+        if (token !== hourlyReq) return;
+        this.hourlyUsage = data;
+        this.$nextTick(() => this.renderCharts());
+      } catch (err) {
+        if (token !== hourlyReq) return;
+        this.hourlyUsage = null;
+        this.hourlyError = "Could not load hourly usage: " + err.message;
+      } finally {
+        if (token === hourlyReq) this.hourlyLoading = false;
+      }
+    },
+
+    // Rows for the chart. Hours are converted to the viewer's time zone, and
+    // hours without usage are filled in so gaps look like gaps.
+    chartUsageRows(granularity) {
+      if (granularity !== "hourly") return this.dailyUsageRows();
+      return (this.hourlyUsage?.rows || []).map((row) => ({
+        ...row,
+        day: localHourKey(new Date(row.hour)),
+      }));
+    },
+
+    // A count next to the number of sessions it came from is a share, not a
+    // comparison with a baseline.
+    insightBaselineText(finding) {
+      const base = finding.baseline_value;
+      if (base === null || base === undefined) return "No baseline";
+      if (Number(base) === Number(finding.eligible_population)) {
+        return "out of " + formatNumber(base);
+      }
+      return this.formatInsightMetric(base, finding);
+    },
+
+    hourlyNote() {
+      if (this.usageGranularity !== "hourly") return "";
+      if (this.hourlyError) return this.hourlyError;
+      if (this.hourlyLoading && !this.hourlyUsage) return "Loading hourly usage…";
+      if (!this.hourlyUsage) return "";
+      const notes = [`Hours are in your local time (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`];
+      if (this.hourlyUsage.shortened_to) {
+        notes.push(`Showing the latest 31 days, from ${this.hourlyUsage.shortened_to}.`);
+      }
+      if (this.hourlyUsage.untimed_tokens > 0) {
+        notes.push(`${formatCompact(this.hourlyUsage.untimed_tokens)} tokens have no recorded time and are not shown.`);
+      }
+      return notes.join(" ");
+    },
+
+    resolvedUsageGranularity(days) {
       if (this.usageGranularity !== "auto") return this.usageGranularity;
-      if (daysCount <= 45) return "daily";
-      if (daysCount <= 200) return "weekly";
+      // Use the calendar span (last - first + 1), not the count of days that
+      // have data, so sparse ranges still get sensible buckets. Thresholds
+      // match the backend in evolution.rs: <=45 daily, <=180 weekly, else monthly.
+      if (!Array.isArray(days) || days.length === 0) return "daily";
+      if (days.length === 1) return "daily";
+      const first = new Date(days[0] + "T00:00:00Z");
+      const last = new Date(days[days.length - 1] + "T00:00:00Z");
+      if (Number.isNaN(first.getTime()) || Number.isNaN(last.getTime())) return "daily";
+      const spanDays = Math.round((last - first) / 86400000) + 1;
+      if (spanDays <= 45) return "daily";
+      if (spanDays <= 180) return "weekly";
       return "monthly";
     },
 
@@ -3547,8 +4245,15 @@ function palinexApp() {
     },
 
     formatUsageBucketLabel(key, granularity) {
-      if (granularity === "monthly") return key;
-      if (granularity === "weekly") return "Wk " + formatDayShort(key);
+      if (granularity === "monthly") {
+        // key is "YYYY-MM"; render as "Jun 2026".
+        const [y, m] = String(key).split("-");
+        const d = new Date(Date.UTC(Number(y), Number(m) - 1, 1));
+        if (Number.isNaN(d.getTime())) return key;
+        return d.toLocaleDateString(undefined, { month: "short", year: "numeric", timeZone: "UTC" });
+      }
+      if (granularity === "weekly") return "Week of " + formatDayShort(key);
+      if (granularity === "hourly") return formatDayShort(key.slice(0, 10)) + " " + key.slice(11);
       return formatDayShort(key);
     },
 
@@ -3576,8 +4281,12 @@ function palinexApp() {
       if (!this.overview || typeof echarts === "undefined") return;
       const el = document.getElementById("chart-daily");
       if (!el || el.clientWidth === 0) return;
-      const rows = this.dailyUsageRows();
-      if (rows.length === 0) return;
+      const hourly = this.usageGranularity === "hourly";
+      const rows = this.chartUsageRows(this.usageGranularity);
+      if (rows.length === 0) {
+        if (hourly && charts.daily && !charts.daily.isDisposed()) charts.daily.clear();
+        return;
+      }
 
       if (!charts.daily || charts.daily.isDisposed() || charts.daily.getDom() !== el) {
         if (charts.daily && !charts.daily.isDisposed()) charts.daily.dispose();
@@ -3585,13 +4294,12 @@ function palinexApp() {
       }
 
       const rawDays = Array.from(new Set(rows.map((r) => r.day))).sort();
-      const granularity = this.resolvedUsageGranularity(rawDays.length);
+      const granularity = this.resolvedUsageGranularity(rawDays);
       const legend = this.chartLegend();
       const palette = this.chartPalette();
       const metric = this.usageMetric;
       const primaryColor = cssVar("--chart-primary") || palette[0];
-      const metricValue = (row) =>
-        metric === "tokens" ? Number(row.tokens || 0) : Number(row.cost_usd || 0);
+      const metricValue = (row) => this.usageMetricValue(row);
 
       const allNames = legend.map((item) => item.name);
       const topSet = new Set(allNames.filter((name) => name !== "Other"));
@@ -3601,15 +4309,20 @@ function palinexApp() {
       for (const row of rows) {
         const bucket = this.usageBucketKey(row.day, granularity);
         bucketSet.add(bucket);
-        const modelKey = topSet.has(row.model) ? row.model : hasOther ? "Other" : null;
+        const seriesKey = this.chartSeriesKey(row);
+        const modelKey = topSet.has(seriesKey) ? seriesKey : hasOther ? "Other" : null;
         if (!modelKey) continue;
         const key = bucket + "|" + modelKey;
         values.set(key, (values.get(key) || 0) + metricValue(row));
       }
-      const buckets = Array.from(bucketSet).sort();
+      const windowFrom = hourly ? this.hourlyUsage?.window_from : null;
+      const windowTo = hourly ? this.hourlyUsage?.window_to : null;
+      const buckets = hourly
+        ? hourRange(bucketSet, windowFrom, windowTo)
+        : Array.from(bucketSet).sort();
       const colorByName = new Map(legend.map((item) => [item.name, item.color]));
       const visibleNames = allNames.filter((name) => this.isChartModelVisible(name));
-      const useStackedBars = this.chartMode === "total" && buckets.length <= 90;
+      const useStackedBars = this.chartMode === "total" && buckets.length <= (hourly ? 200 : 90);
 
       let series;
       if (this.chartMode === "total") {
@@ -3662,7 +4375,8 @@ function palinexApp() {
       const grid = cssVar("--chart-grid");
       const surface = cssVar("--surface");
       const border = cssVar("--border-strong");
-      const formatValue = (value) => (metric === "tokens" ? formatNumber(value) : formatUsd(value));
+      const formatValue = (value) =>
+        metric === "cost" ? formatUsd(value) : formatNumber(Math.round(value));
 
       const option = {
         animation: false,
@@ -3681,13 +4395,11 @@ function palinexApp() {
           formatter: (params) => {
             if (!Array.isArray(params) || params.length === 0) return "";
             const rawBucket = String(params[0].axisValue ?? "");
-            const head = escapeHtml(
-              granularity === "weekly" ? "Week of " + rawBucket : rawBucket
-            );
+            const head = escapeHtml(this.formatUsageBucketLabel(rawBucket, granularity));
             const items = params
               .map((p) => ({
                 marker: p.marker || "",
-                name: String(p.seriesName || ""),
+                name: this.chartSeriesLabel(String(p.seriesName || "")),
                 value: Number(p.value || 0),
               }))
               .filter((item) => item.value > 0)
@@ -3731,7 +4443,7 @@ function palinexApp() {
           axisLabel: {
             color: muted,
             fontSize: 11,
-            formatter: (value) => (metric === "tokens" ? formatCompact(value) : "$" + Number(value).toFixed(2)),
+            formatter: (value) => (metric === "cost" ? "$" + Number(value).toFixed(2) : formatCompact(value)),
           },
           splitLine: { lineStyle: { color: grid } },
         },
@@ -3741,12 +4453,27 @@ function palinexApp() {
       charts.daily.setOption(option, true);
     },
 
+    // Projects whose name or folder matches the query. Shown above session
+    // hits because "open that project" is usually the intent.
+    searchProjectMatches(q) {
+      const needle = String(q || "").trim().toLowerCase();
+      if (!needle) return [];
+      return (this.projects || [])
+        .filter((p) => {
+          const name = String(p.name || "").toLowerCase();
+          const path = String(p.root_path || "").toLowerCase();
+          return name.includes(needle) || path.includes(needle);
+        })
+        .slice(0, 6);
+    },
+
     onSearchInput() {
       if (searchDebounce) clearTimeout(searchDebounce);
       const q = this.searchQuery.trim();
       if (history.replaceState) {
         history.replaceState(null, "", q ? "#/search?q=" + encodeURIComponent(q) : "#/search");
       }
+      this.searchProjectResults = this.searchProjectMatches(q);
       if (!q) {
         searchReq++;
         this.searchResults = [];
@@ -3763,6 +4490,8 @@ function palinexApp() {
 
     async runSearch() {
       const q = this.searchQuery.trim();
+      if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
+      this.searchProjectResults = this.searchProjectMatches(q);
       if (!q) {
         this.searchResults = [];
         this.recallResults = [];
@@ -3796,6 +4525,7 @@ function palinexApp() {
       searchReq++;
       this.searchQuery = "";
       this.searchResults = [];
+      this.searchProjectResults = [];
       this.recallResults = [];
       this.searchState = "initial";
       this.searchError = "";
@@ -3821,6 +4551,11 @@ function palinexApp() {
       }
     },
 
+    openSearchProject(projectId) {
+      this.closeMobileSidebar();
+      this.navigate("#/projects?id=" + encodeURIComponent(projectId));
+    },
+
     jumpToSession(sessionId) {
       this.closeMobileSidebar();
       this.navigate("#/sessions/" + encodeURIComponent(sessionId));
@@ -3830,6 +4565,7 @@ function palinexApp() {
       this.searchPaletteOpen = true;
       this.paletteQuery = "";
       this.paletteResults = [];
+      this.paletteProjectResults = [];
       this.paletteState = "initial";
       this.paletteError = "";
       this.lastPaletteQuery = "";
@@ -3848,6 +4584,8 @@ function palinexApp() {
     onPaletteInput() {
       if (paletteDebounce) clearTimeout(paletteDebounce);
       const q = this.paletteQuery.trim();
+      if (!this.projectsLoaded && !this.projectsLoading) this.loadProjects();
+      this.paletteProjectResults = this.searchProjectMatches(q);
       if (!q) {
         paletteReq++;
         this.paletteResults = [];
@@ -3870,6 +4608,7 @@ function palinexApp() {
       const token = ++paletteReq;
       this.paletteState = "searching";
       this.paletteError = "";
+      this.paletteProjectResults = this.searchProjectMatches(q);
       try {
         const data = await fetchJson("/api/search?q=" + encodeURIComponent(q));
         if (token !== paletteReq) return;
@@ -3915,6 +4654,11 @@ function palinexApp() {
       } else if (this.paletteQuery.trim()) {
         this.openSearchViewFromPalette();
       }
+    },
+
+    openPaletteProject(projectId) {
+      this.closePalette();
+      this.openSearchProject(projectId);
     },
 
     jumpToSessionFromPalette(sessionId) {
@@ -3989,6 +4733,7 @@ function palinexApp() {
       this.harnessAttributionError = "";
       const dates = resolveDateRangeDates(this.dateRange.kind, this.dateRange.from, this.dateRange.to);
       const params = new URLSearchParams();
+      params.set("range", dates.kind);
       if (dates.from) params.set("from", dates.from);
       if (dates.to) params.set("to", dates.to);
       params.set("min_sessions", "2");
@@ -4061,6 +4806,13 @@ function palinexApp() {
     evolutionSeriesColor(key, idx, breakdown, palette) {
       if (key === "Other") return cssVar("--text-muted");
       if (breakdown === "model") return this.modelColor(key);
+      if (breakdown === "family") {
+        // Backend family keys are lowercase; "multiple" (multi-family
+        // sessions) needs its own color so it does not collide with "other".
+        if (key === "multiple") return cssVar("--text-muted") || "#64748b";
+        if (key === "other") return "#94a3b8";
+        return familyColor(key);
+      }
       return palette[idx % palette.length];
     },
 
@@ -4084,8 +4836,11 @@ function palinexApp() {
         ];
       }
       const sorted = (ev.series || []).slice().sort((a, b) => b.total - a.total);
-      const top = sorted.slice(0, 8);
-      const rest = sorted.slice(8);
+      // Families are few (~6); never truncate them. Other breakdowns keep a
+      // top-N cap so the legend stays readable.
+      const cap = breakdown === "family" ? sorted.length : breakdown === "source" ? 12 : 8;
+      const top = sorted.slice(0, cap);
+      const rest = sorted.slice(cap);
       const items = top.map((s, idx) => ({
         key: s.key,
         label: s.label,
@@ -4159,6 +4914,7 @@ function palinexApp() {
         corrections: "Correction signals",
         errors: "Error signals",
       };
+      metricLabels.tokens_with_cache = "Tokens + cache";
       const range =
         this.evolution.range_from || this.evolution.range_to
           ? `${this.evolution.range_from || "…"} → ${this.evolution.range_to || "…"}`
@@ -4478,7 +5234,11 @@ function palinexApp() {
         parts.push("Metric " + this.formatInsightMetric(finding.metric_value, finding));
       }
       if (finding.baseline_value !== null && finding.baseline_value !== undefined) {
-        parts.push("baseline " + this.formatInsightMetric(finding.baseline_value, finding));
+        parts.push(
+          Number(finding.baseline_value) === Number(finding.eligible_population)
+            ? this.insightBaselineText(finding)
+            : "baseline " + this.formatInsightMetric(finding.baseline_value, finding)
+        );
       }
       parts.push(`${formatNumber(finding.sample_size)} sample · ${formatNumber(finding.eligible_population)} eligible`);
       if (finding.coverage !== null && finding.coverage !== undefined) {
@@ -6668,6 +7428,7 @@ function palinexApp() {
     workloadDateRangeParams() {
       const resolved = this.dateRangeResolved();
       const params = new URLSearchParams();
+      params.set("range", resolved.kind);
       if (resolved.from) params.set("from", resolved.from);
       if (resolved.to) params.set("to", resolved.to);
       return params;
@@ -7223,14 +7984,67 @@ function palinexApp() {
       if (uiApiCache.size >= UI_API_CACHE_LIMIT) {
         uiApiCache.delete(uiApiCache.keys().next().value);
       }
-      uiApiCache.set(key, data);
+      // Numbers still change while indexing runs, so keep nothing from it.
+      if (!this.backgroundScanning() && !this.scanning) uiApiCache.set(key, data);
       return data;
     },
 
+    async setSourceEnabled(src, enabled) {
+      if (this.sourceBusy) return;
+      this.sourceBusy = src.name;
+      this.sourceRemoveConfirm = "";
+      const label = src.display_name || src.name;
+      try {
+        await fetchJson("/api/sources/" + encodeURIComponent(src.name) + "/enabled", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled }),
+        });
+        await this.refreshAfterSourceChange();
+        this.setToast(
+          enabled
+            ? `${label} is on. Rescan to index its newest sessions.`
+            : `${label} is off. It is hidden from all analysis and will not be scanned.`
+        );
+      } catch (err) {
+        this.setToast(`Could not change ${label}: ${err.message}`, true);
+      } finally {
+        this.sourceBusy = "";
+      }
+    },
+
+    async removeSourceData(src) {
+      if (this.sourceBusy) return;
+      this.sourceBusy = src.name;
+      const label = src.display_name || src.name;
+      try {
+        const res = await fetchJson("/api/sources/" + encodeURIComponent(src.name) + "/data", {
+          method: "DELETE",
+        });
+        this.sourceRemoveConfirm = "";
+        await this.refreshAfterSourceChange();
+        this.setToast(`Removed ${pluralize(res.sessions_removed, "session")} of ${label} from Palinex.`);
+      } catch (err) {
+        this.setToast(`Could not remove ${label} data: ${err.message}`, true);
+      } finally {
+        this.sourceBusy = "";
+      }
+    },
+
+    async refreshAfterSourceChange() {
+      clearUiApiCache();
+      this.overview = null;
+      this.hourlyUsage = null;
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadDataQuality()]);
+    },
+
+    // Read `nowTick` so the label re-renders on the interval; a scan timestamp
+    // says when indexing last ran, not that new sessions were found.
     lastIndexedLabel() {
       const latest = this.lastIndexedAt();
       if (!latest) return "Not scanned yet";
-      return "Indexed " + formatRelativeShort(latest);
+      void this.nowTick;
+      return "Last scanned " + formatRelativeShort(latest);
     },
 
     isToolEvent(ev) {

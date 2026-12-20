@@ -257,21 +257,20 @@ pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
     out
 }
 
+/// Record where each source lives. The scan time is set separately, when a
+/// source has finished, so it never claims data that is not indexed yet.
 pub fn upsert_sources(conn: &Connection, sources: &[DiscoveredSource]) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
     for src in sources {
         conn.execute(
-            "INSERT INTO sources (name, root_path, detected, last_scanned_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO sources (name, root_path, detected)
+             VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET
                root_path = excluded.root_path,
-               detected = excluded.detected,
-               last_scanned_at = excluded.last_scanned_at",
+               detected = excluded.detected",
             params![
                 src.name,
                 src.root_path.to_string_lossy().to_string(),
-                if src.detected { 1 } else { 0 },
-                now
+                if src.detected { 1 } else { 0 }
             ],
         )?;
     }
