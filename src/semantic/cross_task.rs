@@ -679,7 +679,6 @@ pub fn aggregate_semantic_findings(
             }
         }
         #[allow(clippy::type_complexity)]
-        #[allow(clippy::type_complexity)]
         let mut sorted: Vec<(String, Vec<(&TaskRecord, Vec<i64>)>)> = groups.into_iter().collect();
         sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         for (text, group) in sorted.into_iter().take(25) {
