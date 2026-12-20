@@ -183,18 +183,17 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
 
             let tokens = msg.get("tokens");
-            let in_tok = tokens
-                .and_then(|t| t.get("input"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let out_tok = tokens
-                .and_then(|t| t.get("output"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let cached = tokens
-                .and_then(|t| t.get("cached"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            // `input` includes the cached part. Thinking is billed as output, and
+            // tool results added to the prompt as input.
+            let count = |name: &str| {
+                tokens
+                    .and_then(|t| t.get(name))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+            };
+            let cached = count("cached");
+            let in_tok = (count("input") - cached).max(0) + count("tool");
+            let out_tok = count("output") + count("thoughts");
 
             seq += 1;
             let mut ev = ParsedEvent::new(

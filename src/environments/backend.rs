@@ -64,25 +64,39 @@ pub fn detect_dependency_env(repo_path: &Path) -> DependencyEnvironment {
     let existing_path = std::env::var("PATH").ok();
     let mut path_prefixes: Vec<PathBuf> = Vec::new();
 
-    let venv = repo_path.join(".venv");
-    if venv.is_dir() {
+    let dot_venv = repo_path.join(".venv");
+    let plain_venv = repo_path.join("venv");
+    let venv = if dot_venv.is_dir() {
+        Some(dot_venv)
+    } else if plain_venv.is_dir() {
+        Some(plain_venv)
+    } else {
+        None
+    };
+    if let Some(venv) = venv {
         let bin = if cfg!(windows) {
             venv.join("Scripts")
         } else {
             venv.join("bin")
         };
-        out.envs.push((
-            "VIRTUAL_ENV".to_string(),
-            venv.to_string_lossy().to_string(),
-        ));
+        let venv_str = venv.to_string_lossy().to_string();
+        out.envs.push(("VIRTUAL_ENV".to_string(), venv_str.clone()));
+        out.envs
+            .push(("UV_PROJECT_ENVIRONMENT".to_string(), venv_str));
+        out.envs.push(("UV_NO_SYNC".to_string(), "1".to_string()));
+        out.envs.push(("UV_OFFLINE".to_string(), "1".to_string()));
         path_prefixes.push(bin);
         out.forwarded_envs.push("VIRTUAL_ENV".to_string());
+        out.forwarded_envs
+            .push("UV_PROJECT_ENVIRONMENT".to_string());
+        out.forwarded_envs.push("UV_NO_SYNC".to_string());
+        out.forwarded_envs.push("UV_OFFLINE".to_string());
         out.forwarded_envs.push("PATH (.venv)".to_string());
         out.chips.push("Python .venv".to_string());
     }
 
-    if repo_path.join("Cargo.toml").is_file() {
-        let target = repo_path.join("target");
+    let target = repo_path.join("target");
+    if repo_path.join("Cargo.toml").is_file() || target.is_dir() {
         out.envs.push((
             "CARGO_TARGET_DIR".to_string(),
             target.to_string_lossy().to_string(),
@@ -118,6 +132,85 @@ pub fn detect_dependency_env(repo_path: &Path) -> DependencyEnvironment {
     }
 
     out
+}
+
+fn is_command_token_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '&' | '|' | ';' | '(' | '=' | ',')
+        }
+    }
+}
+
+/// Rewrite leading relative `.venv/...` (or `.venv\...`) executable paths in
+/// a verify command to an absolute path rooted at the source repository's
+/// dependency environment. Worktrees do not track `.venv`, so relative paths
+/// fail there even though the source checkout has dependencies installed.
+pub(crate) fn rewrite_relative_venv_paths_with_dir(verify_cmd: &str, venv_dir: &Path) -> String {
+    let plain_venv = venv_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.eq_ignore_ascii_case("venv"))
+        .unwrap_or(false);
+    let prefixes: &[&str] = if plain_venv {
+        &[".venv/", ".venv\\", "venv/", "venv\\"]
+    } else {
+        &[".venv/", ".venv\\"]
+    };
+    let mut out = String::with_capacity(verify_cmd.len() + 64);
+    let mut index = 0usize;
+    while index < verify_cmd.len() {
+        let rest = &verify_cmd[index..];
+        let matched = prefixes.iter().find(|prefix| {
+            rest.starts_with(**prefix)
+                && is_command_token_boundary(verify_cmd[..index].chars().next_back())
+        });
+        if let Some(prefix) = matched {
+            let after_prefix = index + prefix.len();
+            let token_rest = &verify_cmd[after_prefix..];
+            let rel_len = token_rest
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | '&' | '|' | ';' | ')' | '(')
+                })
+                .unwrap_or(token_rest.len());
+            let suffix = &token_rest[..rel_len];
+            let mut absolute = venv_dir.to_path_buf();
+            for part in suffix.split(['/', '\\']).filter(|part| !part.is_empty()) {
+                absolute.push(part);
+            }
+            let absolute_text = absolute.to_string_lossy().to_string();
+            let prev = verify_cmd[..index].chars().next_back();
+            let needs_quotes = absolute_text.chars().any(char::is_whitespace)
+                && !matches!(prev, Some('"') | Some('\''));
+            if needs_quotes {
+                out.push('"');
+                out.push_str(&absolute_text);
+                out.push('"');
+            } else {
+                out.push_str(&absolute_text);
+            }
+            index = after_prefix + rel_len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn rewrite_relative_venv_cmd(verify_cmd: &str, repo_path: &Path) -> String {
+    let dot_venv = repo_path.join(".venv");
+    let plain_venv = repo_path.join("venv");
+    let venv_dir = if dot_venv.is_dir() {
+        dot_venv
+    } else if plain_venv.is_dir() {
+        plain_venv
+    } else {
+        dot_venv
+    };
+    rewrite_relative_venv_paths_with_dir(verify_cmd, &venv_dir)
 }
 
 pub fn detect_dependency_chips(repo_path: Option<&str>) -> Vec<String> {
@@ -215,6 +308,7 @@ impl LocalWorktreeBackend {
         }
         let started = Instant::now();
         let dependency_env = detect_dependency_env(&request.repo_path);
+        let verify_cmd = rewrite_relative_venv_cmd(&request.verify_cmd, &request.repo_path);
         let guard = WorktreeGuard::create(&request.repo_path, &request.base_commit)?;
         let worktree = guard.path().to_path_buf();
         if let Err(err) = apply_patch(&worktree, &request.test_patch, "test") {
@@ -249,7 +343,7 @@ impl LocalWorktreeBackend {
         }
         let run = run_shell_command_with_env(
             &worktree,
-            &request.verify_cmd,
+            &verify_cmd,
             request.timeout_secs,
             false,
             &dependency_env.envs,
@@ -1119,13 +1213,23 @@ mod tests {
             .collect();
         let dep = detect_dependency_env(&dir);
         let map: BTreeMap<String, String> = dep.envs.iter().cloned().collect();
-        assert!(map.contains_key("VIRTUAL_ENV"));
+        let venv_abs = dir.join(".venv").to_string_lossy().to_string();
+        assert_eq!(map.get("VIRTUAL_ENV"), Some(&venv_abs));
+        assert_eq!(map.get("UV_PROJECT_ENVIRONMENT"), Some(&venv_abs));
+        assert_eq!(map.get("UV_NO_SYNC").map(String::as_str), Some("1"));
+        assert_eq!(map.get("UV_OFFLINE").map(String::as_str), Some("1"));
         assert!(map.contains_key("CARGO_TARGET_DIR"));
         assert!(map.contains_key("NODE_PATH"));
         let path_value = map.get("PATH").cloned().unwrap_or_default();
         assert!(path_value.contains(".venv"));
         assert!(path_value.contains("node_modules"));
         assert!(dep.forwarded_envs.iter().any(|e| e == "VIRTUAL_ENV"));
+        assert!(dep
+            .forwarded_envs
+            .iter()
+            .any(|e| e == "UV_PROJECT_ENVIRONMENT"));
+        assert!(dep.forwarded_envs.iter().any(|e| e == "UV_NO_SYNC"));
+        assert!(dep.forwarded_envs.iter().any(|e| e == "UV_OFFLINE"));
         assert!(dep.forwarded_envs.iter().any(|e| e == "CARGO_TARGET_DIR"));
         assert!(dep.forwarded_envs.iter().any(|e| e == "NODE_PATH"));
         assert!(dep.chips.iter().any(|c| c == "Python .venv"));
@@ -1136,6 +1240,61 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_venv_paths_are_rewritten_to_source_repo_and_cargo_target_reused() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_venv_rewrite_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let venv = dir.join(".venv");
+        let bin = if cfg!(windows) {
+            venv.join("Scripts")
+        } else {
+            venv.join("bin")
+        };
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let abs_python = venv
+            .join("Scripts")
+            .join("python.exe")
+            .to_string_lossy()
+            .to_string();
+        for command in [
+            ".venv/Scripts/python.exe -m pytest -q",
+            ".venv\\Scripts\\python.exe -m pytest -q",
+            ".venv/bin/python -m pytest -q",
+            ".venv/Scripts/pytest.exe -q",
+        ] {
+            let rewritten = rewrite_relative_venv_cmd(command, &dir);
+            assert!(
+                !rewritten.starts_with(".venv") && !rewritten.starts_with('"'),
+                "relative venv path was not rewritten: {rewritten}"
+            );
+            assert!(
+                rewritten.contains(&venv.to_string_lossy().to_string()),
+                "rewritten command does not point at source venv: {rewritten}"
+            );
+        }
+        let exact = rewrite_relative_venv_cmd(".venv/Scripts/python.exe -m pytest", &dir);
+        assert!(exact.starts_with(&abs_python), "{exact}");
+        let absolute = format!("{abs_python} -m pytest");
+        assert_eq!(rewrite_relative_venv_cmd(&absolute, &dir), absolute);
+
+        let dep = detect_dependency_env(&dir);
+        let map: BTreeMap<String, String> = dep.envs.iter().cloned().collect();
+        let expected_target = dir.join("target").to_string_lossy().to_string();
+        assert_eq!(
+            map.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(expected_target.as_str())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

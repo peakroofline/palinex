@@ -1,11 +1,15 @@
 pub mod antigravity;
+pub mod antigravity_usage;
 pub mod claude;
+pub mod claude_recovered;
 pub mod codex;
+pub mod codex_usage;
 pub mod copilot_cli;
 pub mod cursor;
 pub mod deepseek_dsh;
 pub mod gemini;
 pub mod hermes;
+pub mod mistral_vibe;
 pub mod opencode;
 pub mod pi;
 
@@ -24,8 +28,22 @@ use crate::discovery::{
 use crate::pricing;
 use crate::provenance;
 
-pub const PARSER_VERSION: i64 = 4;
+pub const PARSER_VERSION: i64 = 5;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
+
+/// Parser version recorded in `file_index` for a given source. All sources
+/// currently share [`PARSER_VERSION`]; source-specific overrides can be added
+/// here later without breaking existing callers.
+pub fn source_parser_version(source_name: &str) -> i64 {
+    match source_name {
+        // 7: a response copied into a resumed session is counted once; Cursor
+        // bubbles read ISO dates and ignore monotonic timing values.
+        "claude_code" | "cursor" => 7,
+        // 8: usage is read the way T3 Code reads it.
+        "codex_cli" | "opencode" | "antigravity" | "gemini_cli" => 8,
+        _ => PARSER_VERSION,
+    }
+}
 
 #[derive(Debug, Default, Serialize)]
 pub struct ScanSummary {
@@ -81,6 +99,14 @@ pub struct ParsedEvent {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    /// Part of `cache_write_tokens` stored for one hour, which costs more.
+    pub cache_write_1h_tokens: i64,
+    /// Name to price this request under, when `model` is a variant of it.
+    pub rate_model: Option<String>,
+    /// Service speed, when it was not standard.
+    pub speed: Option<String>,
+    /// Cost recorded by the agent.
+    pub reported_cost_usd: Option<f64>,
 }
 
 impl ParsedEvent {
@@ -100,7 +126,18 @@ impl ParsedEvent {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            rate_model: None,
+            speed: None,
+            reported_cost_usd: None,
         }
+    }
+
+    pub fn has_tokens(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_write_tokens > 0
     }
 }
 
@@ -143,7 +180,14 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     };
 
     for src in &sources {
-        if !src.detected {
+        let switched_on: bool = conn
+            .query_row(
+                "SELECT enabled FROM sources WHERE name = ?1",
+                params![src.name],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok_and(|enabled| enabled != 0);
+        if !src.detected || !switched_on {
             continue;
         }
         let sessions_before = summary.sessions_indexed;
@@ -154,7 +198,11 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         let started = std::time::Instant::now();
 
         let result = match src.name.as_str() {
-            "claude_code" => claude::index_claude_dir(conn, &src.root_path, &mut summary),
+            "claude_code" => {
+                claude::index_claude_dir(conn, &src.root_path, &mut summary).and_then(|_| {
+                    claude_recovered::index_recovered_usage(conn, &src.root_path, &mut summary)
+                })
+            }
             "codex_cli" => codex::index_codex_dir(conn, &src.root_path, &mut summary),
             "opencode" => opencode::index_opencode_dir(conn, &src.root_path, &mut summary),
             "gemini_cli" => gemini::index_gemini_dir(conn, &src.root_path, &mut summary),
@@ -164,6 +212,7 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
             "copilot_cli" => copilot_cli::index_copilot_dir(conn, &src.root_path, &mut summary),
             "hermes" => hermes::index_hermes_dir(conn, &src.root_path, &mut summary),
             "cursor" => cursor::index_cursor_dir(conn, &src.root_path, &mut summary),
+            "mistral_vibe" => mistral_vibe::index_vibe_dir(conn, &src.root_path, &mut summary),
             _ => Ok(()),
         };
         let elapsed = started.elapsed();
@@ -191,6 +240,10 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
             summary.errors.push(format!("{}: {e}", src.name));
         }
         let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE sources SET last_scanned_at = ?2 WHERE name = ?1",
+            params![src.name, now],
+        )?;
         for message in summary.errors.iter().skip(errors_before) {
             let _ = conn.execute(
                 "INSERT INTO scan_issues (source_name, message, created_at) VALUES (?1, ?2, ?3)",
@@ -200,6 +253,10 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     }
 
     let _ = conn.execute("DELETE FROM insight_findings", []);
+    crate::database::normalize_legacy_epoch_timestamps(conn)?;
+    // Pricing rules can change between scans; fix stored costs written under
+    // older rules even when no source file changed.
+    let _ = crate::pricing::refresh_stale_pricing(conn);
     crate::discovery::recompute_project_identities(conn)?;
     Ok(summary)
 }
@@ -234,7 +291,10 @@ pub fn persist_parsed_session(
         .iter()
         .map(|ev| ev.model.as_deref().and_then(normalize_model_name))
         .collect();
-    type UsageRollup = (i64, i64, i64, i64, i64, f64);
+    // Input, output, cache read, cache write, turns, 1-hour cache write, cost, priced.
+    type UsageRollup = (i64, i64, i64, i64, i64, i64, f64, bool);
+    const NO_USAGE: UsageRollup = (0, 0, 0, 0, 0, 0, 0.0, false);
+    let mut event_costs: Vec<Option<f64>> = vec![None; session.events.len()];
     let mut usage_by_model_day: HashMap<(String, String), UsageRollup> = HashMap::new();
 
     for (idx, ev) in session.events.iter().enumerate() {
@@ -273,54 +333,60 @@ pub fn persist_parsed_session(
         total_cache_r += ev.cache_read_tokens;
         total_cache_w += ev.cache_write_tokens;
 
-        let has_tokens = ev.input_tokens > 0
-            || ev.output_tokens > 0
-            || ev.cache_read_tokens > 0
-            || ev.cache_write_tokens > 0;
+        let has_tokens = ev.has_tokens();
         let model_for_usage = ev_model.clone().or_else(|| primary_model.clone());
         if has_tokens || (is_assistant_turn && model_for_usage.is_some()) {
             let model_name = model_for_usage.unwrap_or_else(|| "unknown".to_string());
-            let day = ev
-                .timestamp
-                .as_deref()
-                .and_then(|s| s.get(0..10))
-                .unwrap_or("1970-01-01")
-                .to_string();
-            let cost = pricing::estimate_cost_usd(
-                &model_name,
-                ev.input_tokens,
-                ev.output_tokens,
-                ev.cache_read_tokens,
-                ev.cache_write_tokens,
-            )
-            .cost_usd
-            .unwrap_or(0.0);
-            total_cost += cost;
-            let entry = usage_by_model_day
-                .entry((model_name, day))
-                .or_insert((0, 0, 0, 0, 0, 0.0));
-            entry.0 += ev.input_tokens;
-            entry.1 += ev.output_tokens;
-            entry.2 += ev.cache_read_tokens;
-            entry.3 += ev.cache_write_tokens;
-            entry.4 += 1;
-            entry.5 += cost;
+            let day = valid_usage_day(ev.timestamp.as_deref())
+                .or_else(|| valid_usage_day(started_at.as_deref()))
+                .or_else(|| valid_usage_day(ended_at.as_deref()))
+                .or_else(|| valid_usage_day(session.started_at.as_deref()))
+                .or_else(|| valid_usage_day(session.ended_at.as_deref()));
+            let cost = pricing::estimate_usage(&crate::rates::Usage {
+                model: &model_name,
+                rate_model: ev.rate_model.as_deref(),
+                input: ev.input_tokens,
+                output: ev.output_tokens,
+                cache_read: ev.cache_read_tokens,
+                cache_write: ev.cache_write_tokens,
+                cache_write_1h: ev.cache_write_1h_tokens,
+                speed: ev.speed.as_deref(),
+                reported_cost: ev.reported_cost_usd,
+            })
+            .cost_usd;
+            if has_tokens {
+                event_costs[idx] = cost;
+            }
+            total_cost += cost.unwrap_or(0.0);
+            if let Some(day) = day {
+                let entry = usage_by_model_day
+                    .entry((model_name, day))
+                    .or_insert(NO_USAGE);
+                entry.0 += ev.input_tokens;
+                entry.1 += ev.output_tokens;
+                entry.2 += ev.cache_read_tokens;
+                entry.3 += ev.cache_write_tokens;
+                entry.4 += 1;
+                entry.5 += ev.cache_write_1h_tokens;
+                entry.6 += cost.unwrap_or(0.0);
+                entry.7 |= cost.is_some();
+            }
         }
     }
 
     // Zero-token sessions still contribute a model row when a real model name is known.
     if total_in + total_out + total_cache_r + total_cache_w == 0 {
         if let Some(ref model) = primary_model {
-            let session_day = started_at
-                .as_deref()
-                .or(ended_at.as_deref())
-                .and_then(|s| s.get(0..10))
-                .unwrap_or("1970-01-01")
-                .to_string();
-            let entry = usage_by_model_day
-                .entry((model.clone(), session_day))
-                .or_insert((0, 0, 0, 0, 0, 0.0));
-            entry.4 = entry.4.max(assistant_turns.max(1));
+            let session_day = valid_usage_day(started_at.as_deref())
+                .or_else(|| valid_usage_day(ended_at.as_deref()))
+                .or_else(|| valid_usage_day(session.started_at.as_deref()))
+                .or_else(|| valid_usage_day(session.ended_at.as_deref()));
+            if let Some(session_day) = session_day {
+                let entry = usage_by_model_day
+                    .entry((model.clone(), session_day))
+                    .or_insert(NO_USAGE);
+                entry.4 = entry.4.max(assistant_turns.max(1));
+            }
         }
     }
 
@@ -344,6 +410,11 @@ pub fn persist_parsed_session(
     } else {
         (None, None, 0.0f64)
     };
+    if let Some(cwd) = resolved_cwd.as_deref() {
+        if crate::removed_projects::skip_session(conn, cwd, session.file_path.as_deref())? {
+            return Ok(());
+        }
+    }
     let project_id = match resolved_cwd.as_deref() {
         Some(c) => upsert_project_for_cwd(conn, c)?,
         None => None,
@@ -433,7 +504,11 @@ pub fn persist_parsed_session(
             model_value,
             started_at,
             ended_at,
-            session.events.len() as i64,
+            session
+                .events
+                .iter()
+                .filter(|e| e.event_type != "usage")
+                .count() as i64,
             user_turns,
             assistant_turns,
             tool_call_count,
@@ -456,8 +531,9 @@ pub fn persist_parsed_session(
         tx.execute(
             "INSERT INTO events (
                 session_id, seq, timestamp, role, event_type, model, content,
-                tool_name, is_error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                tool_name, is_error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                cache_write_1h_tokens, rate_model, speed, reported_cost_usd, cost_usd
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 session.id,
                 ev.seq,
@@ -471,7 +547,12 @@ pub fn persist_parsed_session(
                 ev.input_tokens,
                 ev.output_tokens,
                 ev.cache_read_tokens,
-                ev.cache_write_tokens
+                ev.cache_write_tokens,
+                ev.cache_write_1h_tokens,
+                ev.rate_model,
+                ev.speed,
+                ev.reported_cost_usd,
+                event_costs[idx]
             ],
         )?;
         event_ids.push(tx.last_insert_rowid());
@@ -506,14 +587,13 @@ pub fn persist_parsed_session(
         }
     }
 
-    for ((model, day), (in_t, out_t, cr, cw, turns, _cost)) in usage_by_model_day {
-        let estimate = pricing::estimate_cost_usd(&model, in_t, out_t, cr, cw);
+    for ((model, day), (in_t, out_t, cr, cw, turns, cw_1h, cost, priced)) in usage_by_model_day {
         tx.execute(
             "INSERT INTO model_usage (
                 session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, turns, estimated_cost_usd, pricing_source,
-                pricing_version, pricing_status, pricing_coverage
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                pricing_version, pricing_status, pricing_coverage, cache_write_1h_tokens
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 session.id,
                 model,
@@ -523,11 +603,12 @@ pub fn persist_parsed_session(
                 cr,
                 cw,
                 turns,
-                estimate.cost_usd.unwrap_or(0.0),
-                estimate.pricing_source,
-                estimate.pricing_version,
-                estimate.pricing_status,
-                estimate.pricing_coverage
+                cost,
+                pricing::USAGE_PRICING_SOURCE,
+                pricing::usage_pricing_version(),
+                pricing::usage_status(priced),
+                if priced { 1.0 } else { 0.0 },
+                cw_1h
             ],
         )?;
     }
@@ -546,6 +627,20 @@ pub fn persist_parsed_session(
     Ok(())
 }
 
+/// A date that can label usage rows. Timestamps without a real date (or with a
+/// legacy 1970 epoch date) are rejected so they never pollute daily analytics.
+fn valid_usage_day(value: Option<&str>) -> Option<String> {
+    let day = value?.trim().get(0..10)?;
+    let bytes = day.as_bytes();
+    let shaped = bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    (shaped && day >= "2020-01-01").then(|| day.to_string())
+}
+
 pub fn file_needs_indexing(conn: &Connection, path: &Path) -> Result<(bool, i64, i64)> {
     let meta = std::fs::metadata(path)?;
     let size = meta.len() as i64;
@@ -562,16 +657,18 @@ pub fn file_needs_indexing(conn: &Connection, path: &Path) -> Result<(bool, i64,
 }
 
 pub fn fingerprint_changed(conn: &Connection, key: &str, size: i64, mtime: i64) -> Result<bool> {
-    let existing: Option<(i64, i64, i64)> = conn
+    let existing: Option<(i64, i64, i64, String)> = conn
         .query_row(
-            "SELECT file_size, last_modified, parser_version FROM file_index WHERE file_path = ?1",
+            "SELECT file_size, last_modified, parser_version, COALESCE(source_name, '')
+             FROM file_index WHERE file_path = ?1",
             params![key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    if let Some((old_size, old_mtime, old_ver)) = existing {
-        if old_size == size && old_mtime == mtime && old_ver == PARSER_VERSION {
+    if let Some((old_size, old_mtime, old_ver, source_name)) = existing {
+        if old_size == size && old_mtime == mtime && old_ver == source_parser_version(&source_name)
+        {
             return Ok(false);
         }
     }
@@ -619,7 +716,16 @@ pub fn mark_fingerprint_status(
            parser_version = excluded.parser_version,
            status = excluded.status,
            updated_at = excluded.updated_at",
-        params![key, source_name, size, mtime, size, PARSER_VERSION, status, now],
+        params![
+            key,
+            source_name,
+            size,
+            mtime,
+            size,
+            source_parser_version(source_name),
+            status,
+            now
+        ],
     )?;
     Ok(())
 }
@@ -1014,23 +1120,51 @@ pub mod test_support {
         include_str!("../../migrations/003_analytics_indexes.sql");
     pub const TELEMETRY_MIGRATION: &str =
         include_str!("../../migrations/004_telemetry_integrity.sql");
+    pub const SEMANTIC_MIGRATION: &str =
+        include_str!("../../migrations/005_semantic_intelligence.sql");
+    pub const OPTIMIZER_MIGRATION: &str =
+        include_str!("../../migrations/006_optimizer_artifacts.sql");
+    pub const BENCHMARKS_MIGRATION: &str =
+        include_str!("../../migrations/007_benchmarks_arena.sql");
+    pub const ENVIRONMENTS_MIGRATION: &str =
+        include_str!("../../migrations/008_environments_lab.sql");
+    pub const CONTEXT_AB_MIGRATION: &str = include_str!("../../migrations/009_context_ab.sql");
+    pub const EXECUTABLE_BENCHMARKS_MIGRATION: &str =
+        include_str!("../../migrations/010_executable_benchmarks.sql");
+    pub const PERF_INDEXES_MIGRATION: &str = include_str!("../../migrations/011_perf_indexes.sql");
 
     pub fn memory_db() -> Connection {
         let conn = Connection::open_in_memory().expect("open memory db");
-        conn.execute_batch(INITIAL_MIGRATION).expect("apply schema");
-        conn.execute_batch(ANALYTICS_MIGRATION)
-            .expect("apply analytics schema");
-        conn.execute_batch(ANALYTICS_INDEX_MIGRATION)
-            .expect("apply analytics indexes");
-        conn.execute_batch(TELEMETRY_MIGRATION)
-            .expect("apply telemetry schema");
+        for migration in [
+            INITIAL_MIGRATION,
+            ANALYTICS_MIGRATION,
+            ANALYTICS_INDEX_MIGRATION,
+            TELEMETRY_MIGRATION,
+            SEMANTIC_MIGRATION,
+            OPTIMIZER_MIGRATION,
+            BENCHMARKS_MIGRATION,
+            ENVIRONMENTS_MIGRATION,
+            CONTEXT_AB_MIGRATION,
+            EXECUTABLE_BENCHMARKS_MIGRATION,
+            PERF_INDEXES_MIGRATION,
+            include_str!("../../migrations/015_claude_usage_owners.sql"),
+            include_str!("../../migrations/017_usage_cache.sql"),
+        ] {
+            conn.execute_batch(migration).expect("apply schema");
+        }
         conn.execute_batch(
             "ALTER TABLE sessions ADD COLUMN project_provenance TEXT;
              ALTER TABLE sessions ADD COLUMN project_confidence REAL NOT NULL DEFAULT 0.0;
              ALTER TABLE model_usage ADD COLUMN pricing_source TEXT;
              ALTER TABLE model_usage ADD COLUMN pricing_version TEXT;
              ALTER TABLE model_usage ADD COLUMN pricing_status TEXT;
-             ALTER TABLE model_usage ADD COLUMN pricing_coverage REAL NOT NULL DEFAULT 1.0;",
+             ALTER TABLE model_usage ADD COLUMN pricing_coverage REAL NOT NULL DEFAULT 1.0;
+             ALTER TABLE model_usage ADD COLUMN cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE events ADD COLUMN cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE events ADD COLUMN rate_model TEXT;
+             ALTER TABLE events ADD COLUMN speed TEXT;
+             ALTER TABLE events ADD COLUMN reported_cost_usd REAL;
+             ALTER TABLE events ADD COLUMN cost_usd REAL;",
         )
         .expect("apply session attribution and pricing columns");
         conn
@@ -1137,6 +1271,62 @@ mod tests {
         assert_eq!(gemini.turns, 1);
         assert_eq!(gemini.input_tokens, 0);
         assert_eq!(overview.total_models, 1);
+    }
+
+    #[test]
+    fn usage_never_gets_a_1970_day() {
+        assert_eq!(
+            valid_usage_day(Some("2026-08-26T05:10:40Z")),
+            Some("2026-08-26".to_string())
+        );
+        assert_eq!(valid_usage_day(Some("1970-01-01T00:00:00Z")), None);
+        assert_eq!(valid_usage_day(Some("1969-12-31")), None);
+        assert_eq!(valid_usage_day(Some("")), None);
+        assert_eq!(valid_usage_day(None), None);
+
+        let mut conn = memory_db();
+        let mut summary = ScanSummary::default();
+        let mut session = ParsedSession::new("test:no-event-ts", "deepseek_dsh");
+        session.started_at = Some("2026-09-01T10:00:00Z".to_string());
+        session.primary_model = Some("deepseek-v4-flash".to_string());
+        let mut ev = ParsedEvent::new(1, "assistant", "message", "No event time");
+        ev.model = Some("deepseek-v4-flash".to_string());
+        session.events = vec![ev];
+        persist_parsed_session(&mut conn, session, &mut summary).unwrap();
+
+        let day: String = conn
+            .query_row(
+                "SELECT day FROM model_usage WHERE session_id = 'test:no-event-ts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(day, "2026-09-01");
+
+        let mut untimed = ParsedSession::new("test:untimed", "deepseek_dsh");
+        untimed.primary_model = Some("deepseek-v4-flash".to_string());
+        let mut untimed_ev = ParsedEvent::new(1, "assistant", "message", "No time at all");
+        untimed_ev.model = Some("deepseek-v4-flash".to_string());
+        untimed_ev.input_tokens = 12;
+        untimed_ev.output_tokens = 3;
+        untimed.events = vec![untimed_ev];
+        persist_parsed_session(&mut conn, untimed, &mut summary).unwrap();
+        let untimed_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_usage WHERE session_id = 'test:untimed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untimed_rows, 0);
+        let pre_2020: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_usage WHERE day < '2020-01-01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_2020, 0);
     }
 
     #[test]
@@ -1321,5 +1511,124 @@ mod tests {
         assert_eq!(overview.top_tools[0].tool_name, "Read");
         assert_eq!(overview.top_tools[0].calls, 1);
         assert_eq!(overview.top_tools[0].errors, 1);
+    }
+
+    #[test]
+    fn upgrade_from_parser_v4_reindexes_and_reconciles_claude_usage() {
+        let dir = std::env::temp_dir().join(format!(
+            "palinex_parser_upgrade_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sess-upgrade.jsonl");
+        let lines = [
+            r#"{"type":"user","sessionId":"sess-upgrade","cwd":"/tmp/synthetic-repo","timestamp":"2026-01-02T10:00:00Z","message":{"role":"user","content":"Fix the parser"}}"#,
+            r#"{"type":"assistant","sessionId":"sess-upgrade","requestId":"req-upgrade","timestamp":"2026-01-02T10:00:05Z","message":{"id":"msg_upgrade","role":"assistant","model":"claude-sonnet-4","content":[{"type":"thinking","thinking":"plan"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":10}}}"#,
+            r#"{"type":"assistant","sessionId":"sess-upgrade","requestId":"req-upgrade","timestamp":"2026-01-02T10:00:06Z","message":{"id":"msg_upgrade","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Working on it"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":50}}}"#,
+            r#"{"type":"assistant","sessionId":"sess-upgrade","requestId":"req-upgrade","timestamp":"2026-01-02T10:00:07Z","message":{"id":"msg_upgrade","role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"toolu_upgrade","name":"Read","input":{"path":"a.txt"}}],"usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":120}}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let meta = std::fs::metadata(&path).unwrap();
+        let size = meta.len() as i64;
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let mut conn = memory_db();
+        let key = path.to_string_lossy().to_string();
+        // Simulated v0.2 state: same file fingerprint, parser_version 4, and
+        // inflated model_usage rows from the pre-dedup parser.
+        conn.execute(
+            "INSERT INTO file_index (
+                file_path, source_name, file_size, last_modified, last_processed_offset,
+                parser_version, status, updated_at
+             ) VALUES (?1, 'claude_code', ?2, ?3, ?2, 4, 'active', '2026-01-01T00:00:00Z')",
+            params![key, size, mtime],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (
+                id, source_name, title, started_at, ended_at,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd
+             ) VALUES ('claude:sess-upgrade', 'claude_code', 'old', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 10000, 1200, 50000, 0, 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage (
+                session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, turns, estimated_cost_usd
+             ) VALUES ('claude:sess-upgrade', 'claude-sonnet-4', '2026-01-02', 10000, 1200, 50000, 0, 1, 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO benchmarks (id, name, description, version, origin, language, created_at, updated_at)
+             VALUES (42, 'user-benchmark-sentinel', NULL, '1', 'user', 'Rust', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        let (needs, detected_size, detected_mtime) = file_needs_indexing(&conn, &path).unwrap();
+        assert!(needs, "parser_version change must force re-indexing");
+        assert_eq!(detected_size, size);
+        assert_eq!(detected_mtime, mtime);
+
+        let mut summary = ScanSummary::default();
+        claude::index_claude_dir(&mut conn, &dir, &mut summary).unwrap();
+        assert_eq!(summary.files_scanned, 1);
+        assert_eq!(summary.files_skipped, 0);
+
+        let indexed_version: i64 = conn
+            .query_row(
+                "SELECT parser_version FROM file_index WHERE file_path = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_version, source_parser_version("claude_code"));
+
+        let mut fresh = memory_db();
+        let mut fresh_summary = ScanSummary::default();
+        claude::index_claude_dir(&mut fresh, &dir, &mut fresh_summary).unwrap();
+
+        type UsageTotals = (i64, i64, i64, i64, i64);
+        let usage_totals = |db: &Connection| -> UsageTotals {
+            db.query_row(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+                        COUNT(*)
+                 FROM model_usage WHERE session_id = 'claude:sess-upgrade'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap()
+        };
+        let upgraded_totals = usage_totals(&conn);
+        let fresh_totals = usage_totals(&fresh);
+        assert_eq!(
+            upgraded_totals, fresh_totals,
+            "upgraded DB usage must exactly match a fresh index of the same file"
+        );
+        assert_eq!(upgraded_totals, (1000, 120, 5000, 0, 1));
+        assert_eq!(count(&conn, "events"), count(&fresh, "events"));
+        assert_eq!(count(&conn, "events_fts"), count(&conn, "events"));
+        assert_eq!(count(&conn, "events_fts"), count(&fresh, "events_fts"));
+
+        let sentinel: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM benchmarks WHERE id = 42 AND name = 'user-benchmark-sentinel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sentinel, 1, "user-generated benchmark rows must survive");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -319,7 +319,71 @@ fn is_shell_tool(tool: &str) -> bool {
         || t.contains("run_command")
 }
 
+/// Looking around, process cleanup, temporary scripts and key exports are
+/// not workflows anyone should automate.
+fn is_noise_command(normalized: &str) -> bool {
+    let c = normalized.replace('\\', "/");
+    let first = c.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "ls" | "cd"
+            | "pwd"
+            | "cat"
+            | "echo"
+            | "export"
+            | "grep"
+            | "rg"
+            | "sed"
+            | "head"
+            | "tail"
+            | "which"
+            | "where"
+            | "find"
+            | "sleep"
+            | "wc"
+            | "ps"
+            | "tasklist"
+            | "taskkill"
+            | "kill"
+            | "get-childitem"
+            | "get-content"
+            | "get-process"
+            | "stop-process"
+            | "select-string"
+            | "test-path"
+            | "set-location"
+            | "start-sleep"
+    ) || [
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git branch",
+        "$env:",
+    ]
+    .iter()
+    .any(|p| c.starts_with(p))
+        || [
+            "/temp/",
+            "/tmp/",
+            "$env:temp",
+            "scratchpad",
+            "api_key",
+            "token=",
+        ]
+        .iter()
+        .any(|p| c.contains(p))
+}
+
+fn times(count: i64, unit: &str) -> String {
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 fn is_test_command(cmd: &str) -> bool {
+    // The test tool must be what runs, not a word inside another command.
+    if crate::context_retrieval::recorded_recipes(cmd).is_empty() {
+        return false;
+    }
     let c = cmd.to_lowercase();
     [
         "pytest",
@@ -1087,7 +1151,7 @@ fn compute_opportunities(
     {
         let mut items: Vec<((i64, String), CommandGroup)> = command_groups
             .into_iter()
-            .filter(|(_, g)| g.runs >= 5 && (g.sessions.len() >= 2 || g.runs >= 10))
+            .filter(|((_, key), g)| g.runs >= 5 && g.sessions.len() >= 2 && !is_noise_command(key))
             .collect();
         items.sort_by_key(|(_, g)| std::cmp::Reverse(g.runs));
         for ((project_id, key), g) in items.into_iter().take(8) {
@@ -1107,8 +1171,10 @@ fn compute_opportunities(
                 pattern_label: "Potential reusable workflow".to_string(),
                 opportunity_type: "frequently_repeated_commands".to_string(),
                 title: format!(
-                    "`{}` ran {} times across {} sessions",
-                    g.display, g.runs, sessions_n
+                    "`{}` ran {} across {}",
+                    g.display,
+                    times(g.runs, "time"),
+                    times(sessions_n, "session")
                 ),
                 project_id: pid,
                 project_name: Some(pname.clone()),
@@ -1152,8 +1218,10 @@ fn compute_opportunities(
                 pattern_label: "Potential reusable workflow".to_string(),
                 opportunity_type: "recurring_test_commands".to_string(),
                 title: format!(
-                    "`{}` ran {} times across {} sessions",
-                    g.display, g.runs, sessions_n
+                    "`{}` ran {} across {}",
+                    g.display,
+                    times(g.runs, "time"),
+                    times(sessions_n, "session")
                 ),
                 project_id: pid,
                 project_name: Some(pname.clone()),
@@ -1179,9 +1247,23 @@ fn compute_opportunities(
     {
         let mut items: Vec<((i64, String), SequenceGroup)> = sequence_groups
             .into_iter()
-            .filter(|(_, g)| g.occurrences >= 3 && g.sessions.len() >= 2)
+            .filter(|((_, key), g)| {
+                g.occurrences >= 3
+                    && g.sessions.len() >= 2
+                    && !key.split(" -> ").any(is_noise_command)
+            })
             .collect();
-        items.sort_by_key(|(_, g)| std::cmp::Reverse(g.occurrences));
+        // Overlapping windows over the same sessions are one workflow. Keep the
+        // longest, most frequent one.
+        items.sort_by_key(|((_, key), g)| {
+            std::cmp::Reverse((g.occurrences, key.matches(" -> ").count()))
+        });
+        let mut shown: HashSet<(i64, Vec<String>)> = HashSet::new();
+        items.retain(|((project_id, _), g)| {
+            let mut ids: Vec<String> = g.sessions.keys().cloned().collect();
+            ids.sort();
+            shown.insert((*project_id, ids))
+        });
         for ((project_id, key), g) in items.into_iter().take(6) {
             let (pid, pname) = project_display(
                 conn,
@@ -1199,8 +1281,10 @@ fn compute_opportunities(
                 pattern_label: "Potential reusable workflow".to_string(),
                 opportunity_type: "recurring_script_sequences".to_string(),
                 title: format!(
-                    "Command sequence repeated {} times across {} sessions",
-                    g.occurrences, sessions_n
+                    "{} ran in this order {} across {}",
+                    g.display,
+                    times(g.occurrences, "time"),
+                    times(sessions_n, "session")
                 ),
                 project_id: pid,
                 project_name: Some(pname.clone()),

@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -187,7 +187,7 @@ fn parse_v1(
             &["time_created", "timeCreated", "created_at", "timestamp"],
         )
         .map(|s| maybe_ms_to_iso(&s));
-        let (in_tok, out_tok, cr, cw) = extract_tokens(&data);
+        let mut usage = MessageUsage::read(&data, &role);
 
         // Stream parts per message instead of loading the full part table into RAM.
         let mut parts: Vec<Value> = Vec::new();
@@ -220,7 +220,6 @@ fn parse_v1(
             s
         });
         let seq = seq_by_session.entry(sid).or_insert(0);
-        let mut usage = (in_tok, out_tok, cr, cw);
         let mut emitted = false;
 
         for part in &parts {
@@ -254,10 +253,7 @@ fn parse_v1(
             );
             ev.timestamp = ts;
             ev.model = model;
-            ev.input_tokens = usage.0;
-            ev.output_tokens = usage.1;
-            ev.cache_read_tokens = usage.2;
-            ev.cache_write_tokens = usage.3;
+            usage.move_to(&mut ev);
             entry.events.push(ev);
         }
     }
@@ -290,6 +286,7 @@ fn parse_v2(
         } else {
             "rowid ASC"
         };
+        let copies = ForkCopies::read(ext)?;
         let mut stmt = ext.prepare(&format!("SELECT * FROM session_message ORDER BY {}", order))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -315,7 +312,11 @@ fn parse_v2(
                     sql_text(row, &["time_created", "timeCreated", "created_at"])
                         .map(|s| maybe_ms_to_iso(&s))
                 });
-            let (in_tok, out_tok, cr, cw) = extract_tokens(&data);
+            let mut usage = if copies.is_copy(row, &sid) {
+                MessageUsage::default()
+            } else {
+                MessageUsage::read(&data, role)
+            };
             let content = extract_content(
                 data.get("content")
                     .or_else(|| data.get("text"))
@@ -371,7 +372,6 @@ fn parse_v2(
                 s
             });
             let seq = seq_by_session.entry(sid.clone()).or_insert(0);
-            let mut usage = (in_tok, out_tok, cr, cw);
             let mut emitted = false;
 
             for part in &parts {
@@ -400,10 +400,7 @@ fn parse_v2(
                 );
                 ev.timestamp = ts;
                 ev.model = model;
-                ev.input_tokens = usage.0;
-                ev.output_tokens = usage.1;
-                ev.cache_read_tokens = usage.2;
-                ev.cache_write_tokens = usage.3;
+                usage.move_to(&mut ev);
                 entry.events.push(ev);
             }
         }
@@ -443,7 +440,7 @@ fn parse_v2(
                     s
                 });
                 let seq = seq_by_session.entry(sid).or_insert(0);
-                let mut usage = (0, 0, 0, 0);
+                let mut usage = MessageUsage::default();
                 let mut emitted = false;
                 append_part_events(
                     &mut entry.events,
@@ -515,7 +512,7 @@ fn append_part_events(
     default_role: &str,
     model: Option<String>,
     ts: Option<String>,
-    usage: &mut (i64, i64, i64, i64),
+    usage: &mut MessageUsage,
     emitted: &mut bool,
 ) {
     let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("text");
@@ -550,11 +547,7 @@ fn append_part_events(
             );
             ev.timestamp = ts;
             ev.model = model;
-            ev.input_tokens = usage.0;
-            ev.output_tokens = usage.1;
-            ev.cache_read_tokens = usage.2;
-            ev.cache_write_tokens = usage.3;
-            *usage = (0, 0, 0, 0);
+            usage.move_to(&mut ev);
             *emitted = true;
             events.push(ev);
         }
@@ -593,11 +586,7 @@ fn append_part_events(
             ev.model = model.clone();
             ev.tool_name = Some(name);
             ev.tool_call_id = Some(call_id.clone());
-            ev.input_tokens = usage.0;
-            ev.output_tokens = usage.1;
-            ev.cache_read_tokens = usage.2;
-            ev.cache_write_tokens = usage.3;
-            *usage = (0, 0, 0, 0);
+            usage.move_to(&mut ev);
             *emitted = true;
             events.push(ev);
 
@@ -741,6 +730,116 @@ fn extract_model(data: &Value) -> Option<String> {
     raw.as_deref().and_then(normalize_model_name)
 }
 
+/// Usage of one reply, with the fields needed to price it. The rules are T3
+/// Code's (MIT, see NOTICE).
+#[derive(Default)]
+struct MessageUsage {
+    tokens: (i64, i64, i64, i64),
+    rate_model: Option<String>,
+    reported_cost: Option<f64>,
+}
+
+impl MessageUsage {
+    fn read(data: &Value, role: &str) -> Self {
+        let tokens = extract_tokens(data);
+        if role != "assistant" || tokens == (0, 0, 0, 0) {
+            return Self::default();
+        }
+        let text = |pointers: [&str; 3]| {
+            pointers
+                .iter()
+                .find_map(|p| data.pointer(p)?.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+        };
+        let model = text(["/model/id", "/model/modelID", "/modelID"]);
+        let provider = text(["/model/providerID", "/providerID", "/provider"]);
+        let gateway = ["opencode", "opencode-go"].contains(&provider);
+        let free = gateway
+            && (model.ends_with("-free")
+                || (provider, model) == ("opencode", "big-pickle")
+                || (provider, model) == ("opencode-go", "beam-contributor"));
+        let rate_model = match (provider, model.split_once('/')) {
+            ("opencode-go", None) => Some(format!("opencode_go/{model}")),
+            ("nvidia", Some(("minimaxai", name))) => Some(format!("minimax/{name}")),
+            ("nvidia", Some(("moonshotai", name))) => Some(format!("moonshot/{name}")),
+            ("nvidia", Some(("z-ai", name))) => Some(format!("zai/{name}")),
+            _ => None,
+        };
+        Self {
+            tokens,
+            rate_model,
+            // OpenCode writes zero when it does not know the price, so zero
+            // only counts for models that are free.
+            reported_cost: data
+                .get("cost")
+                .and_then(Value::as_f64)
+                .filter(|cost| *cost > 0.0 || (free && *cost == 0.0)),
+        }
+    }
+
+    /// Put the usage on the first event of the reply; later ones get none.
+    fn move_to(&mut self, event: &mut ParsedEvent) {
+        let usage = std::mem::take(self);
+        event.input_tokens = usage.tokens.0;
+        event.output_tokens = usage.tokens.1;
+        event.cache_read_tokens = usage.tokens.2;
+        event.cache_write_tokens = usage.tokens.3;
+        event.rate_model = usage.rate_model;
+        event.reported_cost_usd = usage.reported_cost;
+    }
+}
+
+/// Finds messages that a forked session copied from its parent. The copies
+/// have new ids but keep their position and creation time.
+#[derive(Default)]
+struct ForkCopies {
+    /// Session to its last copied position and creation time.
+    forks: HashMap<String, (i64, i64)>,
+}
+
+impl ForkCopies {
+    fn read(ext: &Connection) -> Result<Self> {
+        let has = |table: &str, column: &str| -> Result<bool> {
+            Ok(table_exists(ext, table)? && table_columns(ext, table)?.iter().any(|c| c == column))
+        };
+        if !has("session_message", "seq")? || !has("session_v2", "fork_boundary")? {
+            return Ok(Self::default());
+        }
+        let mut stmt = ext.prepare(
+            "SELECT fork.id, fork.time_created,
+                (SELECT MAX(copied.seq) FROM session_message AS copied
+                 WHERE copied.session_id = fork.fork_session_id
+                   AND CASE json_extract(fork.fork_boundary, '$.type')
+                     WHEN 'through' THEN copied.seq <= boundary.seq
+                     WHEN 'before' THEN copied.seq < boundary.seq
+                   END)
+             FROM session_v2 AS fork
+             JOIN session_message AS boundary
+               ON boundary.session_id = fork.fork_session_id
+              AND boundary.id = json_extract(fork.fork_boundary, '$.messageID')
+             WHERE fork.fork_session_id IS NOT NULL AND json_valid(fork.fork_boundary)",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut forks = HashMap::new();
+        while let Some(r) = rows.next()? {
+            if let Some(last) = r.get::<_, Option<i64>>(2)? {
+                forks.insert(r.get(0)?, (last, r.get(1)?));
+            }
+        }
+        Ok(Self { forks })
+    }
+
+    fn is_copy(&self, row: &rusqlite::Row<'_>, session: &str) -> bool {
+        let Some((last_copied, forked_at)) = self.forks.get(session) else {
+            return false;
+        };
+        let number = |column: &str| row.get::<_, i64>(column).ok();
+        number("seq").is_some_and(|seq| seq <= *last_copied)
+            && number("time_created").is_some_and(|created| created < *forked_at)
+    }
+}
+
 fn extract_tokens(data: &Value) -> (i64, i64, i64, i64) {
     let Some(t) = data.get("tokens").or_else(|| data.get("usage")) else {
         return (0, 0, 0, 0);
@@ -757,6 +856,8 @@ fn extract_tokens(data: &Value) -> (i64, i64, i64, i64) {
         .or_else(|| t.get("outputTokens"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    // Thinking is billed as output and counted apart from it.
+    let output = output + t.get("reasoning").and_then(|v| v.as_i64()).unwrap_or(0);
     let cache = t.get("cache");
     let cr = cache
         .and_then(|c| c.get("read"))
@@ -836,6 +937,72 @@ mod tests {
             extract_model(&obj),
             Some("gemini-4-neon-medium".to_string())
         );
+    }
+
+    #[test]
+    fn usage_follows_the_provider_rules() {
+        let read = |provider: &str, model: &str, cost: f64| {
+            let data = json!({"providerID": provider, "modelID": model, "cost": cost,
+                "tokens": {"input": 10, "output": 4, "reasoning": 3}});
+            MessageUsage::read(&data, "assistant")
+        };
+        let paid = read("opencode-go", "glm-5.3", 0.5);
+        assert_eq!(paid.tokens, (10, 7, 0, 0), "thinking is output");
+        assert_eq!(paid.rate_model.as_deref(), Some("opencode_go/glm-5.3"));
+        assert_eq!(paid.reported_cost, Some(0.5));
+        // Zero means "unknown", except for the gateway's free models.
+        assert_eq!(read("fireworks", "auto", 0.0).reported_cost, None);
+        assert_eq!(read("opencode", "beam-free", 0.0).reported_cost, Some(0.0));
+        assert_eq!(
+            read("nvidia", "z-ai/glm-5.3", 0.0).rate_model.as_deref(),
+            Some("zai/glm-5.3")
+        );
+        let question = json!({"tokens": {"input": 10}});
+        assert_eq!(MessageUsage::read(&question, "user").tokens, (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_fork_does_not_count_the_messages_it_copied() {
+        let dir = std::env::temp_dir().join(format!("palinex_oc_fork_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Connection::open(dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE session_v2 (id TEXT, title TEXT, time_created INTEGER,
+                                        fork_session_id TEXT, fork_boundary TEXT);
+               CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                                             time_created INTEGER, data TEXT);
+               INSERT INTO session_v2 VALUES
+                 ('parent', 'P', 1767225600000, NULL, NULL),
+                 ('fork', 'F', 1767225700000, 'parent', '{"type":"through","messageID":"p1"}');"#,
+        )
+        .unwrap();
+        let reply = r#"{"role":"assistant","modelID":"auto","text":"x","tokens":{"input":100}}"#;
+        for (id, session, seq, time) in [
+            ("p1", "parent", 1, 1_767_225_601_000i64),
+            ("p2", "parent", 2, 1_767_225_602_000),
+            ("f1", "fork", 1, 1_767_225_601_000),
+            ("f2", "fork", 2, 1_767_225_701_000),
+        ] {
+            db.execute(
+                "INSERT INTO session_message VALUES (?1, ?2, 'assistant', ?3, ?4, ?5)",
+                params![id, session, seq, time, reply],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let mut conn = memory_db();
+        index_opencode_dir(&mut conn, &dir, &mut ScanSummary::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = |session: &str| -> i64 {
+            conn.query_row(
+                "SELECT input_tokens FROM sessions WHERE id = ?1",
+                [format!("opencode:{session}")],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!((tokens("parent"), tokens("fork")), (200, 100));
     }
 
     #[test]

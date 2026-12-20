@@ -65,8 +65,7 @@ fn looks_like_sha(value: &str) -> bool {
 fn ensure_git_repo(repo_path: &Path) -> Result<()> {
     if !repo_path.exists() {
         return Err(anyhow!(
-            "repository path does not exist: {}",
-            repo_path.display()
+            "repository checkout does not exist on disk; restore the repository or update the environment path"
         ));
     }
     let out = git_command(repo_path, &["rev-parse", "--is-inside-work-tree"])
@@ -74,8 +73,7 @@ fn ensure_git_repo(repo_path: &Path) -> Result<()> {
         .context("failed to run git rev-parse")?;
     if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
         return Err(anyhow!(
-            "repository path is not a git work tree: {}",
-            repo_path.display()
+            "repository path is not a local git work tree; point the environment at a git checkout"
         ));
     }
     Ok(())
@@ -186,6 +184,9 @@ pub fn is_test_path(path: &str) -> bool {
     if file.starts_with("test_") || file.contains("_test.") || file.contains("_spec.") {
         return true;
     }
+    if file.ends_with("_test.rs") || file == "test.rs" || file.ends_with("_tests.rs") {
+        return true;
+    }
     if file.contains(".test.") || file.contains(".spec.") {
         return true;
     }
@@ -245,14 +246,268 @@ pub fn split_diff_sections(diff: &str) -> Vec<(String, String)> {
     sections
 }
 
-fn split_test_and_code(diff: &str) -> (String, String) {
+fn section_header_and_hunks(section: &str) -> (String, Vec<String>) {
+    let mut header = String::new();
+    let mut hunks: Vec<String> = Vec::new();
+    let mut current_hunk: Option<String> = None;
+    for line in section.lines() {
+        if line.starts_with("@@") {
+            if let Some(hunk) = current_hunk.take() {
+                hunks.push(hunk);
+            }
+            current_hunk = Some(format!("{line}\n"));
+        } else if let Some(hunk) = current_hunk.as_mut() {
+            hunk.push_str(line);
+            hunk.push('\n');
+        } else {
+            header.push_str(line);
+            header.push('\n');
+        }
+    }
+    if let Some(hunk) = current_hunk {
+        hunks.push(hunk);
+    }
+    (header, hunks)
+}
+
+fn parse_hunk_ranges(header: &str) -> Option<(usize, usize, usize, usize)> {
+    let inner = header.strip_prefix("@@")?;
+    let end = inner.find("@@")?;
+    let spec = inner[..end].trim();
+    let mut parts = spec.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let parse = |raw: &str| -> Option<(usize, usize)> {
+        if let Some((start, count)) = raw.split_once(',') {
+            Some((start.parse().ok()?, count.parse().ok()?))
+        } else {
+            Some((raw.parse().ok()?, 1))
+        }
+    };
+    let (old_start, old_count) = parse(old)?;
+    let (new_start, new_count) = parse(new)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn count_braces_simple(line: &str, in_block_comment: &mut bool) -> (i32, i32) {
+    let bytes = line.as_bytes();
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                *in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            opens += 1;
+        } else if b == b'}' {
+            closes += 1;
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
+fn rust_cfg_test_lines(content: &str) -> Vec<bool> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut flags = vec![false; lines.len() + 2];
+    let mut pending_cfg = false;
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let starts_cfg = lower.contains("#[cfg(test)]")
+            || lower.contains("#![cfg(test)]")
+            || lower.starts_with("#[cfg(test")
+            || lower.contains("cfg(all(test")
+            || lower.contains("cfg(any(test");
+        if starts_cfg {
+            pending_cfg = true;
+        }
+        if pending_cfg || depth > 0 {
+            flags[line_no] = true;
+        }
+        let (opens, closes) = count_braces_simple(line, &mut in_block_comment);
+        if pending_cfg {
+            if opens > 0 || closes > 0 {
+                depth += opens - closes;
+                if depth <= 0 {
+                    depth = 0;
+                    pending_cfg = false;
+                }
+            } else if depth == 0 && trimmed.ends_with(';') {
+                pending_cfg = false;
+            }
+        } else if depth > 0 {
+            depth += opens - closes;
+            if depth < 0 {
+                depth = 0;
+            }
+        }
+    }
+    flags
+}
+
+fn hunk_is_rust_test(hunk: &str, cfg_lines: &[bool]) -> bool {
+    let Some((old_start, old_count, _new_start, _new_count)) = parse_hunk_ranges(hunk) else {
+        return false;
+    };
+    let mut test_hits = 0usize;
+    let mut code_hits = 0usize;
+    let mut old_line = old_start;
+    let mut added_test_depth: i32 = 0;
+    let mut saw_change = false;
+    let mut in_block_comment = false;
+    for line in hunk.lines().skip(1) {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            saw_change = true;
+            let text_lower = line.to_ascii_lowercase();
+            let marker = text_lower.contains("#[cfg(test)]")
+                || text_lower.contains("#![cfg(test)]")
+                || text_lower.contains("#[test]")
+                || text_lower.contains("mod tests");
+            let in_cfg = cfg_lines.get(old_line).copied().unwrap_or(false)
+                || cfg_lines
+                    .get(old_line.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(false);
+            let (opens, closes) = count_braces_simple(line, &mut in_block_comment);
+            if marker || in_cfg || added_test_depth > 0 {
+                test_hits += 1;
+                if marker && opens > closes {
+                    added_test_depth += opens - closes;
+                } else if added_test_depth > 0 {
+                    added_test_depth += opens - closes;
+                    if added_test_depth < 0 {
+                        added_test_depth = 0;
+                    }
+                }
+            } else {
+                code_hits += 1;
+            }
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            saw_change = true;
+            let text_lower = line.to_ascii_lowercase();
+            let marker = text_lower.contains("#[cfg(test)]")
+                || text_lower.contains("#![cfg(test)]")
+                || text_lower.contains("#[test]")
+                || text_lower.contains("mod tests");
+            let in_cfg = cfg_lines.get(old_line).copied().unwrap_or(false);
+            if marker || in_cfg {
+                test_hits += 1;
+            } else {
+                code_hits += 1;
+            }
+            old_line += 1;
+        } else if line.starts_with(' ') {
+            if added_test_depth > 0 {
+                let (opens, closes) = count_braces_simple(line, &mut in_block_comment);
+                added_test_depth += opens - closes;
+                if added_test_depth < 0 {
+                    added_test_depth = 0;
+                }
+            }
+            old_line += 1;
+        }
+    }
+    if !saw_change {
+        let end = old_start + old_count.max(1) - 1;
+        return (old_start..=end).any(|ln| cfg_lines.get(ln).copied().unwrap_or(false));
+    }
+    test_hits > 0 && code_hits == 0
+}
+
+fn split_test_and_code<F>(diff: &str, mut base_content: F) -> (String, String)
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let mut test_patch = String::new();
     let mut code_patch = String::new();
     for (path, section) in split_diff_sections(diff) {
         if is_test_path(&path) {
             test_patch.push_str(&section);
-        } else {
+            continue;
+        }
+        if !path.to_ascii_lowercase().ends_with(".rs") {
             code_patch.push_str(&section);
+            continue;
+        }
+        let cfg_lines = base_content(&path)
+            .map(|content| rust_cfg_test_lines(&content))
+            .unwrap_or_default();
+        let (header, hunks) = section_header_and_hunks(&section);
+        if hunks.is_empty() {
+            code_patch.push_str(&section);
+            continue;
+        }
+        let classifications: Vec<bool> = hunks
+            .iter()
+            .map(|hunk| hunk_is_rust_test(hunk, &cfg_lines))
+            .collect();
+        if classifications.iter().all(|is_test| *is_test) {
+            test_patch.push_str(&section);
+        } else if classifications.iter().all(|is_test| !*is_test) {
+            code_patch.push_str(&section);
+        } else {
+            let mut test_section = header.clone();
+            let mut code_section = header;
+            for (hunk, is_test) in hunks.iter().zip(classifications.iter()) {
+                if *is_test {
+                    test_section.push_str(hunk);
+                } else {
+                    code_section.push_str(hunk);
+                }
+            }
+            test_patch.push_str(&test_section);
+            code_patch.push_str(&code_section);
         }
     }
     (test_patch, code_patch)
@@ -393,13 +648,92 @@ pub fn collect_context_for_paths(
     Ok(out)
 }
 
-pub fn mine_git_episode(
-    conn: &Connection,
-    environment_id: i64,
+const FOCUSED_DIFF_MAX_BYTES: usize = 50 * 1024;
+const FOCUSED_DIFF_MAX_FILES: usize = 15;
+
+#[derive(Debug, Clone)]
+pub struct PreparedMinedGitEpisode {
+    pub environment_id: i64,
+    pub base_commit: String,
+    pub end_commit: String,
+    pub verify_cmd: Option<String>,
+    pub test_patch: String,
+    pub code_patch: String,
+    pub target_files: Vec<String>,
+    pub target_context: Vec<TargetFileContext>,
+    pub warnings: Vec<String>,
+    pub diff_truncated: bool,
+}
+
+fn select_focused_single_commit(
+    repo_path: &Path,
+    base_commit: &str,
+    end_commit: &str,
+) -> Result<Option<(String, String)>> {
+    let range = format!("{base_commit}..{end_commit}");
+    let output = run_git(repo_path, &["rev-list", "--reverse", &range])?;
+    let commits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.len() <= 1 {
+        return Ok(None);
+    }
+    let mut best_with_tests: Option<(usize, String, String)> = None;
+    let mut best_code_only: Option<(usize, String, String)> = None;
+    for sha in commits {
+        let parent = match git_text(repo_path, &["rev-parse", &format!("{sha}~1")]) {
+            Ok(value) if looks_like_sha(&value) => value,
+            _ => continue,
+        };
+        let diff = match run_git(
+            repo_path,
+            &["diff", "--no-color", "--no-ext-diff", &parent, &sha],
+        ) {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
+            Err(_) => continue,
+        };
+        if diff.trim().is_empty() {
+            continue;
+        }
+        let (test_patch, code_patch) = split_test_and_code(&diff, |path| {
+            read_file_at_commit(repo_path, &parent, path).ok().flatten()
+        });
+        if code_patch.trim().is_empty() {
+            continue;
+        }
+        let has_tests = !test_patch.trim().is_empty();
+        let score = diff.len();
+        let candidate = (score, parent, sha);
+        if has_tests {
+            if best_with_tests
+                .as_ref()
+                .map(|best| score < best.0)
+                .unwrap_or(true)
+            {
+                best_with_tests = Some(candidate);
+            }
+        } else if best_code_only
+            .as_ref()
+            .map(|best| score < best.0)
+            .unwrap_or(true)
+        {
+            best_code_only = Some(candidate);
+        }
+    }
+    let chosen = best_with_tests.or(best_code_only);
+    Ok(chosen.map(|(_, base, end)| (base, end)))
+}
+
+/// Phase 2 of mining: resolve commits, diff, split code/tests, and collect
+/// context without holding any database connection or lock.
+pub fn prepare_mined_git_episode(
+    env: &EnvironmentRecord,
     req: &MineGitRequest,
-) -> Result<MinedGitEpisode> {
-    let env = get_environment(conn, environment_id)?
-        .ok_or_else(|| anyhow!("environment {environment_id} not found"))?;
+) -> Result<PreparedMinedGitEpisode> {
+    let environment_id = env.id;
     let repo_path = env
         .repo_path
         .as_deref()
@@ -409,8 +743,8 @@ pub fn mine_git_episode(
         .ok_or_else(|| anyhow!("environment has no repo_path"))?;
     ensure_git_repo(&repo_path)?;
 
-    let started_raw = spec_string(&env, "started_at");
-    let ended_raw = spec_string(&env, "ended_at");
+    let started_raw = spec_string(env, "started_at");
+    let ended_raw = spec_string(env, "ended_at");
     let started_at = started_raw.as_deref().and_then(parse_timestamp);
     let ended_at = ended_raw.as_deref().and_then(parse_timestamp);
 
@@ -426,7 +760,7 @@ pub fn mine_git_episode(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let base_commit = if let Some(sha) = base_override.or(existing_base) {
+    let mut base_commit = if let Some(sha) = base_override.or(existing_base) {
         sha
     } else {
         let started = started_at.ok_or_else(|| {
@@ -464,7 +798,7 @@ pub fn mine_git_episode(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let end_commit = if let Some(sha) = end_override.or(existing_end) {
+    let mut end_commit = if let Some(sha) = end_override.or(existing_end) {
         sha
     } else {
         let started = started_at.ok_or_else(|| {
@@ -508,22 +842,80 @@ pub fn mine_git_episode(
     )
     .map_err(|_| anyhow!("end_commit does not exist in repository: {end_commit}"))?;
 
-    let range = format!("{base_commit}..{end_commit}");
-    let raw_diff = {
+    let mut warnings = Vec::new();
+    let mut range = format!("{base_commit}..{end_commit}");
+    let mut raw_diff = {
         let output = run_git(&repo_path, &["diff", "--no-color", "--no-ext-diff", &range])?;
         String::from_utf8_lossy(&output.stdout).to_string()
     };
+    let changed_files = split_diff_sections(&raw_diff).len();
+    if raw_diff.len() > FOCUSED_DIFF_MAX_BYTES || changed_files > FOCUSED_DIFF_MAX_FILES {
+        let commit_count = run_git(&repo_path, &["rev-list", &range])?
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .count();
+        if commit_count > 1 {
+            if let Some((focused_base, focused_end)) =
+                select_focused_single_commit(&repo_path, &base_commit, &end_commit)?
+            {
+                warnings.push(format!(
+                    "narrowed commit range {}..{} to focused single commit {}..{}",
+                    &base_commit[..12.min(base_commit.len())],
+                    &end_commit[..12.min(end_commit.len())],
+                    &focused_base[..12.min(focused_base.len())],
+                    &focused_end[..12.min(focused_end.len())]
+                ));
+                base_commit = focused_base;
+                end_commit = focused_end;
+                range = format!("{base_commit}..{end_commit}");
+                raw_diff = {
+                    let output =
+                        run_git(&repo_path, &["diff", "--no-color", "--no-ext-diff", &range])?;
+                    String::from_utf8_lossy(&output.stdout).to_string()
+                };
+            }
+        }
+    }
     let (diff, diff_truncated) = cap_diff(&raw_diff, MAX_DIFF_BYTES);
-    let mut warnings = Vec::new();
     if diff_truncated {
         warnings.push(format!(
             "diff exceeded {} bytes and was truncated at a file boundary",
             MAX_DIFF_BYTES
         ));
     }
-    let (test_patch, code_patch) = split_test_and_code(&diff);
+    let (test_patch, code_patch) = split_test_and_code(&diff, |path| {
+        read_file_at_commit(&repo_path, &base_commit, path)
+            .ok()
+            .flatten()
+    });
+    if code_patch.trim().is_empty() {
+        return Err(anyhow!(
+            "mined commit range produced an empty code_patch; select a commit range with code changes"
+        ));
+    }
     let target_files = touched_paths_from_patch(&code_patch);
     let target_context = collect_target_file_context(&repo_path, &base_commit, &code_patch)?;
+    Ok(PreparedMinedGitEpisode {
+        environment_id,
+        base_commit,
+        end_commit,
+        verify_cmd: env.verify_cmd.clone(),
+        test_patch,
+        code_patch,
+        target_files,
+        target_context,
+        warnings,
+        diff_truncated,
+    })
+}
+
+/// Phase 3 of mining: persist the prepared episode while holding the database
+/// connection only for the write and checklist refresh.
+pub fn persist_mined_git_episode(
+    conn: &Connection,
+    prepared: PreparedMinedGitEpisode,
+) -> Result<MinedGitEpisode> {
     let now = now_rfc3339();
     conn.execute(
         "UPDATE environments
@@ -537,28 +929,42 @@ pub fn mine_git_episode(
              updated_at = ?5
          WHERE id = ?6",
         params![
-            base_commit,
-            end_commit,
-            test_patch,
-            code_patch,
+            prepared.base_commit,
+            prepared.end_commit,
+            prepared.test_patch,
+            prepared.code_patch,
             now,
-            environment_id
+            prepared.environment_id
         ],
     )?;
-    let _ = refresh_checklist(conn, environment_id)?;
+    let _ = refresh_checklist(conn, prepared.environment_id)?;
     Ok(MinedGitEpisode {
-        environment_id,
-        base_commit,
-        end_commit,
-        verify_cmd: env.verify_cmd,
-        test_patch,
-        code_patch,
-        target_files,
-        target_context,
-        warnings,
-        diff_truncated,
+        environment_id: prepared.environment_id,
+        base_commit: prepared.base_commit,
+        end_commit: prepared.end_commit,
+        verify_cmd: prepared.verify_cmd,
+        test_patch: prepared.test_patch,
+        code_patch: prepared.code_patch,
+        target_files: prepared.target_files,
+        target_context: prepared.target_context,
+        warnings: prepared.warnings,
+        diff_truncated: prepared.diff_truncated,
         mined_at: now,
     })
+}
+
+/// Convenience wrapper for tests and internal callers that already hold the
+/// connection: load the environment, mine outside any lock, then persist.
+#[allow(dead_code)]
+pub fn mine_git_episode(
+    conn: &Connection,
+    environment_id: i64,
+    req: &MineGitRequest,
+) -> Result<MinedGitEpisode> {
+    let env = get_environment(conn, environment_id)?
+        .ok_or_else(|| anyhow!("environment {environment_id} not found"))?;
+    let prepared = prepare_mined_git_episode(&env, req)?;
+    persist_mined_git_episode(conn, prepared)
 }
 
 fn check_patch_path(raw: &str) -> Result<()> {
@@ -859,6 +1265,28 @@ pub(crate) struct CommandRun {
     pub(crate) execution_mode: String,
 }
 
+pub fn is_environment_setup_failure(exit_code: Option<i32>, stdout: &str, stderr: &str) -> bool {
+    if matches!(exit_code, Some(127) | Some(9009)) {
+        return true;
+    }
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    const MARKERS: &[&str] = &[
+        "no module named",
+        "modulenotfounderror",
+        "command not found",
+        "not recognized as an internal or external command",
+        "cannot find the path specified",
+        "no such file or directory",
+        "permission denied",
+        "error: no such subcommand",
+        "no such subcommand",
+        "cannot find module",
+        "executable file not found",
+        "the system cannot find the file specified",
+    ];
+    MARKERS.iter().any(|marker| combined.contains(marker))
+}
+
 pub(crate) fn run_shell_command_with_env(
     dir: &Path,
     verify_cmd: &str,
@@ -874,6 +1302,17 @@ pub(crate) fn run_shell_command_with_env(
     } else {
         EXECUTION_MODE_LOCAL_WORKTREE
     };
+    let rewritten_cmd = if !use_docker {
+        extra_envs
+            .iter()
+            .find(|(key, _)| key == "VIRTUAL_ENV")
+            .map(|(_, venv)| {
+                super::backend::rewrite_relative_venv_paths_with_dir(verify_cmd, Path::new(venv))
+            })
+    } else {
+        None
+    };
+    let effective_cmd = rewritten_cmd.as_deref().unwrap_or(verify_cmd);
     let mut cmd = if use_docker {
         let image = std::env::var("PALINEX_DOCKER_IMAGE")
             .ok()
@@ -894,16 +1333,16 @@ pub(crate) fn run_shell_command_with_env(
             &image,
             "sh",
             "-c",
-            verify_cmd,
+            effective_cmd,
         ]);
         c
     } else if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(verify_cmd);
+        c.arg("/C").arg(effective_cmd);
         c
     } else {
         let mut c = Command::new("sh");
-        c.arg("-c").arg(verify_cmd);
+        c.arg("-c").arg(effective_cmd);
         c
     };
     cmd.current_dir(dir)
@@ -1198,16 +1637,36 @@ pub fn list_verifications(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-pub fn verify_fail_to_pass(
-    conn: &Connection,
-    environment_id: i64,
+#[derive(Debug, Clone)]
+pub struct PreparedVerification {
+    pub environment_id: i64,
+    pub base_commit: String,
+    pub end_commit: Option<String>,
+    pub verify_cmd: String,
+    pub execution_mode: String,
+    pub test_patch: String,
+    pub code_patch: String,
+    pub fail_before_exit: Option<i64>,
+    pub fail_before_output: Option<String>,
+    pub pass_after_exit: Option<i64>,
+    pub pass_after_output: Option<String>,
+    pub verified_fail_to_pass: bool,
+    pub duration_ms: i64,
+    pub error_message: Option<String>,
+    pub forwarded_envs: Vec<String>,
+    pub preview_url: Option<String>,
+}
+
+/// Phase 2 of verification: validate inputs, create isolated worktrees, and
+/// run fail-before/pass-after commands without any database lock.
+pub fn prepare_fail_to_pass(
+    env: &EnvironmentRecord,
     req: &VerifyGateRequest,
-) -> Result<VerifyGateResponse> {
+) -> Result<PreparedVerification> {
     if !req.confirm_execution {
         return Err(anyhow!("confirm_execution must be true"));
     }
-    let env = get_environment(conn, environment_id)?
-        .ok_or_else(|| anyhow!("environment {environment_id} not found"))?;
+    let environment_id = env.id;
     let repo_path = env
         .repo_path
         .as_deref()
@@ -1261,6 +1720,7 @@ pub fn verify_fail_to_pass(
     // Phase A: fail-before.
     let mut fail_before_exit: Option<i64> = None;
     let mut fail_before_output: Option<String> = None;
+    let mut fail_before_setup_failure = false;
     let fail_before_request = BackendExecuteRequest {
         repo_path: repo_path.clone(),
         base_commit: base_commit.clone(),
@@ -1287,9 +1747,22 @@ pub fn verify_fail_to_pass(
                 ));
             } else {
                 fail_before_exit = result.exit_code.map(|c| c as i64);
-                fail_before_output = Some(combine_output(&result.stdout_tail, &result.stderr_tail));
+                let combined = combine_output(&result.stdout_tail, &result.stderr_tail);
+                fail_before_output = Some(combined.clone());
                 if result.timed_out {
                     error_messages.push("fail-before command timed out".to_string());
+                } else if result.exit_code != Some(0)
+                    && is_environment_setup_failure(
+                        result.exit_code,
+                        &result.stdout_tail,
+                        &result.stderr_tail,
+                    )
+                {
+                    fail_before_setup_failure = true;
+                    error_messages.push(format!(
+                        "base commit failed due to environment setup error, not a test failure: {}",
+                        tail_text(combined.trim(), 600)
+                    ));
                 }
             }
         }
@@ -1334,14 +1807,44 @@ pub fn verify_fail_to_pass(
         Err(err) => error_messages.push(format!("pass-after: {err}")),
     }
 
-    let verified = fail_before_exit.map(|c| c != 0).unwrap_or(false) && pass_after_exit == Some(0);
+    let verified = !fail_before_setup_failure
+        && fail_before_exit.map(|c| c != 0).unwrap_or(false)
+        && pass_after_exit == Some(0);
     let duration_ms = started.elapsed().as_millis() as i64;
-    let now = now_rfc3339();
     let error_message = if error_messages.is_empty() {
         None
     } else {
         Some(error_messages.join("; "))
     };
+    Ok(PreparedVerification {
+        environment_id,
+        base_commit,
+        end_commit: env.end_commit.clone(),
+        verify_cmd,
+        execution_mode,
+        test_patch,
+        code_patch,
+        fail_before_exit,
+        fail_before_output,
+        pass_after_exit,
+        pass_after_output,
+        verified_fail_to_pass: verified,
+        duration_ms,
+        error_message,
+        forwarded_envs,
+        preview_url,
+    })
+}
+
+/// Phase 3 of verification: persist the verification row and environment
+/// status while holding the database connection only for writes.
+pub fn persist_fail_to_pass(
+    conn: &Connection,
+    prepared: PreparedVerification,
+) -> Result<VerifyGateResponse> {
+    let now = now_rfc3339();
+    let environment_id = prepared.environment_id;
+    let verified = prepared.verified_fail_to_pass;
     conn.execute(
         "INSERT INTO environment_verifications (
             environment_id, base_commit, end_commit, verify_cmd, execution_mode,
@@ -1350,24 +1853,24 @@ pub fn verify_fail_to_pass(
             duration_ms, error_message, created_at
          ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
-            environment_id,
-            base_commit,
-            env.end_commit,
-            verify_cmd,
-            execution_mode,
-            if test_patch.is_empty() {
+            prepared.environment_id,
+            prepared.base_commit,
+            prepared.end_commit,
+            prepared.verify_cmd,
+            prepared.execution_mode,
+            if prepared.test_patch.is_empty() {
                 None
             } else {
-                Some(test_patch.clone())
+                Some(prepared.test_patch.clone())
             },
-            Some(code_patch.clone()),
-            fail_before_exit,
-            fail_before_output,
-            pass_after_exit,
-            pass_after_output,
+            Some(prepared.code_patch.clone()),
+            prepared.fail_before_exit,
+            prepared.fail_before_output,
+            prepared.pass_after_exit,
+            prepared.pass_after_output,
             if verified { 1 } else { 0 },
-            duration_ms,
-            error_message,
+            prepared.duration_ms,
+            prepared.error_message,
             now
         ],
     )?;
@@ -1406,9 +1909,26 @@ pub fn verify_fail_to_pass(
             .and_then(|e| e.readiness.as_ref())
             .map(|r| r.independently_verified)
             .unwrap_or(false),
-        forwarded_envs,
-        preview_url,
+        forwarded_envs: prepared.forwarded_envs,
+        preview_url: prepared.preview_url,
     })
+}
+
+/// Convenience wrapper for tests and internal callers that already hold the
+/// connection: load the environment, execute outside any lock, then persist.
+#[allow(dead_code)]
+pub fn verify_fail_to_pass(
+    conn: &Connection,
+    environment_id: i64,
+    req: &VerifyGateRequest,
+) -> Result<VerifyGateResponse> {
+    if !req.confirm_execution {
+        return Err(anyhow!("confirm_execution must be true"));
+    }
+    let env = get_environment(conn, environment_id)?
+        .ok_or_else(|| anyhow!("environment {environment_id} not found"))?;
+    let prepared = prepare_fail_to_pass(&env, req)?;
+    persist_fail_to_pass(conn, prepared)
 }
 
 pub fn latest_verification(
@@ -1876,5 +2396,169 @@ mod tests {
         assert!(!path.exists());
         let worktrees = git_text(&fixture.repo, &["worktree", "list", "--porcelain"]).unwrap();
         assert_eq!(worktrees.matches("worktree ").count(), 1);
+    }
+
+    #[test]
+    fn mine_git_splits_rust_cfg_test_hunks_and_reports_missing_repo_cleanly() {
+        let repo = temp_repo("rust_cfg");
+        let _base = commit(
+            &repo,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(2, 2), 4); }\n}\n",
+                ),
+            ],
+            "base",
+            "2026-01-01T10:00:00Z",
+        );
+        let _end = commit(
+            &repo,
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(2, 2), 5); }\n}\n",
+                ),
+                (
+                    "tests/integration.rs",
+                    "#[test]\nfn integration_ok() { assert_eq!(2 + 2, 4); }\n",
+                ),
+            ],
+            "test changes",
+            "2026-01-02T10:00:00Z",
+        );
+        let conn = test_conn();
+        let env_id = insert_env(
+            &conn,
+            &repo,
+            "cargo test",
+            "2026-01-01T12:00:00Z",
+            "2026-01-02T11:00:00Z",
+        );
+        let err = mine_git_episode(&conn, env_id, &MineGitRequest::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("empty code_patch"),
+            "unexpected error: {err}"
+        );
+        let env = get_environment(&conn, env_id).unwrap().unwrap();
+        assert!(env.code_patch.is_none());
+        let _ = fs::remove_dir_all(&repo);
+
+        let missing =
+            std::env::temp_dir().join(format!("palinex_missing_repo_{}", std::process::id()));
+        let conn = test_conn();
+        let env_id = insert_env(
+            &conn,
+            &missing,
+            "cargo test",
+            "2026-01-01T12:00:00Z",
+            "2026-01-02T11:00:00Z",
+        );
+        let err = mine_git_episode(&conn, env_id, &MineGitRequest::default()).unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains(&missing.display().to_string()));
+        assert!(message.to_lowercase().contains("does not exist"));
+    }
+
+    #[test]
+    fn environment_setup_failures_are_distinguished_from_test_failures() {
+        assert!(is_environment_setup_failure(
+            Some(1),
+            "",
+            "ModuleNotFoundError: No module named 'pytest'"
+        ));
+        assert!(is_environment_setup_failure(
+            Some(1),
+            "",
+            "sh: pytest: command not found"
+        ));
+        assert!(is_environment_setup_failure(
+            Some(1),
+            "",
+            "'pytest' is not recognized as an internal or external command"
+        ));
+        assert!(is_environment_setup_failure(Some(127), "", ""));
+        assert!(is_environment_setup_failure(Some(9009), "", ""));
+        assert!(is_environment_setup_failure(
+            Some(101),
+            "",
+            "error: no such subcommand: `test`"
+        ));
+        assert!(!is_environment_setup_failure(
+            Some(1),
+            "AssertionError: assert 4 == 5",
+            "1 failed, 2 passed"
+        ));
+        assert!(!is_environment_setup_failure(
+            Some(101),
+            "test result: FAILED. 3 passed; 1 failed",
+            "assertion `left == right` failed"
+        ));
+        assert!(!is_environment_setup_failure(Some(0), "", ""));
+    }
+
+    #[test]
+    fn mine_git_selects_focused_single_commit_from_large_multi_commit_range() {
+        let repo = temp_repo("focused_commit");
+        let base = commit(
+            &repo,
+            &[("calc.py", BUGGY)],
+            "base buggy implementation",
+            "2026-01-01T10:00:00Z",
+        );
+        let mut unrelated_files: Vec<(String, String)> = Vec::new();
+        for idx in 0..20 {
+            unrelated_files.push((
+                format!("docs/file_{idx}.txt"),
+                format!("unrelated documentation line {idx}\n"),
+            ));
+        }
+        let mut first_files: Vec<(&str, &str)> = unrelated_files
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_str()))
+            .collect();
+        first_files.sort_by(|a, b| a.0.cmp(b.0));
+        let first = commit(
+            &repo,
+            &first_files,
+            "large unrelated docs commit",
+            "2026-01-01T11:00:00Z",
+        );
+        let second = commit(
+            &repo,
+            &[("calc.py", FIXED), ("test_calc.py", TEST_FILE)],
+            "focused fix and test",
+            "2026-01-01T12:00:00Z",
+        );
+        let conn = test_conn();
+        let env_id = insert_env(
+            &conn,
+            &repo,
+            VERIFY_CMD,
+            "2026-01-01T10:30:00Z",
+            "2026-01-01T12:30:00Z",
+        );
+        let mined = mine_git_episode(
+            &conn,
+            env_id,
+            &MineGitRequest {
+                base_commit: Some(base),
+                end_commit: Some(second.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(mined.base_commit, first);
+        assert_eq!(mined.end_commit, second);
+        assert!(mined.code_patch.contains("calc.py"));
+        assert!(mined.test_patch.contains("test_calc.py"));
+        assert!(mined
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("focused single commit")));
+        let _ = fs::remove_dir_all(&repo);
     }
 }

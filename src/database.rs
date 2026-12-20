@@ -16,6 +16,12 @@ const CONTEXT_AB_MIGRATION: &str = include_str!("../migrations/009_context_ab.sq
 const EXECUTABLE_BENCHMARKS_MIGRATION: &str =
     include_str!("../migrations/010_executable_benchmarks.sql");
 const PERF_INDEXES_MIGRATION: &str = include_str!("../migrations/011_perf_indexes.sql");
+const PROJECT_MEMORY_MIGRATION: &str = include_str!("../migrations/012_project_memory.sql");
+const REMEDIATION_MIGRATION: &str = include_str!("../migrations/013_remediation.sql");
+const PREPARED_FACTS_MIGRATION: &str = include_str!("../migrations/014_prepared_facts.sql");
+const CLAUDE_USAGE_MIGRATION: &str = include_str!("../migrations/015_claude_usage_owners.sql");
+const REMOVED_PROJECTS_MIGRATION: &str = include_str!("../migrations/016_removed_projects.sql");
+const USAGE_CACHE_MIGRATION: &str = include_str!("../migrations/017_usage_cache.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -54,8 +60,29 @@ impl Database {
             "pricing_coverage",
             "REAL NOT NULL DEFAULT 1.0",
         )?;
+        for table in ["events", "model_usage"] {
+            ensure_column(
+                &conn,
+                table,
+                "cache_write_1h_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        for (column, kind) in [
+            ("rate_model", "TEXT"),
+            ("speed", "TEXT"),
+            ("reported_cost_usd", "REAL"),
+            ("cost_usd", "REAL"),
+        ] {
+            ensure_column(&conn, "events", column, kind)?;
+        }
+        ensure_column(&conn, "sources", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_environment_execution_columns(&conn)?;
-        normalize_legacy_epoch_timestamps(&conn)?;
+        // Full-table repair: needed once per database, and again after a scan
+        // (see `run_full_scan`), not on every command.
+        crate::prepared::get_or_build(&conn, "epoch_timestamps_normalized", "2", || {
+            normalize_legacy_epoch_timestamps(&conn).map(|_| true)
+        })?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -71,6 +98,15 @@ impl Database {
             format!("failed to open read-only sqlite db {}", self.path.display())
         })?;
         apply_connection_pragmas(&conn, true)?;
+        crate::sources::apply_filter(&conn, true)?;
+        Ok(conn)
+    }
+
+    /// Read-write connection that hides switched-off sources. It cannot write
+    /// to sessions, events, usage, tool calls or tasks while one is off.
+    pub fn filtered_rw_conn(&self) -> Result<Connection> {
+        let conn = self.concurrent_rw_conn()?;
+        crate::sources::apply_filter(&conn, true)?;
         Ok(conn)
     }
 
@@ -113,7 +149,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to create schema_migrations table")?;
 
-    let migrations: [(&str, &str); 11] = [
+    let migrations: [(&str, &str); 17] = [
         ("001_initial", INITIAL_MIGRATION),
         ("002_analytics", ANALYTICS_MIGRATION),
         ("003_analytics_indexes", ANALYTICS_INDEX_MIGRATION),
@@ -125,6 +161,12 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         ("009_context_ab", CONTEXT_AB_MIGRATION),
         ("010_executable_benchmarks", EXECUTABLE_BENCHMARKS_MIGRATION),
         ("011_perf_indexes", PERF_INDEXES_MIGRATION),
+        ("012_project_memory", PROJECT_MEMORY_MIGRATION),
+        ("013_remediation", REMEDIATION_MIGRATION),
+        ("014_prepared_facts", PREPARED_FACTS_MIGRATION),
+        ("015_claude_usage_owners", CLAUDE_USAGE_MIGRATION),
+        ("016_removed_projects", REMOVED_PROJECTS_MIGRATION),
+        ("017_usage_cache", USAGE_CACHE_MIGRATION),
     ];
     for (version, sql) in migrations {
         let applied: Option<i64> = conn
@@ -177,7 +219,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Res
 }
 
 /// Normalize legacy numeric Unix-epoch strings (e.g. "1780570734", "1780570734.7606187", or ms epochs) into ISO-8601 UTC.
-fn normalize_legacy_epoch_timestamps(conn: &Connection) -> Result<()> {
+pub(crate) fn normalize_legacy_epoch_timestamps(conn: &Connection) -> Result<()> {
     let epoch_expr = |col: &str| {
         format!(
             "CASE
@@ -216,6 +258,49 @@ fn normalize_legacy_epoch_timestamps(conn: &Connection) -> Result<()> {
         is_epoch("day"),
     ))
     .context("failed to normalize legacy epoch timestamps")?;
+    // Usage rows that legacy parsers dated 1970-01-01 (or null) inherit the
+    // first real day from their events, then their session timestamps. Rows
+    // that would duplicate an existing real-day row are merged into it.
+    let repaired = conn
+        .execute_batch(
+            "UPDATE OR IGNORE model_usage
+             SET day = COALESCE(
+                 (SELECT MIN(substr(e.timestamp, 1, 10)) FROM events e
+                   WHERE e.session_id = model_usage.session_id
+                     AND e.timestamp >= '2020-01-01'),
+                 (SELECT substr(s.started_at, 1, 10) FROM sessions s
+                   WHERE s.id = model_usage.session_id
+                     AND s.started_at >= '2020-01-01'),
+                 (SELECT substr(s.ended_at, 1, 10) FROM sessions s
+                   WHERE s.id = model_usage.session_id
+                     AND s.ended_at >= '2020-01-01'),
+                 day
+             )
+             WHERE day IS NULL OR day < '2020-01-01';
+             UPDATE model_usage
+             SET turns = turns + COALESCE((
+                 SELECT SUM(src.turns) FROM model_usage src
+                  WHERE src.session_id = model_usage.session_id
+                    AND src.model = model_usage.model
+                    AND (src.day IS NULL OR src.day < '2020-01-01')
+             ), 0)
+             WHERE day >= '2020-01-01'
+               AND day = (
+                 SELECT MIN(dst.day) FROM model_usage dst
+                  WHERE dst.session_id = model_usage.session_id
+                    AND dst.model = model_usage.model
+                    AND dst.day >= '2020-01-01'
+               )
+               AND EXISTS (
+                 SELECT 1 FROM model_usage src
+                  WHERE src.session_id = model_usage.session_id
+                    AND src.model = model_usage.model
+                    AND (src.day IS NULL OR src.day < '2020-01-01')
+               );
+             DELETE FROM model_usage WHERE day IS NULL OR day < '2020-01-01';",
+        )
+        .context("failed to re-date legacy usage rows");
+    repaired?;
     Ok(())
 }
 
@@ -274,7 +359,11 @@ mod tests {
             let applied: i64 = conn
                 .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(applied, 11);
+            assert_eq!(applied, 17);
+            assert!(crate::adapters::table_exists(&conn, "project_memory").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "project_memory_evidence").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "project_memory_watermarks").unwrap());
+            assert!(crate::adapters::table_exists(&conn, "remediation_recommendations").unwrap());
             let plan: Vec<String> = conn
                 .prepare(
                     "EXPLAIN QUERY PLAN SELECT session_id, SUM(CASE WHEN event_type = 'tool_use' THEN 1 ELSE 0 END), SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END) FROM events GROUP BY session_id",
@@ -323,6 +412,8 @@ mod tests {
                 [],
             )
             .unwrap();
+            // Every scan ends with this repair.
+            normalize_legacy_epoch_timestamps(&conn).unwrap();
         }
         {
             let db = Database::open(&path).unwrap();
@@ -346,5 +437,77 @@ mod tests {
             assert!(day.contains('-'));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_usage_rows_dated_1970_inherit_real_days() {
+        let path =
+            std::env::temp_dir().join(format!("palinex_usage_day_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        {
+            let db = Database::open(&path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, title, started_at) VALUES ('s1','cursor','With event','2026-08-26T05:08:48Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, title, started_at) VALUES ('s2','cursor','Session only','2026-08-27T08:23:11Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (session_id, seq, timestamp, role, event_type) VALUES ('s1', 1, '2026-08-26T05:10:40Z', 'user', 'message')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, turns, estimated_cost_usd) VALUES ('s1','m','1970-01-01',10,5,1,0.0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, turns, estimated_cost_usd) VALUES ('s2','m','1970-01-01',0,0,1,0.0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, source_name, title, started_at) VALUES ('s3','cursor','Already has a real row','2026-08-28T09:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, turns, estimated_cost_usd) VALUES ('s3','m','2026-08-28',40,8,5,0.0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_usage (session_id, model, day, input_tokens, output_tokens, turns, estimated_cost_usd) VALUES ('s3','m','1970-01-01',0,0,2,0.0)",
+                [],
+            )
+            .unwrap();
+            normalize_legacy_epoch_timestamps(&conn).unwrap();
+            let rows: Vec<(String, String, i64, i64, i64)> = conn
+                .prepare("SELECT session_id, day, input_tokens, output_tokens, turns FROM model_usage ORDER BY session_id, day")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    ("s1".to_string(), "2026-08-26".to_string(), 10, 5, 1),
+                    ("s2".to_string(), "2026-08-27".to_string(), 0, 0, 1),
+                    ("s3".to_string(), "2026-08-28".to_string(), 40, 8, 7),
+                ]
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

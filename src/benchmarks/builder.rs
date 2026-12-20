@@ -276,6 +276,29 @@ pub fn validate_benchmark_tasks(
     validate_benchmark_tasks_with_options(conn, benchmark_id, false)
 }
 
+/// True when the benchmark contains `python_exec` tasks and no
+/// `git_patch_test` tasks. Structural-only validation demotes every
+/// `python_exec` task to `failed_validation`, so callers that did not
+/// explicitly disable the execution check should run it for these benchmarks.
+pub fn benchmark_requires_execution_check(conn: &Connection, benchmark_id: i64) -> Result<bool> {
+    if get_benchmark_row(conn, benchmark_id)?.is_none() {
+        return Err(anyhow!("benchmark not found: {benchmark_id}"));
+    }
+    let mut stmt =
+        conn.prepare("SELECT verification_type FROM benchmark_tasks WHERE benchmark_id = ?1")?;
+    let rows = stmt.query_map(params![benchmark_id], |row| row.get::<_, String>(0))?;
+    let mut has_python_exec = false;
+    let mut has_git_patch_test = false;
+    for row in rows {
+        match row?.as_str() {
+            "python_exec" => has_python_exec = true,
+            "git_patch_test" => has_git_patch_test = true,
+            _ => {}
+        }
+    }
+    Ok(has_python_exec && !has_git_patch_test)
+}
+
 pub fn validate_benchmark_tasks_with_options(
     conn: &Connection,
     benchmark_id: i64,
@@ -1316,6 +1339,37 @@ mod tests {
             imported_jsonl.hidden_tests[1].verification_type,
             "json_schema"
         );
+    }
+
+    #[test]
+    fn python_exec_only_benchmark_requires_execution_check() {
+        let conn = test_db();
+        let id = create_benchmark(
+            &conn,
+            &NewBenchmark {
+                name: "PyExec".to_string(),
+                description: None,
+                version: Some("1".to_string()),
+                origin: Some("synthetic".to_string()),
+                language: Some("Python".to_string()),
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO benchmark_tasks (benchmark_id, title, category, origin, prompt, verification_type, verification_spec_json, validation_status, created_at)
+             VALUES (?1, 't', 'c', 'synthetic', 'p', 'python_exec', '{}', 'draft', '2026-01-01T00:00:00Z')",
+            params![id],
+        )
+        .unwrap();
+        assert!(benchmark_requires_execution_check(&conn, id).unwrap());
+        conn.execute(
+            "INSERT INTO benchmark_tasks (benchmark_id, title, category, origin, prompt, verification_type, verification_spec_json, validation_status, created_at)
+             VALUES (?1, 't2', 'c', 'synthetic', 'p', 'git_patch_test', '{}', 'draft', '2026-01-01T00:00:00Z')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!benchmark_requires_execution_check(&conn, id).unwrap());
+        assert!(benchmark_requires_execution_check(&conn, 99999).is_err());
     }
 
     fn port_tasks_have_hidden(value: &Value) -> bool {

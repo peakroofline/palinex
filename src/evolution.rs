@@ -7,14 +7,26 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::analytics::model_family;
 use crate::date_range::DateRange;
 use crate::discovery::display_name_for;
-use crate::pricing;
 
 pub const RETURNING_GAP_DAYS: i64 = 60;
+
+/// Human-readable label for a model family key.
+fn family_display_name(family: &str) -> &'static str {
+    match family {
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        "deepseek" => "DeepSeek",
+        "open" => "Open models",
+        _ => "Other",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
     Sessions,
     Tokens,
+    TokensWithCache,
     Cost,
     ToolCalls,
     ActiveProjects,
@@ -26,6 +38,7 @@ impl Metric {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.unwrap_or("tokens").trim().to_lowercase().as_str() {
             "sessions" | "session" => Self::Sessions,
+            "tokens_with_cache" | "tokens_cache" | "tokens_incl_cache" => Self::TokensWithCache,
             "cost" | "estimated_cost" | "cost_usd" => Self::Cost,
             "tool_calls" | "tools" => Self::ToolCalls,
             "active_projects" | "projects" => Self::ActiveProjects,
@@ -39,6 +52,7 @@ impl Metric {
         match self {
             Self::Sessions => b.sessions as f64,
             Self::Tokens => b.tokens as f64,
+            Self::TokensWithCache => (b.tokens + b.cache_tokens) as f64,
             Self::Cost => b.cost_usd,
             Self::ToolCalls => b.tool_calls as f64,
             Self::ActiveProjects => b.active_projects as f64,
@@ -52,6 +66,7 @@ impl Metric {
 pub enum Breakdown {
     None,
     Model,
+    Family,
     Source,
     Project,
 }
@@ -60,6 +75,7 @@ impl Breakdown {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.unwrap_or("none").trim().to_lowercase().as_str() {
             "model" | "models" => Self::Model,
+            "family" | "families" | "provider" | "providers" => Self::Family,
             "source" | "agent" | "sources" => Self::Source,
             "project" | "projects" => Self::Project,
             _ => Self::None,
@@ -89,6 +105,8 @@ pub struct EvolutionBucket {
     pub start: String,
     pub sessions: i64,
     pub tokens: i64,
+    /// Cache reads and writes, kept apart from `tokens`.
+    pub cache_tokens: i64,
     pub cost_usd: f64,
     pub tool_calls: i64,
     pub active_projects: i64,
@@ -223,19 +241,21 @@ fn data_bounds(conn: &Connection) -> Result<(Option<String>, Option<String>)> {
         }
     };
     let (lo, hi): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT MIN(substr(started_at,1,10)), MAX(substr(started_at,1,10)) FROM sessions WHERE started_at IS NOT NULL AND started_at != ''",
+        "SELECT MIN(substr(started_at,1,10)), MAX(substr(started_at,1,10)) FROM sessions
+         WHERE started_at IS NOT NULL AND started_at >= '2020-01-01'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     merge(lo, hi);
     let (lo, hi): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT MIN(day), MAX(day) FROM model_usage WHERE day != '1970-01-01'",
+        "SELECT MIN(day), MAX(day) FROM model_usage WHERE day >= '2020-01-01'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     merge(lo, hi);
     let (lo, hi): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT MIN(timestamp), MAX(timestamp) FROM events WHERE timestamp IS NOT NULL AND timestamp != ''",
+        "SELECT MIN(timestamp), MAX(timestamp) FROM events
+         WHERE timestamp IS NOT NULL AND timestamp >= '2020-01-01'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -244,7 +264,8 @@ fn data_bounds(conn: &Connection) -> Result<(Option<String>, Option<String>)> {
         hi.map(|s| s.chars().take(10).collect()),
     );
     let (lo, hi): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT MIN(timestamp), MAX(timestamp) FROM tool_calls WHERE timestamp IS NOT NULL AND timestamp != ''",
+        "SELECT MIN(timestamp), MAX(timestamp) FROM tool_calls
+         WHERE timestamp IS NOT NULL AND timestamp >= '2020-01-01'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -261,6 +282,9 @@ fn resolve_granularity(
     min_day: Option<&str>,
     max_day: Option<&str>,
 ) -> String {
+    if range.kind == "24h" {
+        return "hour".to_string();
+    }
     let from = range.from.as_deref().or(min_day);
     let to = range.to.as_deref().or(max_day);
     if let Some(req) = requested {
@@ -302,8 +326,12 @@ fn generate_buckets(start: NaiveDate, end: NaiveDate, granularity: &str) -> Vec<
     }
     match granularity {
         "hour" => {
-            for hour in 0..24 {
-                out.push(format!("{}T{:02}:00:00", day_string(start), hour));
+            let mut d = start;
+            while d <= end {
+                for hour in 0..24 {
+                    out.push(format!("{}T{:02}:00:00", day_string(d), hour));
+                }
+                d += Duration::days(1);
             }
         }
         "day" => {
@@ -363,10 +391,15 @@ pub fn get_evolution(
         .or(data_max.as_deref())
         .and_then(parse_day);
 
-    let bucket_keys = match (start_day, end_day) {
+    let mut bucket_keys = match (start_day, end_day) {
         (Some(s), Some(e)) => generate_buckets(s, e, &granularity),
         _ => Vec::new(),
     };
+    if range.kind == "24h" {
+        let first = format!("{}:00:00", &crate::window::since()[..13]);
+        let last = Utc::now().format("%Y-%m-%dT%H:00:00").to_string();
+        bucket_keys.retain(|key| *key >= first && *key <= last);
+    }
     let bucket_index: HashMap<String, usize> = bucket_keys
         .iter()
         .enumerate()
@@ -396,6 +429,7 @@ pub fn get_evolution(
     let metric_name = match metric {
         Metric::Sessions => "sessions",
         Metric::Tokens => "tokens",
+        Metric::TokensWithCache => "tokens_with_cache",
         Metric::Cost => "cost",
         Metric::ToolCalls => "tool_calls",
         Metric::ActiveProjects => "active_projects",
@@ -405,6 +439,7 @@ pub fn get_evolution(
     let breakdown_name = match breakdown {
         Breakdown::None => "none",
         Breakdown::Model => "model",
+        Breakdown::Family => "family",
         Breakdown::Source => "source",
         Breakdown::Project => "project",
     };
@@ -419,6 +454,19 @@ pub fn get_evolution(
                     model_key.to_string()
                 };
                 (model_key.to_string(), label)
+            }
+            Breakdown::Family => {
+                if model_key == "Multiple models" {
+                    ("multiple".to_string(), "Multiple models".to_string())
+                } else {
+                    // The sessions path pre-maps models to families in SQL;
+                    // the model_usage path passes raw model names. Accept both.
+                    let fam = match model_key {
+                        "claude" | "gemini" | "openai" | "deepseek" | "open" | "other" => model_key,
+                        other => model_family(other),
+                    };
+                    (fam.to_string(), family_display_name(fam).to_string())
+                }
             }
             Breakdown::Source => (source.to_string(), display_name_for(source)),
             Breakdown::Project => {
@@ -442,24 +490,62 @@ pub fn get_evolution(
         } else {
             "substr(s.started_at,1,10)"
         };
+        // When breaking down by family, map model names to families inside
+        // SQL so multi-model sessions are attributed by distinct *families*,
+        // not distinct models (a session using two Claude models still counts
+        // as Claude). Mirrors model_family() in analytics.rs.
+        let family_expr = |col: &str| -> String {
+            format!(
+                "CASE \
+                 WHEN lower({col}) LIKE '%claude%' OR lower({col}) LIKE '%opus%' OR lower({col}) LIKE '%sonnet%' OR lower({col}) LIKE '%haiku%' OR lower({col}) LIKE '%fable%' THEN 'claude' \
+                 WHEN lower({col}) LIKE '%gemini%' OR lower({col}) LIKE '%hydrogen%' OR lower({col}) LIKE '%neon%' THEN 'gemini' \
+                 WHEN lower({col}) LIKE '%gpt%' OR lower({col}) LIKE '%codex%' OR lower({col}) LIKE '%o1%' OR lower({col}) LIKE '%o3%' OR lower({col}) LIKE '%o4%' THEN 'openai' \
+                 WHEN lower({col}) LIKE '%deepseek%' THEN 'deepseek' \
+                 WHEN lower({col}) LIKE '%minimax%' OR lower({col}) LIKE '%qwen%' OR lower({col}) LIKE '%llama%' OR lower({col}) LIKE '%kimi%' OR lower({col}) LIKE '%mistral%' OR lower({col}) LIKE '%openrouter%' OR lower({col}) LIKE '%space-bunny%' OR lower({col}) LIKE '%muse%' OR lower({col}) LIKE '%beam%' OR lower({col}) LIKE '%auto%' THEN 'open' \
+                 ELSE 'other' END"
+            )
+        };
+        let (model_key_expr, mm_subquery) = if breakdown == Breakdown::Family {
+            let fam_model = family_expr("model");
+            let fam_primary = family_expr("s.primary_model");
+            (
+                format!(
+                    "CASE \
+                       WHEN mm.c = 1 THEN mm.single_model \
+                       WHEN mm.c > 1 THEN 'Multiple models' \
+                       WHEN s.primary_model IS NULL OR s.primary_model = '' THEN 'unknown' \
+                       ELSE {fam_primary} \
+                     END"
+                ),
+                format!(
+                    "SELECT session_id, COUNT(DISTINCT {fam_model}) AS c, MIN({fam_model}) AS single_model \
+                     FROM model_usage WHERE model != '<synthetic>' GROUP BY session_id"
+                ),
+            )
+        } else {
+            (
+                "CASE \
+                   WHEN mm.c = 1 THEN mm.single_model \
+                   WHEN mm.c > 1 THEN 'Multiple models' \
+                   ELSE COALESCE(NULLIF(s.primary_model, ''), 'unknown') \
+                 END"
+                .to_string(),
+                "SELECT session_id, COUNT(DISTINCT model) AS c, MIN(model) AS single_model \
+                 FROM model_usage WHERE model != '<synthetic>' GROUP BY session_id"
+                    .to_string(),
+            )
+        };
         let sql = format!(
             "SELECT {raw_expr} AS raw_bucket,
                     s.source_name,
                     COALESCE(s.project_id, 0) AS pid,
-                    CASE
-                      WHEN mm.c = 1 THEN mm.single_model
-                      WHEN mm.c > 1 THEN 'Multiple models'
-                      ELSE COALESCE(NULLIF(s.primary_model, ''), 'unknown')
-                    END AS model_key,
+                    {model_key_expr} AS model_key,
                     COUNT(*) AS sessions,
                     COALESCE(SUM(s.tool_call_count), 0) AS tool_calls,
                     COALESCE(SUM(s.correction_signals), 0) AS corrections,
                     COALESCE(SUM(s.error_signals), 0) AS errors
              FROM sessions s
-             LEFT JOIN (
-                SELECT session_id, COUNT(DISTINCT model) AS c, MIN(model) AS single_model
-                FROM model_usage WHERE model != '<synthetic>' GROUP BY session_id
-             ) mm ON mm.session_id = s.id
+             LEFT JOIN ({mm_subquery}) mm ON mm.session_id = s.id
              WHERE s.started_at IS NOT NULL AND s.started_at != ''
                AND (?1 IS NULL OR substr(s.started_at,1,10) >= ?1)
                AND (?2 IS NULL OR substr(s.started_at,1,10) <= ?2)
@@ -519,26 +605,35 @@ pub fn get_evolution(
 
     // Usage-derived metrics (tokens and estimated cost).
     if granularity == "hour" {
+        // Same attribution rules as `analytics::get_hourly_usage`: events fall
+        // back to the session's primary model, zero-token rows are skipped, and
+        // model names are normalized below before pricing and grouping.
         let sql = "SELECT substr(e.timestamp,1,13) || ':00:00' AS raw_bucket,
-                          COALESCE(e.model, 'unknown') AS model,
-                          COALESCE(s.source_name, 'unknown') AS source_name,
+                          COALESCE(NULLIF(e.model, ''), NULLIF(s.primary_model, ''), 'unknown') AS model,
+                          COALESCE(NULLIF(s.source_name, ''), 'unknown') AS source_name,
                           COALESCE(s.project_id, 0) AS pid,
                           COALESCE(SUM(e.input_tokens), 0),
                           COALESCE(SUM(e.output_tokens), 0),
                           COALESCE(SUM(e.cache_read_tokens), 0),
-                          COALESCE(SUM(e.cache_write_tokens), 0)
+                          COALESCE(SUM(e.cache_write_tokens), 0),
+                          COALESCE(SUM(e.cache_write_1h_tokens), 0),
+                          SUM(e.cost_usd)
                    FROM events e
                    LEFT JOIN sessions s ON s.id = e.session_id
-                   WHERE e.timestamp IS NOT NULL AND e.timestamp != ''
-                     AND COALESCE(e.model, '') != '<synthetic>'
+                   WHERE e.timestamp IS NOT NULL AND e.timestamp >= '2020-01-01'
+                     AND (e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens) > 0
                      AND (?1 IS NULL OR substr(e.timestamp,1,10) >= ?1)
                      AND (?2 IS NULL OR substr(e.timestamp,1,10) <= ?2)
-                   GROUP BY raw_bucket, model, source_name, pid";
+                   GROUP BY raw_bucket, model, source_name, pid, e.cost_usd IS NULL";
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(params![range.from, range.to])?;
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
-            let model: String = row.get(1)?;
+            let raw_model: String = row.get(1)?;
+            let model = crate::adapters::normalize_model_name(&raw_model).unwrap_or(raw_model);
+            if model.eq_ignore_ascii_case("<synthetic>") {
+                continue;
+            }
             let source: String = row.get(2)?;
             let pid: i64 = row.get(3)?;
             let in_tok: i64 = row.get(4)?;
@@ -546,9 +641,21 @@ pub fn get_evolution(
             let cache_r: i64 = row.get(6)?;
             let cache_w: i64 = row.get(7)?;
             let tokens = in_tok + out_tok;
-            let cost = pricing::estimate_cost_usd(&model, in_tok, out_tok, cache_r, cache_w)
-                .cost_usd
-                .unwrap_or(0.0);
+            let cached = cache_r + cache_w;
+            let cost = match row.get::<_, Option<f64>>(9)? {
+                Some(cost) => cost,
+                None => crate::rates::table()
+                    .cost(&crate::rates::Usage {
+                        model: &model,
+                        input: in_tok,
+                        output: out_tok,
+                        cache_read: cache_r,
+                        cache_write: cache_w,
+                        cache_write_1h: row.get(8)?,
+                        ..Default::default()
+                    })
+                    .unwrap_or(0.0),
+            };
             let Some(bkey) = bucket_key(&raw, &granularity) else {
                 continue;
             };
@@ -556,25 +663,29 @@ pub fn get_evolution(
                 continue;
             };
             buckets[idx].tokens += tokens;
+            buckets[idx].cache_tokens += cached;
             buckets[idx].cost_usd += cost;
-            if matches!(metric, Metric::Tokens | Metric::Cost) {
+            if matches!(
+                metric,
+                Metric::Tokens | Metric::TokensWithCache | Metric::Cost
+            ) {
                 let (key, label) = key_for(&source, pid, &model);
                 series_labels.entry(key.clone()).or_insert(label);
                 let values = series_values
                     .entry(key)
                     .or_insert_with(|| vec![0.0; buckets.len()]);
-                values[idx] += if metric == Metric::Tokens {
-                    tokens as f64
-                } else {
-                    cost
+                values[idx] += match metric {
+                    Metric::Tokens => tokens as f64,
+                    Metric::TokensWithCache => (tokens + cached) as f64,
+                    _ => cost,
                 };
             }
-            let _ = cache_w;
         }
     } else {
         let sql = "SELECT mu.day, mu.model, COALESCE(s.source_name, 'unknown'), COALESCE(s.project_id, 0),
                           COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0),
-                          COALESCE(SUM(mu.estimated_cost_usd), 0.0)
+                          COALESCE(SUM(mu.estimated_cost_usd), 0.0),
+                          COALESCE(SUM(mu.cache_read_tokens + mu.cache_write_tokens), 0)
                    FROM model_usage mu
                    LEFT JOIN sessions s ON s.id = mu.session_id
                    WHERE mu.day != '1970-01-01'
@@ -591,6 +702,7 @@ pub fn get_evolution(
             let pid: i64 = row.get(3)?;
             let tokens: i64 = row.get(4)?;
             let cost: f64 = row.get(5)?;
+            let cached: i64 = row.get(6)?;
             let Some(bkey) = bucket_key(&raw, &granularity) else {
                 continue;
             };
@@ -598,17 +710,21 @@ pub fn get_evolution(
                 continue;
             };
             buckets[idx].tokens += tokens;
+            buckets[idx].cache_tokens += cached;
             buckets[idx].cost_usd += cost;
-            if matches!(metric, Metric::Tokens | Metric::Cost) {
+            if matches!(
+                metric,
+                Metric::Tokens | Metric::TokensWithCache | Metric::Cost
+            ) {
                 let (key, label) = key_for(&source, pid, &model);
                 series_labels.entry(key.clone()).or_insert(label);
                 let values = series_values
                     .entry(key)
                     .or_insert_with(|| vec![0.0; buckets.len()]);
-                values[idx] += if metric == Metric::Tokens {
-                    tokens as f64
-                } else {
-                    cost
+                values[idx] += match metric {
+                    Metric::Tokens => tokens as f64,
+                    Metric::TokensWithCache => (tokens + cached) as f64,
+                    _ => cost,
                 };
             }
         }
@@ -741,12 +857,12 @@ fn build_source_history(
             "SELECT COALESCE(s.source_name, 'unknown'),
                     COALESCE(SUM(CASE WHEN (?1 IS NULL OR mu.day >= ?1)
                                        AND (?2 IS NULL OR mu.day <= ?2)
-                                      THEN mu.input_tokens + mu.output_tokens ELSE 0 END), 0),
+                                      THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN (?1 IS NULL OR mu.day >= ?1)
                                        AND (?2 IS NULL OR mu.day <= ?2)
                                       THEN mu.estimated_cost_usd ELSE 0 END), 0.0),
                     COALESCE(SUM(CASE WHEN mu.day >= ?3 AND mu.day <= ?4
-                                      THEN mu.input_tokens + mu.output_tokens ELSE 0 END), 0)
+                                      THEN mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens ELSE 0 END), 0)
              FROM model_usage mu
              LEFT JOIN sessions s ON s.id = mu.session_id
              WHERE mu.day != '1970-01-01' AND mu.model != '<synthetic>'
@@ -812,7 +928,7 @@ fn build_model_history(conn: &Connection, range: &DateRange) -> Result<Vec<Model
         let mut stmt = conn.prepare(
             "SELECT model, substr(day,1,7) AS month,
                     COUNT(DISTINCT session_id),
-                    COALESCE(SUM(input_tokens + output_tokens), 0),
+                    COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
                     COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM model_usage
              WHERE day != '1970-01-01' AND model != '<synthetic>'
@@ -846,7 +962,7 @@ fn build_model_history(conn: &Connection, range: &DateRange) -> Result<Vec<Model
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(output_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(input_tokens + output_tokens), 0),
+                COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
                 COALESCE(SUM(estimated_cost_usd), 0.0)
          FROM model_usage
          WHERE day != '1970-01-01' AND model != '<synthetic>'
@@ -1007,7 +1123,7 @@ fn build_project_lifecycle(
     {
         let mut stmt = conn.prepare(
             "SELECT s.project_id, mu.model,
-                    COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0),
+                    COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens), 0),
                     COALESCE(SUM(mu.estimated_cost_usd), 0.0)
              FROM model_usage mu
              JOIN sessions s ON s.id = mu.session_id

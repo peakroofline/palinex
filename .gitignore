@@ -50,3 +50,6 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Private planning notes (never published)
+/docs/internal/

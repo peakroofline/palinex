@@ -18,6 +18,7 @@ pub mod builder;
 pub mod grounded;
 pub mod leaderboard;
 pub mod model_advisor;
+pub mod python_exec;
 pub mod runner;
 pub mod schema;
 pub mod suite_builder;

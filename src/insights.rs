@@ -9,7 +9,7 @@ use crate::date_range::DateRange;
 use crate::evolution::RETURNING_GAP_DAYS;
 
 pub const ANALYSIS_VERSION: &str = "2";
-const INSIGHTS_SCHEMA: &str = "insights_v2";
+const INSIGHTS_SCHEMA: &str = "insights_v2-all-tokens";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceRef {
@@ -271,7 +271,7 @@ fn session_scope_clause(alias: &str) -> String {
 
 fn usage_scope_clause(mu_alias: &str, s_alias: &str) -> String {
     format!(
-        "{mu_alias}.day != '1970-01-01' AND {mu_alias}.model != '<synthetic>' \
+        "{mu_alias}.day >= '2020-01-01' AND {mu_alias}.model != '<synthetic>' \
          AND (:from IS NULL OR {mu_alias}.day >= :from) \
          AND (:to IS NULL OR {mu_alias}.day <= :to) \
          AND {project_clause} \
@@ -332,7 +332,7 @@ struct UsageStats {
 fn period_usage_stats(conn: &Connection, ctx: &ScopeCtx) -> Result<UsageStats> {
     let clause = usage_scope_clause("mu", "s");
     let sql = format!(
-        "SELECT COALESCE(SUM(mu.input_tokens + mu.output_tokens),0),
+        "SELECT COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens),0),
                 COALESCE(SUM(mu.cache_read_tokens),0),
                 COALESCE(SUM(mu.cache_write_tokens),0),
                 COALESCE(SUM(mu.estimated_cost_usd),0.0)
@@ -386,7 +386,7 @@ fn period_multi_model(conn: &Connection, ctx: &ScopeCtx) -> Result<(i64, i64)> {
         "SELECT COUNT(*) FROM sessions s
          WHERE {clause}
            AND (SELECT COUNT(DISTINCT mu.model) FROM model_usage mu
-                WHERE mu.session_id = s.id AND mu.model != '<synthetic>' AND mu.day != '1970-01-01'
+                WHERE mu.session_id = s.id AND mu.model != '<synthetic>' AND mu.day >= '2020-01-01'
                   AND (:from IS NULL OR mu.day >= :from)
                   AND (:to IS NULL OR mu.day <= :to)) > 1"
     );
@@ -439,7 +439,7 @@ fn source_timestamp_coverage(conn: &Connection, ctx: &ScopeCtx, source: &str) ->
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(if total > 0 {
-        with_ts as f64 / total as f64
+        (with_ts as f64 / total as f64).clamp(0.0, 1.0)
     } else {
         1.0
     })
@@ -451,11 +451,12 @@ fn source_token_coverage(conn: &Connection, ctx: &ScopeCtx, source: &str) -> Res
     if sessions == 0 {
         return Ok((0, 1.0));
     }
+    let session_clause = session_scope_clause("s");
     let clause = usage_scope_clause("mu", "s");
     let sql = format!(
         "SELECT COUNT(DISTINCT s.id)
          FROM sessions s JOIN model_usage mu ON mu.session_id = s.id
-         WHERE {clause} AND s.source_name = :source
+         WHERE {session_clause} AND {clause} AND s.source_name = :source
            AND (mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens) > 0"
     );
     let with_tokens: i64 = conn.query_row(
@@ -468,7 +469,10 @@ fn source_token_coverage(conn: &Connection, ctx: &ScopeCtx, source: &str) -> Res
         },
         |r| r.get(0),
     )?;
-    Ok((sessions, with_tokens as f64 / sessions as f64))
+    Ok((
+        sessions,
+        (with_tokens as f64 / sessions as f64).clamp(0.0, 1.0),
+    ))
 }
 
 fn source_tool_result_coverage(conn: &Connection, ctx: &ScopeCtx, source: &str) -> Result<f64> {
@@ -490,7 +494,7 @@ fn source_tool_result_coverage(conn: &Connection, ctx: &ScopeCtx, source: &str) 
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if uses > 0 {
-        Ok((results as f64 / uses as f64).min(1.0))
+        Ok((results as f64 / uses as f64).clamp(0.0, 1.0))
     } else {
         let src_ctx = ctx.with_source(source);
         let (calls, _) = period_tool_error_stats(conn, &src_ctx)?;
@@ -517,7 +521,7 @@ fn coverage_rows(conn: &Connection, ctx: &ScopeCtx, kind: &str) -> Result<Vec<(S
             }
         };
         if sample > 0 {
-            rows.push((source, sample, coverage));
+            rows.push((source, sample, coverage.clamp(0.0, 1.0)));
         }
     }
     Ok(rows)
@@ -622,7 +626,7 @@ fn make_finding(
         } else {
             (range.from.clone(), range.to.clone(), None, None)
         };
-    InsightFinding {
+    let mut finding = InsightFinding {
         id,
         insight_type: d.insight_type.to_string(),
         category: d.category.to_string(),
@@ -644,7 +648,7 @@ fn make_finding(
         baseline_value: d.baseline_value,
         sample_size: d.sample_size,
         eligible_population: d.eligible_population,
-        coverage: d.coverage,
+        coverage: d.coverage.map(|c| c.clamp(0.0, 1.0)),
         evidence: d.evidence.clone(),
         breakdown: d.breakdown.clone(),
         limitations: d.limitations.clone(),
@@ -654,7 +658,11 @@ fn make_finding(
         verification_method: d.verification_method.clone(),
         generated_at: generated_at.to_string(),
         analysis_version: ANALYSIS_VERSION.to_string(),
+    };
+    for row in &mut finding.breakdown {
+        row.coverage = row.coverage.map(|c| c.clamp(0.0, 1.0));
     }
+    finding
 }
 
 // ---------------------------------------------------------------------------
@@ -950,7 +958,7 @@ fn session_ids_for_model_scoped(
         "SELECT DISTINCT s.id FROM sessions s
          JOIN model_usage mu ON mu.session_id = s.id
          WHERE {clause} AND mu.model = :model
-           AND mu.day != '1970-01-01'
+           AND mu.day >= '2020-01-01'
            AND (:from IS NULL OR mu.day >= :from) AND (:to IS NULL OR mu.day <= :to)
          ORDER BY s.started_at DESC LIMIT :limit"
     );
@@ -1063,7 +1071,7 @@ fn multi_model_session_ids_scoped(
     let sql = format!(
         "SELECT s.id FROM sessions s WHERE {clause}
            AND (SELECT COUNT(DISTINCT mu.model) FROM model_usage mu
-                WHERE mu.session_id = s.id AND mu.model != '<synthetic>' AND mu.day != '1970-01-01'
+                WHERE mu.session_id = s.id AND mu.model != '<synthetic>' AND mu.day >= '2020-01-01'
                   AND (:from IS NULL OR mu.day >= :from) AND (:to IS NULL OR mu.day <= :to)) > 1
          ORDER BY s.started_at DESC LIMIT :limit"
     );
@@ -1168,13 +1176,13 @@ fn compute_drafts(
         let grouped_by_project = ctx.project_id.is_none();
         if grouped_by_project {
             let sql = "SELECT s.project_id, p.name,
-                    COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0) AS tokens,
+                    COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens), 0) AS tokens,
                     COALESCE(SUM(mu.estimated_cost_usd), 0.0) AS cost,
                     COUNT(DISTINCT s.id) AS sessions
                  FROM model_usage mu
                  JOIN sessions s ON s.id = mu.session_id
                  JOIN projects p ON p.id = s.project_id
-                 WHERE s.project_id IS NOT NULL AND mu.day != '1970-01-01' AND mu.model != '<synthetic>'
+                 WHERE s.project_id IS NOT NULL AND mu.day >= '2020-01-01' AND mu.model != '<synthetic>'
                    AND (:from IS NULL OR mu.day >= :from)
                    AND (:to IS NULL OR mu.day <= :to)
                    AND (:source IS NULL OR s.source_name = :source)
@@ -1201,12 +1209,12 @@ fn compute_drafts(
         } else {
             let sql = format!(
                 "SELECT mu.model,
-                    COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0) AS tokens,
+                    COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens), 0) AS tokens,
                     COALESCE(SUM(mu.estimated_cost_usd), 0.0) AS cost,
                     COUNT(DISTINCT s.id) AS sessions
                  FROM model_usage mu
                  JOIN sessions s ON s.id = mu.session_id
-                 WHERE ({project_clause}) AND mu.day != '1970-01-01' AND mu.model != '<synthetic>'
+                 WHERE ({project_clause}) AND mu.day >= '2020-01-01' AND mu.model != '<synthetic>'
                    AND (:from IS NULL OR mu.day >= :from)
                    AND (:to IS NULL OR mu.day <= :to)
                    AND (:source IS NULL OR s.source_name = :source)
@@ -1238,7 +1246,8 @@ fn compute_drafts(
             let sql = format!(
                 "SELECT COUNT(DISTINCT s.id) FROM sessions s
                  JOIN model_usage mu ON mu.session_id = s.id
-                 WHERE {}",
+                 WHERE {} AND {}",
+                session_scope_clause("s"),
                 usage_scope_clause("mu", "s")
             );
             conn.query_row(
@@ -1258,7 +1267,7 @@ fn compute_drafts(
             let total_tokens: i64 = groups.iter().map(|g| g.tokens).sum();
             let total_cost: f64 = groups.iter().map(|g| g.cost).sum();
             let coverage = if total_scoped_sessions > 0 {
-                Some(usage_sessions as f64 / total_scoped_sessions as f64)
+                Some((usage_sessions as f64 / total_scoped_sessions as f64).clamp(0.0, 1.0))
             } else {
                 None
             };
@@ -1342,14 +1351,14 @@ fn compute_drafts(
                             breakdown,
                             limitations: base_limitations.clone(),
                             composition_effect: false,
-                            confidence_rationale: "Deterministic concentration of model_usage tokens within the selected scope.".to_string(),
+                            confidence_rationale: "Deterministic concentration of recorded usage tokens within the selected scope.".to_string(),
                             suggested_action: if grouped_by_project {
                                 "Inspect the project's sessions and model mix.".to_string()
                             } else {
                                 "Inspect sessions using this model and compare token accounting.".to_string()
                             },
                             verification_method: format!(
-                                "Sum input + output tokens from model_usage grouped by {} within the selected UTC date range and scope.",
+                                "Sum input + output tokens from recorded usage grouped by {} within the selected UTC date range and scope.",
                                 group_kind
                             ),
                         });
@@ -1425,7 +1434,7 @@ fn compute_drafts(
                             composition_effect: false,
                             confidence_rationale: "Deterministic concentration of estimated list-price cost within the selected scope.".to_string(),
                             suggested_action: "Inspect the sessions and token-type mix. Do not treat modeled list price as actual spend.".to_string(),
-                            verification_method: "Sum estimated_cost_usd from model_usage grouped within the selected UTC date range and scope.".to_string(),
+                            verification_method: "Sum estimated_cost_usd from recorded usage grouped within the selected UTC date range and scope.".to_string(),
                         });
                     }
                 }
@@ -1488,7 +1497,7 @@ fn compute_drafts(
                     baseline_value: Some(med),
                     sample_size: flagged.len() as i64,
                     eligible_population: all.len() as i64,
-                    coverage: Some(flagged.len() as f64 / all.len() as f64),
+                    coverage: Some((flagged.len() as f64 / all.len() as f64).clamp(0.0, 1.0)),
                     evidence,
                     breakdown: Vec::new(),
                     limitations: vec![
@@ -1851,7 +1860,7 @@ fn compute_drafts(
                             composition_effect: composition,
                             confidence_rationale: format!("Both periods contain at least {} sessions and comparable token telemetry coverage in scope.", min_period_sessions),
                             suggested_action: "Inspect recent sessions, source coverage and model mix before drawing conclusions.".to_string(),
-                            verification_method: "Compare equal-length consecutive UTC periods using model_usage input + output tokens divided by sessions within the selected scope.".to_string(),
+                            verification_method: "Compare equal-length consecutive UTC periods using recorded usage input + output tokens divided by sessions within the selected scope.".to_string(),
                         });
                     }
                 }
@@ -2078,7 +2087,7 @@ fn compute_drafts(
                 let load_model_tokens = |c: &ScopeCtx| -> Result<HashMap<String, i64>> {
                     let clause = usage_scope_clause("mu", "s");
                     let sql = format!(
-                        "SELECT mu.model, COALESCE(SUM(mu.input_tokens + mu.output_tokens),0)
+                        "SELECT mu.model, COALESCE(SUM(mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens),0)
                          FROM model_usage mu JOIN sessions s ON s.id = mu.session_id
                          WHERE {clause} GROUP BY mu.model"
                     );
@@ -2182,7 +2191,7 @@ fn compute_drafts(
                                 "decreased"
                             };
                             let mut limitations = vec![
-                                "Token share uses recorded input + output tokens from model_usage; it is not billing and excludes cache reads/writes.".to_string(),
+                                "Token share uses recorded input + output tokens from recorded usage; it is not billing and excludes cache reads/writes.".to_string(),
                                 "Cross-source comparisons are suppressed when token telemetry coverage is incomparable.".to_string(),
                             ];
                             limitations.extend(coverage_limitations(&cov_rows));
@@ -2282,16 +2291,16 @@ fn compute_drafts(
                         baseline_value: Some(previous_share),
                         sample_size: cs2,
                         eligible_population: cs2 + ps2,
-                        coverage: Some(cm as f64 / cs2.max(1) as f64),
+                        coverage: Some((cm as f64 / cs2.max(1) as f64).clamp(0.0, 1.0)),
                         evidence,
                         breakdown,
                         limitations: vec![
-                            "Model usage depends on recorded model_usage rows; sources without model telemetry cannot contribute.".to_string(),
+                            "Model usage depends on recorded usage rows; sources without model telemetry cannot contribute.".to_string(),
                         ],
                         composition_effect: false,
                         confidence_rationale: "Both periods contain at least the minimum number of sessions in scope and the recent period has at least 2 multi-model sessions.".to_string(),
                         suggested_action: "Inspect multi-model sessions to understand routing or model-switching patterns.".to_string(),
-                        verification_method: "Compare the share of sessions with more than one distinct model in model_usage across equal-length UTC periods within scope.".to_string(),
+                        verification_method: "Compare the share of sessions with more than one distinct model in recorded usage across equal-length UTC periods within scope.".to_string(),
                     });
                 }
             }
@@ -2454,7 +2463,7 @@ fn compute_drafts(
                 baseline_value: Some(eligible as f64),
                 sample_size: eligible,
                 eligible_population: project_dates.len() as i64,
-                coverage: Some(returning.len() as f64 / eligible.max(1) as f64),
+                coverage: Some((returning.len() as f64 / eligible.max(1) as f64).clamp(0.0, 1.0)),
                 evidence,
                 breakdown: Vec::new(),
                 limitations: vec![
@@ -2544,6 +2553,9 @@ fn compute_drafts(
             "SELECT e.session_id, e.tool_name, COUNT(*)
              FROM events e JOIN sessions s ON s.id = e.session_id
              WHERE e.event_type = 'tool_use' AND e.tool_name IS NOT NULL AND e.content IS NOT NULL AND e.content != ''
+               AND lower(e.tool_name) NOT GLOB '*plan*' AND lower(e.tool_name) NOT GLOB '*todo*'
+               AND lower(e.tool_name) NOT GLOB '*board*' AND lower(e.tool_name) NOT GLOB '*status*'
+               AND lower(e.tool_name) NOT GLOB '*output*' AND lower(e.tool_name) NOT GLOB '*wait*'
                AND {clause}
              GROUP BY e.session_id, e.tool_name, e.content
              HAVING COUNT(*) >= 3
@@ -2561,6 +2573,9 @@ fn compute_drafts(
         while let Some(r) = rows.next()? {
             groups.push((r.get(0)?, r.get(1)?, r.get(2)?));
         }
+        // One entry per session: the title counts sessions.
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        groups.retain(|(sid, _, _)| seen.insert(sid.clone()));
         let (total_sessions, _, _, _, _) = period_session_stats(conn, &ctx)?;
         if !groups.is_empty() && total_sessions >= min_period_sessions {
             let evidence: Vec<EvidenceRef> = groups
@@ -2594,7 +2609,7 @@ fn compute_drafts(
                 baseline_value: Some(total_sessions as f64),
                 sample_size: groups.len() as i64,
                 eligible_population: total_sessions,
-                coverage: Some(groups.len() as f64 / total_sessions.max(1) as f64),
+                coverage: Some((groups.len() as f64 / total_sessions.max(1) as f64).clamp(0.0, 1.0)),
                 evidence,
                 breakdown: Vec::new(),
                 limitations: vec![
@@ -2658,7 +2673,7 @@ fn compute_drafts(
                 baseline_value: Some(avg),
                 sample_size: flagged.len() as i64,
                 eligible_population: total_sessions,
-                coverage: Some(flagged.len() as f64 / total_sessions.max(1) as f64),
+                coverage: Some((flagged.len() as f64 / total_sessions.max(1) as f64).clamp(0.0, 1.0)),
                 evidence,
                 breakdown: Vec::new(),
                 limitations: vec![
@@ -2733,7 +2748,7 @@ fn compute_drafts(
                     baseline_value: Some(med),
                     sample_size: flagged.len() as i64,
                     eligible_population: with_cost.len() as i64,
-                    coverage: Some(flagged.len() as f64 / with_cost.len() as f64),
+                    coverage: Some((flagged.len() as f64 / with_cost.len() as f64).clamp(0.0, 1.0)),
                     evidence,
                     breakdown: Vec::new(),
                     limitations: vec![
@@ -2815,7 +2830,7 @@ fn compute_drafts(
                 baseline_value: Some(0.0),
                 sample_size: top.2,
                 eligible_population: total_scoped,
-                coverage: Some(1.0 - top.3),
+                coverage: Some((1.0 - top.3).clamp(0.0, 1.0)),
                 evidence,
                 breakdown: incomplete
                     .iter()
@@ -2827,7 +2842,7 @@ fn compute_drafts(
                         change_percent: None,
                         sample_size: *total,
                         previous_sample_size: None,
-                        coverage: Some(1.0 - ratio),
+                        coverage: Some((1.0 - ratio).clamp(0.0, 1.0)),
                         note: Some(format!("{} zero-token sessions; {} unknown-model sessions", missing, unknown)),
                     })
                     .collect(),

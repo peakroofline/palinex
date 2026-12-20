@@ -425,7 +425,7 @@ pub fn verify_template_instance(instance: &TemplateInstance) -> Result<TemplateV
 }
 
 /// Evidence-backed stress knobs applied while instantiating a template.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TemplateStressParams {
     #[serde(default)]
     pub duplicate_boost: bool,
@@ -435,6 +435,19 @@ pub struct TemplateStressParams {
     pub boundary_boost: bool,
     #[serde(default)]
     pub falsy_boost: bool,
+    #[serde(default)]
+    pub edge_cases: Vec<String>,
+}
+
+fn has_edge_case(params: Option<&TemplateStressParams>, name: &str) -> bool {
+    params
+        .map(|params| {
+            params
+                .edge_cases
+                .iter()
+                .any(|edge| edge.trim().eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(false)
 }
 
 /// Instantiate one template deterministically from `(template_id, seed, difficulty)`.
@@ -907,6 +920,65 @@ fn build_nested_json_rollup(
         }
     }
 
+    if has_edge_case(params, "missing_timestamp") {
+        let mut record = Map::new();
+        record.insert(
+            "event_id".to_string(),
+            Value::String(format!("{}-mt", id_prefix)),
+        );
+        record.insert("model".to_string(), Value::String("unknown".to_string()));
+        record.insert(
+            "input_tokens".to_string(),
+            json!(42 + rng.next_range(40) as i64),
+        );
+        record.insert("cache_read_tokens".to_string(), json!(3));
+        record.insert("output_tokens".to_string(), json!(7));
+        records.push(Value::Object(record));
+    }
+    if has_edge_case(params, "missing_model_key") {
+        let mut record = Map::new();
+        record.insert(
+            "event_id".to_string(),
+            Value::String(format!("{}-mm", id_prefix)),
+        );
+        record.insert(
+            "timestamp".to_string(),
+            Value::String(format!("{}T08:30:00Z", base_date)),
+        );
+        record.insert(
+            "input_tokens".to_string(),
+            json!(70 + rng.next_range(30) as i64),
+        );
+        record.insert("cache_read_tokens".to_string(), json!(0));
+        record.insert("output_tokens".to_string(), json!(9));
+        records.push(Value::Object(record));
+    }
+    if has_edge_case(params, "null_field_value") {
+        let mut record = Map::new();
+        record.insert(
+            "event_id".to_string(),
+            Value::String(format!("{}-nf", id_prefix)),
+        );
+        record.insert(
+            "timestamp".to_string(),
+            Value::String(format!("{}T09:15:00Z", base_date)),
+        );
+        record.insert("model".to_string(), Value::Null);
+        record.insert("input_tokens".to_string(), Value::Null);
+        record.insert("cache_read_tokens".to_string(), Value::Null);
+        record.insert("output_tokens".to_string(), json!(0));
+        records.push(Value::Object(record));
+    }
+    if has_edge_case(params, "duplicate_key") || has_edge_case(params, "duplicate_event_id") {
+        let source = records.first().cloned().unwrap_or_else(|| json!({}));
+        let mut dup_map = source.as_object().cloned().unwrap_or_default();
+        dup_map.insert(
+            "input_tokens".to_string(),
+            json!(value_i64(&source, "input_tokens") + 9),
+        );
+        records.push(Value::Object(dup_map));
+    }
+
     let input_json = serde_json::to_string_pretty(&Value::Array(records.clone()))?;
     let expected = build_rollup_output(&records, false, false, false);
     let mutants = vec![
@@ -1075,6 +1147,23 @@ fn build_utc_range_window(
             (end_date + ChronoDuration::days(1), 0, 0, 0),
         ]);
     }
+    if has_edge_case(params, "session_crosses_midnight") {
+        timestamp_specs.extend([
+            (base_date, 0, 0, 1),
+            (base_date - ChronoDuration::days(1), 23, 59, 59),
+        ]);
+    }
+    if has_edge_case(params, "inclusive_window_boundary")
+        || has_edge_case(params, "exclusive_window_boundary")
+    {
+        timestamp_specs.extend([(base_date, 0, 0, 0), (end_date, 23, 59, 59)]);
+    }
+    if has_edge_case(params, "timezone_boundary") {
+        timestamp_specs.extend([
+            (base_date, 23, 59, 59),
+            (end_date + ChronoDuration::days(1), 0, 0, 0),
+        ]);
+    }
 
     let mut records: Vec<Value> = Vec::new();
     for (idx, (date, hour, minute, second)) in timestamp_specs.into_iter().enumerate() {
@@ -1084,6 +1173,12 @@ fn build_utc_range_window(
             "id": format!("{}-{:02}", id_prefix, idx),
             "timestamp": timestamp,
             "amount": amount,
+        }));
+    }
+    if has_edge_case(params, "missing_timestamp") {
+        records.push(json!({
+            "id": format!("{}-mt", id_prefix),
+            "amount": 55,
         }));
     }
     rng.shuffle(&mut records);
@@ -1122,7 +1217,7 @@ Input JSON:
 
 Rules:
 1. Each query has from and to dates in YYYY-MM-DD. The window is inclusive of both from and to in UTC.
-2. A record is included when the first 10 characters of its timestamp (its UTC date) satisfy from <= date <= to. Records may appear out of order in the input.
+2. A record is included when the first 10 characters of its timestamp (its UTC date) satisfy from <= date <= to. Records may appear out of order in the input. Bucket any record with a missing or empty timestamp under the empty string key "".
 3. For every query, by_day must contain one entry for every inclusive calendar day from from through to, in ascending date order, including days with zero matching records. Each by_day entry has keys date, count, total_amount.
 4. Empty windows are zero-safe: count is 0, total_amount is 0, included_ids is [], and by_day still lists every day in the window with count 0 and total_amount 0.
 5. included_ids lists matching record ids sorted by timestamp ascending, then id ascending.
@@ -1712,6 +1807,24 @@ fn build_buggy_config_fallback(
                 }),
             ),
         ]);
+    }
+    if has_edge_case(params, "empty_string_override") {
+        cases.push((
+            "edge_empty_string_override".to_string(),
+            json!({"label": ""}),
+        ));
+    }
+    if has_edge_case(params, "zero_value_override") {
+        cases.push((
+            "edge_zero_value_override".to_string(),
+            json!({"timeout_ms": 0, "retries": 0, "enable_cache": false}),
+        ));
+    }
+    if has_edge_case(params, "null_fallback_only") {
+        cases.push((
+            "edge_null_fallback_only".to_string(),
+            json!({"timeout_ms": null, "label": null}),
+        ));
     }
     rng.shuffle(&mut cases);
 
@@ -2352,7 +2465,7 @@ fn build_mini_repo_localization(seed: u64, difficulty: &str) -> Result<TemplateI
     prompt.push_str("\nReturn only a JSON object with exactly these keys:\n");
     prompt.push_str("{\n  \"root_cause_file\": \"<repo-relative path>\",\n  \"symbol\": \"<function or constant name in root_cause_file>\",\n  \"affected_callers\": [\"<path>:<symbol>\"],\n  \"fix_invariant\": \"<INVARIANT-ID from AGENTS.md>\"\n}\n");
     prompt.push_str(
-        "Sort affected_callers ascending and list only direct callers in the repository.\n",
+        "Sort affected_callers ascending and list only direct callers in the repository. Exclude test files (such as tests/... or *_test.*) when listing direct callers.\n",
     );
 
     let expected = json!({
@@ -3006,6 +3119,7 @@ mod tests {
             missing_field_boost: true,
             boundary_boost: true,
             falsy_boost: true,
+            edge_cases: Vec::new(),
         };
         let difficulties = ["easy", "medium", "hard"];
         let forbidden = [
@@ -3122,5 +3236,45 @@ mod tests {
         assert!(total_count >= 320);
         assert_eq!(total_count, 8 * 40 * 3 * 2);
         assert_eq!(mini_repo_scenarios.len(), REPO_SCENARIOS.len());
+    }
+
+    #[test]
+    fn edge_cases_tighten_targeted_templates_and_verify() {
+        let params = TemplateStressParams {
+            edge_cases: vec![
+                "session_crosses_midnight".to_string(),
+                "missing_timestamp".to_string(),
+                "empty_string_override".to_string(),
+                "duplicate_key".to_string(),
+                "missing_model_key".to_string(),
+                "null_field_value".to_string(),
+                "zero_value_override".to_string(),
+                "null_fallback_only".to_string(),
+                "inclusive_window_boundary".to_string(),
+                "timezone_boundary".to_string(),
+            ],
+            ..Default::default()
+        };
+        for template_id in [
+            TEMPLATE_NESTED_JSON_ROLLUP,
+            TEMPLATE_UTC_RANGE_WINDOW,
+            TEMPLATE_BUGGY_CONFIG_FALLBACK,
+        ] {
+            let base = instantiate_template(template_id, 42, "medium").unwrap();
+            let tightened =
+                instantiate_template_with_params(template_id, 42, "medium", Some(&params)).unwrap();
+            let again =
+                instantiate_template_with_params(template_id, 42, "medium", Some(&params)).unwrap();
+            assert_eq!(tightened.task.prompt, again.task.prompt);
+            assert_eq!(
+                tightened.task.verification_spec_json,
+                again.task.verification_spec_json
+            );
+            assert_ne!(
+                base.task.verification_spec_json, tightened.task.verification_spec_json,
+                "{template_id} edge cases must tighten generated fixtures"
+            );
+            verify_template_instance(&tightened).unwrap();
+        }
     }
 }

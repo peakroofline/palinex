@@ -1,0 +1,54 @@
+{
+  "description": "Synthetic fixture reproducing non-monotonic output-budget coverage: 512 -> 40% (2/5), 1024 -> 100% (5/5), 2048 -> 60% (3/5), 4096 -> 100% (5/5). Cost fields are intentionally 0.0 with a non-free model so missing cost must remain unknown.",
+  "benchmark_id": 1,
+  "runs": [
+    {
+      "id": 1,
+      "max_output_tokens": 512,
+      "created_at": "2026-01-01T10:00:00Z",
+      "results": [
+        { "status": "passed", "latency_ms": 110, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 120, "cost_usd": 0.0 },
+        { "status": "error", "latency_ms": 0, "cost_usd": 0.0, "error_message": "provider response truncated (finish_reason=length)" },
+        { "status": "error", "latency_ms": 0, "cost_usd": 0.0, "error_message": "provider response truncated (finish_reason=length)" },
+        { "status": "error", "latency_ms": 0, "cost_usd": 0.0, "error_message": "provider response truncated (finish_reason=length)" }
+      ]
+    },
+    {
+      "id": 2,
+      "max_output_tokens": 1024,
+      "created_at": "2026-01-01T11:00:00Z",
+      "results": [
+        { "status": "passed", "latency_ms": 150, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 160, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 170, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 180, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 190, "cost_usd": 0.0 }
+      ]
+    },
+    {
+      "id": 3,
+      "max_output_tokens": 2048,
+      "created_at": "2026-01-01T12:00:00Z",
+      "results": [
+        { "status": "passed", "latency_ms": 210, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 220, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 230, "cost_usd": 0.0 },
+        { "status": "failed", "latency_ms": 240, "cost_usd": 0.0 },
+        { "status": "failed", "latency_ms": 250, "cost_usd": 0.0 }
+      ]
+    },
+    {
+      "id": 4,
+      "max_output_tokens": 4096,
+      "created_at": "2026-01-01T13:00:00Z",
+      "results": [
+        { "status": "passed", "latency_ms": 310, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 320, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 330, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 340, "cost_usd": 0.0 },
+        { "status": "passed", "latency_ms": 350, "cost_usd": 0.0 }
+      ]
+    }
+  ]
+}

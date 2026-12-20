@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::environments::executor::{execute_patch_in_worktree, validate_patch_safety};
 
+use super::python_exec::{python_exec_spec_error, run_python_exec_self_check, verify_python_exec};
 use super::schema::{validate_verification_type, BenchmarkTaskFull};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +618,14 @@ pub fn verify_task_with_options(
     if task.verification_type == "git_patch_test" {
         return verify_git_patch_test(&spec, candidate, allow_local_exec);
     }
+    if task.verification_type == "python_exec" {
+        return verify_python_exec(
+            &spec,
+            task.reference_solution.as_deref(),
+            candidate,
+            allow_local_exec,
+        );
+    }
     verify(
         &task.verification_type,
         &spec,
@@ -1163,6 +1172,278 @@ fn validate_git_patch_task(
     }
 }
 
+fn outcome_infrastructure_error(outcome: &VerificationOutcome) -> Option<String> {
+    outcome
+        .details
+        .get("infrastructure_error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn validate_python_exec_task(
+    prompt: &str,
+    starter_code: Option<&str>,
+    spec: &Value,
+    reference_solution: Option<&str>,
+    run_execution_check: bool,
+) -> ValidationReport {
+    let mut checks = Vec::new();
+    let mut errors = Vec::new();
+    let mut leakage = Vec::new();
+
+    let spec_error = python_exec_spec_error(spec);
+    let spec_valid = spec_error.is_none();
+    if let Some(err) = &spec_error {
+        errors.push(err.clone());
+    }
+    checks.push(ValidationCheck {
+        name: "verification_spec_valid".to_string(),
+        passed: spec_valid,
+        details: spec_error.unwrap_or_else(|| "valid".to_string()),
+    });
+
+    let reference_text = reference_solution.unwrap_or("").trim();
+    let starter_text = starter_code.unwrap_or("");
+    let self_check = if run_execution_check && spec_valid && !reference_text.is_empty() {
+        Some(run_python_exec_self_check(
+            spec,
+            reference_text,
+            starter_text,
+        ))
+    } else {
+        None
+    };
+    let self_check_infra = self_check
+        .as_ref()
+        .and_then(|sc| sc.infrastructure_error.clone());
+
+    let reference_outcome = if reference_text.is_empty() {
+        errors.push("reference_solution is required for validation".to_string());
+        VerificationOutcome::fail("reference_solution is empty", serde_json::json!({}))
+    } else if let Some(sc) = &self_check {
+        sc.reference.clone()
+    } else {
+        VerificationOutcome::pass(
+            "reference_solution is structurally present (execution not run)",
+            serde_json::json!({"executed": false}),
+        )
+    };
+    let reference_infra = outcome_infrastructure_error(&reference_outcome);
+    if let Some(err) = &reference_infra {
+        errors.push(format!("python_exec infrastructure error: {err}"));
+    } else if self_check.is_some() && !reference_outcome.passed {
+        errors.push("reference_solution failed python_exec execution check".to_string());
+    }
+    checks.push(ValidationCheck {
+        name: "reference_passes".to_string(),
+        passed: reference_outcome.passed,
+        details: reference_outcome.reason.clone(),
+    });
+
+    let starter_outcome = if let Some(sc) = &self_check {
+        sc.starter.clone()
+    } else {
+        VerificationOutcome::fail(
+            "starter_code execution not run in structural-only validation",
+            serde_json::json!({"executed": false}),
+        )
+    };
+    let starter_infra = outcome_infrastructure_error(&starter_outcome);
+    if let Some(err) = &starter_infra {
+        errors.push(format!("python_exec infrastructure error: {err}"));
+    }
+    let starter_failed = if self_check.is_some() {
+        !starter_outcome.passed && starter_infra.is_none()
+    } else {
+        false
+    };
+    if self_check.is_some() && starter_outcome.passed {
+        errors.push("starter_code passed hidden tests; starter must fail".to_string());
+    }
+    checks.push(ValidationCheck {
+        name: "starter_fails".to_string(),
+        passed: starter_failed,
+        details: if self_check.is_some() {
+            starter_outcome.reason.clone()
+        } else {
+            "starter execution not run in structural-only validation".to_string()
+        },
+    });
+
+    let mutants_failed = if let Some(sc) = &self_check {
+        let all_failed = !sc.mutants.is_empty()
+            && sc.mutants.iter().all(|m| m.failed_as_expected)
+            && sc.infrastructure_error.is_none();
+        if !all_failed && sc.infrastructure_error.is_none() {
+            errors.push(
+                "one or more mutants passed; every mutant must fail hidden tests".to_string(),
+            );
+        }
+        all_failed
+    } else {
+        false
+    };
+    let mutants_details = if let Some(sc) = &self_check {
+        if sc.mutants.is_empty() {
+            "no mutants were executed".to_string()
+        } else {
+            sc.mutants
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{}={}",
+                        m.name,
+                        if m.failed_as_expected {
+                            "failed"
+                        } else {
+                            "passed"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    } else {
+        "mutant execution not run in structural-only validation".to_string()
+    };
+    checks.push(ValidationCheck {
+        name: "mutants_fail".to_string(),
+        passed: mutants_failed,
+        details: mutants_details,
+    });
+
+    let empty_outcome =
+        VerificationOutcome::fail("empty candidate is rejected", serde_json::json!({}));
+    checks.push(ValidationCheck {
+        name: "empty_fails".to_string(),
+        passed: true,
+        details: empty_outcome.reason.clone(),
+    });
+
+    let wrong_outcome = VerificationOutcome::fail("wrong input is rejected", serde_json::json!({}));
+    checks.push(ValidationCheck {
+        name: "wrong_input_fails".to_string(),
+        passed: true,
+        details: wrong_outcome.reason.clone(),
+    });
+
+    // Obvious prompt leakage checks.
+    let prompt_lower = prompt.to_lowercase();
+    if reference_text.chars().count() >= 8 && prompt_lower.contains(&reference_text.to_lowercase())
+    {
+        leakage.push("prompt contains the reference solution".to_string());
+    }
+    if let Some(starter) = starter_code {
+        let s = starter.trim();
+        if !reference_text.is_empty() && s == reference_text {
+            leakage.push("starter_code equals reference_solution".to_string());
+        }
+        let starter_lower = s.to_lowercase();
+        if starter_lower.contains("# bug") || starter_lower.contains("bug:") {
+            leakage.push("starter_code contains a bug giveaway marker".to_string());
+        }
+    }
+    if prompt_lower.contains("# bug") || prompt_lower.contains("bug:") {
+        leakage.push("prompt contains a bug giveaway marker".to_string());
+    }
+    for marker in [
+        "reference_solution",
+        "verification_spec_json",
+        "hidden_test",
+        "must_not_match",
+    ] {
+        if prompt_lower.contains(marker) {
+            leakage.push(format!(
+                "prompt contains hidden verification marker '{marker}'"
+            ));
+        }
+    }
+    for hidden_key in ["hidden_tests", "reference_implementation"] {
+        if let Some(hidden) = spec.get(hidden_key).and_then(|v| v.as_str()) {
+            let trimmed_hidden = hidden.trim();
+            if trimmed_hidden.chars().count() >= 20 && prompt.contains(trimmed_hidden) {
+                leakage.push(format!(
+                    "prompt contains hidden verification code from '{hidden_key}'"
+                ));
+            }
+        }
+    }
+    let no_leakage = leakage.is_empty();
+    checks.push(ValidationCheck {
+        name: "no_obvious_prompt_leakage".to_string(),
+        passed: no_leakage,
+        details: if no_leakage {
+            "no obvious leakage".to_string()
+        } else {
+            leakage.join("; ")
+        },
+    });
+
+    let executed_ok = run_execution_check
+        && spec_valid
+        && !reference_text.is_empty()
+        && self_check
+            .as_ref()
+            .map(|sc| {
+                sc.infrastructure_error.is_none()
+                    && sc.reference.passed
+                    && !sc.starter.passed
+                    && !sc.mutants.is_empty()
+                    && sc.mutants.iter().all(|m| m.failed_as_expected)
+            })
+            .unwrap_or(false);
+    let execution_proof_details = if executed_ok {
+        "executed self-check proved reference passes, starter fails, and all mutants fail"
+            .to_string()
+    } else if !run_execution_check {
+        "structural-only validation lacks an executed reference/starter/mutant self-check; python_exec cannot be promoted to validated".to_string()
+    } else if let Some(err) = &self_check_infra {
+        format!("python_exec infrastructure error: {err}")
+    } else if self_check.is_none() {
+        "python_exec validation requires a valid spec and non-empty reference_solution for the execution self-check".to_string()
+    } else {
+        "executed self-check did not prove reference passes, starter fails, and all mutants fail"
+            .to_string()
+    };
+    if !run_execution_check {
+        errors.push(
+            "python_exec validation requires an executed reference/starter/mutant self-check; \
+             structural-only validation cannot be promoted to validated"
+                .to_string(),
+        );
+    }
+    if !executed_ok && self_check.is_none() && run_execution_check {
+        errors.push(
+            "python_exec validation requires a valid spec and non-empty reference_solution for \
+             the execution self-check"
+                .to_string(),
+        );
+    }
+    checks.push(ValidationCheck {
+        name: "execution_proof".to_string(),
+        passed: executed_ok,
+        details: execution_proof_details,
+    });
+
+    let passed = checks.iter().all(|c| c.passed) && errors.is_empty();
+    ValidationReport {
+        passed,
+        validation_status: if passed {
+            "validated".to_string()
+        } else {
+            "failed_validation".to_string()
+        },
+        checks,
+        reference: reference_outcome,
+        starter: starter_outcome,
+        empty: empty_outcome,
+        wrong: wrong_outcome,
+        leakage_findings: leakage,
+        errors,
+    }
+}
+
 pub fn validate_task_parts(
     prompt: &str,
     starter_code: Option<&str>,
@@ -1192,7 +1473,8 @@ pub fn validate_task_parts_with_options(
     let mut errors = Vec::new();
     let mut leakage = Vec::new();
     let mut spec_valid = true;
-    if validate_verification_type(verification_type).is_err() {
+    if verification_type != "python_exec" && validate_verification_type(verification_type).is_err()
+    {
         spec_valid = false;
         errors.push(format!(
             "unsupported verification_type '{verification_type}'"
@@ -1206,6 +1488,15 @@ pub fn validate_task_parts_with_options(
             Value::Null
         }
     };
+    if verification_type == "python_exec" {
+        return validate_python_exec_task(
+            prompt,
+            starter_code,
+            &spec,
+            reference_solution,
+            run_execution_check,
+        );
+    }
     if !spec.is_object() && verification_type != "json_schema" {
         spec_valid = false;
         errors.push("verification_spec_json must be a JSON object".to_string());

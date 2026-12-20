@@ -58,6 +58,10 @@ struct GroundedSpec {
 pub struct AuditRequest {
     pub auditor_model: Option<String>,
     pub task_ids: Option<Vec<i64>>,
+    /// Explicit opt-in for the external (Fireworks) adversarial auditor.
+    /// `None`/`false` runs the fast deterministic audit only so the endpoint
+    /// never blocks on a slow or unreachable provider.
+    pub use_model: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -850,6 +854,11 @@ fn verdict_rank(value: &str) -> u8 {
     }
 }
 
+/// Per-task budget for the external auditor call. On timeout or provider
+/// error the deterministic audit result stands, so the endpoint can never
+/// hang indefinitely on a slow or unreachable provider.
+const AUDIT_MODEL_TIMEOUT_SECS: u64 = 20;
+
 async fn audit_one_task(
     task: &BenchmarkTaskFull,
     backend: Option<&dyn SemanticBackend>,
@@ -862,11 +871,13 @@ async fn audit_one_task(
     Vec<AuditIssue>,
     Option<String>,
     String,
+    bool,
 ) {
     let (mut leakage_risk, mut underspecified_risk, mut verdict, mut issues) =
         deterministic_audit(task);
     let mut notes: Option<String> = None;
     let mut model_used = auditor_model.to_string();
+    let mut model_failed = false;
     if let Some(backend) = backend {
         let schema = audit_schema();
         let request = CompletionRequest {
@@ -899,7 +910,25 @@ async fn audit_one_task(
             task_key: format!("benchmark:audit:{}", task.id),
             allowed_event_ids: Vec::new(),
         };
-        if let Ok(response) = backend.complete(request, cancel).await {
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_secs(AUDIT_MODEL_TIMEOUT_SECS),
+            backend.complete(request, cancel),
+        )
+        .await;
+        let response = match timed {
+            // Provider timeout: fall back to the deterministic audit.
+            Err(_) => {
+                model_failed = true;
+                None
+            }
+            // Provider error: fall back to the deterministic audit.
+            Ok(Err(_)) => {
+                model_failed = true;
+                None
+            }
+            Ok(Ok(response)) => Some(response),
+        };
+        if let Some(response) = response {
             let raw = strip_json_fence(&response.content);
             if let Ok(value) = serde_json::from_str::<Value>(&raw) {
                 let llm_leak = value
@@ -960,6 +989,9 @@ async fn audit_one_task(
                 if !response.model.trim().is_empty() {
                     model_used = response.model;
                 }
+            } else {
+                // Unparseable provider payload: fall back to deterministic audit.
+                model_failed = true;
             }
         }
     }
@@ -974,6 +1006,7 @@ async fn audit_one_task(
         issues,
         notes,
         model_used,
+        model_failed,
     )
 }
 
@@ -1014,9 +1047,17 @@ pub async fn audit_benchmark(
         .unwrap_or_else(|| default_model.to_string());
     let mut audits = Vec::new();
     let mut downgraded = 0usize;
+    // After the first provider error/timeout, stop calling the external
+    // auditor for the remaining tasks and keep the deterministic audit so the
+    // request cannot stall on a slow or unreachable provider.
+    let mut model_available = backend.is_some();
     for task in &selected {
-        let (leakage_risk, underspecified_risk, verdict, issues, notes, model_used) =
-            audit_one_task(task, backend, &auditor_model, cancel).await;
+        let effective_backend = if model_available { backend } else { None };
+        let (leakage_risk, underspecified_risk, verdict, issues, notes, model_used, model_failed) =
+            audit_one_task(task, effective_backend, &auditor_model, cancel).await;
+        if model_failed {
+            model_available = false;
+        }
         let now = crate::benchmarks::schema::now_rfc3339();
         let issues_json = serde_json::to_string(&issues)?;
         let conn = db.lock().unwrap();
@@ -1530,6 +1571,7 @@ mod tests {
             &AuditRequest {
                 auditor_model: Some("mock-auditor".to_string()),
                 task_ids: Some(vec![task_id]),
+                use_model: None,
             },
             &CancellationToken::new(),
         )

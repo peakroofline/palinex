@@ -1,0 +1,827 @@
+{
+  "projects": [
+    {
+      "id": 1,
+      "name": "arena-mono",
+      "root_path": "C:\\repos\\arena-mono",
+      "primary_language": "Rust",
+      "has_agents_md": true,
+      "has_claude_md": false
+    },
+    {
+      "id": 2,
+      "name": "checkout-legacy",
+      "root_path": "C:\\repos\\checkout-legacy",
+      "primary_language": "Python",
+      "has_agents_md": false,
+      "has_claude_md": false
+    }
+  ],
+  "sessions": [
+    {
+      "id": "a:bench-1",
+      "source_name": "claude_code",
+      "project_id": 1,
+      "title": "Leaderboard tie-break",
+      "started_at": "2026-12-10T09:00:00Z",
+      "ended_at": "2026-12-10T09:40:00Z"
+    },
+    {
+      "id": "a:bench-2",
+      "source_name": "claude_code",
+      "project_id": 1,
+      "title": "Leaderboard schema and MSVC tests",
+      "started_at": "2026-12-11T10:00:00Z",
+      "ended_at": "2026-12-11T10:30:00Z"
+    },
+    {
+      "id": "a:ui-1",
+      "source_name": "opencode",
+      "project_id": 1,
+      "title": "UI leaderboard table",
+      "started_at": "2026-12-12T11:00:00Z",
+      "ended_at": "2026-12-12T11:30:00Z"
+    },
+    {
+      "id": "a:ui-2",
+      "source_name": "opencode",
+      "project_id": 1,
+      "title": "UI styles and build",
+      "started_at": "2026-12-12T15:00:00Z",
+      "ended_at": "2026-12-12T15:20:00Z"
+    },
+    {
+      "id": "a:intel-1",
+      "source_name": "codex_cli",
+      "project_id": 1,
+      "title": "Canonical project resolution",
+      "started_at": "2026-12-13T09:00:00Z",
+      "ended_at": "2026-12-13T09:30:00Z"
+    },
+    {
+      "id": "a:db-1",
+      "source_name": "claude_code",
+      "project_id": 1,
+      "title": "Migration index and read-only DB open",
+      "started_at": "2026-12-14T09:00:00Z",
+      "ended_at": "2026-12-14T09:30:00Z"
+    },
+    {
+      "id": "a:env-1",
+      "source_name": "claude_code",
+      "project_id": 1,
+      "title": "Windows MSVC build setup",
+      "started_at": "2026-12-15T09:00:00Z",
+      "ended_at": "2026-12-15T09:20:00Z"
+    },
+    {
+      "id": "a:cont-1",
+      "source_name": "claude_code",
+      "project_id": 1,
+      "title": "Continuation summary session",
+      "started_at": "2026-12-15T12:00:00Z",
+      "ended_at": "2026-12-15T12:10:00Z"
+    },
+    {
+      "id": "a:secret-1",
+      "source_name": "claude_code",
+      "project_id": 1,
+      "title": "Deploy key rotation",
+      "started_at": "2026-12-16T09:00:00Z",
+      "ended_at": "2026-12-16T09:10:00Z"
+    },
+    {
+      "id": "b:legacy-1",
+      "source_name": "claude_code",
+      "project_id": 2,
+      "title": "Checkout flow fix",
+      "started_at": "2026-12-14T12:00:00Z",
+      "ended_at": "2026-12-14T12:30:00Z"
+    }
+  ],
+  "events": [
+    {
+      "session_id": "a:bench-1",
+      "seq": 1,
+      "timestamp": "2026-12-10T09:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Add tie-break by request latency to the leaderboard ranking in src/benchmarks/leaderboard.rs"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 2,
+      "timestamp": "2026-12-10T09:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/benchmarks/leaderboard.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 3,
+      "timestamp": "2026-12-10T09:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "fn rank(entries: &mut [Entry]) { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 4,
+      "timestamp": "2026-12-10T09:00:20Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"src/benchmarks/runner.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 5,
+      "timestamp": "2026-12-10T09:00:21Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "pub fn run_suite(suite: &Suite) -> Results { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 6,
+      "timestamp": "2026-12-10T09:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/benchmarks/leaderboard.rs\"}",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 7,
+      "timestamp": "2026-12-10T09:01:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "The file src/benchmarks/leaderboard.rs has been updated.",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 8,
+      "timestamp": "2026-12-10T09:02:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"cargo test --release\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 9,
+      "timestamp": "2026-12-10T09:02:30Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "test result: ok. 43 passed; 0 failed; 0 ignored",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 10,
+      "timestamp": "2026-12-10T09:03:00Z",
+      "role": "assistant",
+      "event_type": "message",
+      "content": "I will update the ranking function next and then re-run the suite."
+    },
+    {
+      "session_id": "a:bench-1",
+      "seq": 11,
+      "timestamp": "2026-12-10T09:04:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Never change the leaderboard JSON schema in src/benchmarks/schema.rs without updating the schema version constant."
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 1,
+      "timestamp": "2026-12-11T10:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Bump the benchmark schema version and verify the leaderboard output"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 2,
+      "timestamp": "2026-12-11T10:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/benchmarks/schema.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 3,
+      "timestamp": "2026-12-11T10:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "pub const SCHEMA_VERSION: u32 = 3;",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 4,
+      "timestamp": "2026-12-11T10:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"cargo test --release\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 5,
+      "timestamp": "2026-12-11T10:01:20Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "error[E0425]: cannot find function `render_rows` in module `benchmarks::leaderboard`\nerror: could not compile `arena-mono` due to 1 previous error",
+      "tool_name": "Bash",
+      "is_error": true
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 6,
+      "timestamp": "2026-12-11T10:02:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"cargo test --release\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 7,
+      "timestamp": "2026-12-11T10:02:30Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "test result: ok. 44 passed; 0 failed; 0 ignored",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 8,
+      "timestamp": "2026-12-11T10:03:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"cmd /c vcvars64.bat && cargo test --release\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 9,
+      "timestamp": "2026-12-11T10:03:40Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "test result: ok. 44 passed; 0 failed; 0 ignored",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 10,
+      "timestamp": "2026-12-11T10:04:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "MSVC toolchain: always run vcvars64.bat before cargo test --release on Windows."
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 11,
+      "timestamp": "2026-12-11T10:05:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/benchmarks/leaderboard.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:bench-2",
+      "seq": 12,
+      "timestamp": "2026-12-11T10:05:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "fn rank(entries: &mut [Entry]) { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 1,
+      "timestamp": "2026-12-12T11:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Fix the leaderboard table rendering in ui/app.js"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 2,
+      "timestamp": "2026-12-12T11:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/ui/app.js\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 3,
+      "timestamp": "2026-12-12T11:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "function renderLeaderboardTable(rows) { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 4,
+      "timestamp": "2026-12-12T11:00:20Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/ui/index.html\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 5,
+      "timestamp": "2026-12-12T11:00:21Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "<div id=\"leaderboard\"></div>",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 6,
+      "timestamp": "2026-12-12T11:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/ui/app.js\"}",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 7,
+      "timestamp": "2026-12-12T11:01:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "The file ui/app.js has been updated.",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 8,
+      "timestamp": "2026-12-12T11:02:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"node --check ui/app.js\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 9,
+      "timestamp": "2026-12-12T11:02:10Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "exit code 0, no syntax errors",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 10,
+      "timestamp": "2026-12-12T11:03:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Keep ui/index.html free of inline scripts; all logic stays in ui/app.js."
+    },
+    {
+      "session_id": "a:ui-1",
+      "seq": 11,
+      "timestamp": "2026-12-12T11:04:00Z",
+      "role": "assistant",
+      "event_type": "message",
+      "content": "The leaderboard table now renders correctly in the dashboard."
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 1,
+      "timestamp": "2026-12-12T15:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Tighten the CSS layout overflow for the dashboard panels"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 2,
+      "timestamp": "2026-12-12T15:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/ui/styles.css\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 3,
+      "timestamp": "2026-12-12T15:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": ".dashboard-panel { overflow: hidden; }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 4,
+      "timestamp": "2026-12-12T15:00:20Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/ui/app.js\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 5,
+      "timestamp": "2026-12-12T15:00:21Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "function renderLeaderboardTable(rows) { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 6,
+      "timestamp": "2026-12-12T15:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/ui/styles.css\"}",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 7,
+      "timestamp": "2026-12-12T15:01:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "The file ui/styles.css has been updated.",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 8,
+      "timestamp": "2026-12-12T15:02:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"npm run build\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 9,
+      "timestamp": "2026-12-12T15:02:20Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "built successfully in 1.2s",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:ui-2",
+      "seq": 10,
+      "timestamp": "2026-12-12T15:03:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Prefer plain CSS; do not add a CSS framework to ui/styles.css."
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 1,
+      "timestamp": "2026-12-13T09:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Refactor canonical project resolution in src/project_intel.rs"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 2,
+      "timestamp": "2026-12-13T09:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/project_intel.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 3,
+      "timestamp": "2026-12-13T09:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "pub fn canonical_project_id(conn: &Connection, id: i64) -> Result<i64> { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 4,
+      "timestamp": "2026-12-13T09:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/project_intel.rs\"}",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 5,
+      "timestamp": "2026-12-13T09:01:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "The file src/project_intel.rs has been updated.",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 6,
+      "timestamp": "2026-12-13T09:02:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"cargo test --release\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 7,
+      "timestamp": "2026-12-13T09:02:30Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "test result: ok. 45 passed; 0 failed; 0 ignored",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:intel-1",
+      "seq": 8,
+      "timestamp": "2026-12-13T09:03:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Do not introduce a vector database; retrieval stays deterministic and lexical."
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 1,
+      "timestamp": "2026-12-14T09:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Add an index on events(session_id, seq) to migrations/001_initial.sql"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 2,
+      "timestamp": "2026-12-14T09:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/migrations/001_initial.sql\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 3,
+      "timestamp": "2026-12-14T09:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, seq);",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 4,
+      "timestamp": "2026-12-14T09:00:20Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/database.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 5,
+      "timestamp": "2026-12-14T09:00:21Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "pub fn open_external_sqlite_readonly(path: &Path) -> Result<Connection> { ... }",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 6,
+      "timestamp": "2026-12-14T09:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/migrations/001_initial.sql\"}",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 7,
+      "timestamp": "2026-12-14T09:01:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "The file migrations/001_initial.sql has been updated.",
+      "tool_name": "Edit"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 8,
+      "timestamp": "2026-12-14T09:02:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/arena-mono/src/database.rs\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 9,
+      "timestamp": "2026-12-14T09:02:01Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "SqliteFailure: unable to open database file (SQLITE_OPEN_READ_ONLY)",
+      "tool_name": "Read",
+      "is_error": true
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 10,
+      "timestamp": "2026-12-14T09:03:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Use SQLITE_OPEN_READ_ONLY when opening external SQLite databases in src/database.rs."
+    },
+    {
+      "session_id": "a:db-1",
+      "seq": 11,
+      "timestamp": "2026-12-14T09:04:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "SQLite only; no external databases."
+    },
+    {
+      "session_id": "a:env-1",
+      "seq": 1,
+      "timestamp": "2026-12-15T09:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Set up the Windows MSVC build environment for release tests"
+    },
+    {
+      "session_id": "a:env-1",
+      "seq": 2,
+      "timestamp": "2026-12-15T09:00:30Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"cmd /c vcvars64.bat && cargo test --release\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:env-1",
+      "seq": 3,
+      "timestamp": "2026-12-15T09:01:30Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "test result: ok. 45 passed; 0 failed; 0 ignored",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "a:env-1",
+      "seq": 4,
+      "timestamp": "2026-12-15T09:02:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Windows builds require vcvars64.bat from the Visual Studio Build Tools before cargo test --release."
+    },
+    {
+      "session_id": "a:env-1",
+      "seq": 5,
+      "timestamp": "2026-12-15T09:03:00Z",
+      "role": "assistant",
+      "event_type": "message",
+      "content": "I will add a build script next to automate this."
+    },
+    {
+      "session_id": "a:cont-1",
+      "seq": 1,
+      "timestamp": "2026-12-15T12:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "This session is being continued from a previous conversation. Summary: the leaderboard ranking work in src/benchmarks/leaderboard.rs is half done."
+    },
+    {
+      "session_id": "a:cont-1",
+      "seq": 2,
+      "timestamp": "2026-12-15T12:05:00Z",
+      "role": "assistant",
+      "event_type": "message",
+      "content": "Continuing the leaderboard ranking work."
+    },
+    {
+      "session_id": "a:secret-1",
+      "seq": 1,
+      "timestamp": "2026-12-16T09:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Rotate the deploy key sk-SYNTHFIXTUREKEY000123456 and notify ops@synthetic-fixture.example; never commit the key to the repository."
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 1,
+      "timestamp": "2026-12-14T12:00:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Fix the checkout flow in src/checkout.py"
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 2,
+      "timestamp": "2026-12-14T12:00:10Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"file_path\":\"C:/repos/checkout-legacy/src/checkout.py\"}",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 3,
+      "timestamp": "2026-12-14T12:00:11Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "def checkout(cart): ...",
+      "tool_name": "Read"
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 4,
+      "timestamp": "2026-12-14T12:01:00Z",
+      "role": "assistant",
+      "event_type": "tool_use",
+      "content": "{\"command\":\"pytest tests/test_checkout.py\"}",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 5,
+      "timestamp": "2026-12-14T12:01:30Z",
+      "role": "tool",
+      "event_type": "tool_result",
+      "content": "3 passed",
+      "tool_name": "Bash"
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 6,
+      "timestamp": "2026-12-14T12:02:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "API_KEY=wJalrXUtnFEMIsyntheticfixture000 must stay out of source files."
+    },
+    {
+      "session_id": "b:legacy-1",
+      "seq": 7,
+      "timestamp": "2026-12-14T12:03:00Z",
+      "role": "user",
+      "event_type": "message",
+      "content": "Legacy checkout must keep the Python 3.9 compatibility shim."
+    }
+  ],
+  "tasks": [
+    {
+      "project_id": 1,
+      "title": "Leaderboard tie-break",
+      "objective": "Add tie-break by request latency to the leaderboard ranking in src/benchmarks/leaderboard.rs",
+      "status": "verified_pass",
+      "outcome_classification": "partial",
+      "requirements": [
+        "Preserve the leaderboard schema version constant in src/benchmarks/schema.rs",
+        "cargo test --release must pass on Windows MSVC after vcvars64.bat"
+      ],
+      "session_id": "a:bench-1",
+      "updated_at": "2026-12-10T09:30:00Z"
+    },
+    {
+      "project_id": 1,
+      "title": "UI table render",
+      "objective": "Fix the leaderboard table rendering in ui/app.js",
+      "status": "inconclusive",
+      "outcome_classification": "claimed_resolved",
+      "requirements": [],
+      "session_id": "a:ui-1",
+      "updated_at": "2026-12-12T11:30:00Z"
+    },
+    {
+      "project_id": 2,
+      "title": "Checkout flow",
+      "objective": "Fix the checkout flow in src/checkout.py",
+      "status": "verified_pass",
+      "outcome_classification": "partial",
+      "requirements": ["Keep the Python 3.9 compatibility shim"],
+      "session_id": "b:legacy-1",
+      "updated_at": "2026-12-14T12:30:00Z"
+    }
+  ],
+  "event_metadata": [
+    {
+      "session_id": "a:cont-1",
+      "seq": 1,
+      "provenance": "continuation_summary",
+      "is_duplicate": false
+    }
+  ]
+}

@@ -52,6 +52,7 @@ impl DateRange {
             .to_lowercase()
             .replace(['-', ' '], "_");
         let kind = match normalized_kind.as_str() {
+            "24h" | "last_24h" => "24h",
             "today" => "today",
             "yesterday" => "yesterday",
             "7d" | "last_7" | "last_7_days" => "7d",
@@ -79,6 +80,8 @@ impl DateRange {
                 let d = today - Duration::days(1);
                 (Some(d), Some(d))
             }
+            // Narrowed to the exact time by `window::apply`.
+            "24h" => (Some(today - Duration::days(1)), Some(today)),
             "7d" => (Some(today - Duration::days(6)), Some(today)),
             "30d" => (Some(today - Duration::days(29)), Some(today)),
             "90d" => (Some(today - Duration::days(89)), Some(today)),
@@ -201,14 +204,15 @@ impl DateRange {
     }
 
     pub fn comparison(&self, mode: &str, today: NaiveDate) -> Option<Self> {
+        // Nothing comes before "all time", so there is nothing to compare.
+        // Older data is not loaded for the 24-hour view either.
+        if self.is_empty() || self.kind == "24h" {
+            return None;
+        }
         match mode.trim().to_lowercase().as_str() {
             "" | "none" | "off" => None,
             "previous" | "previous_period" | "previous_equivalent" => {
-                if self.is_empty() {
-                    Some(Self::resolve_at(Some("previous_month"), None, None, today))
-                } else {
-                    Some(self.previous_equivalent())
-                }
+                Some(self.previous_equivalent())
             }
             "previous_month" | "month" => Some(self.previous_month(today)),
             "previous_year" | "year" => Some(self.previous_year(today)),

@@ -649,15 +649,20 @@ fn estimate_cost_usd(model: &LiveAaModel, input_tokens: i64, output_tokens: i64)
         / 1_000_000.0
 }
 
+/// Minimum Artificial Analysis intelligence index for triage recommendations.
+pub const TRIAGE_AA_FLOOR: f64 = 42.0;
+/// Minimum Artificial Analysis coding index for authoring recommendations.
+pub const AUTHORING_AA_FLOOR: f64 = 54.0;
+
 fn triage_score(model: &LiveAaModel) -> f64 {
-    if model.aa_intelligence_index < 42.0 {
+    if model.aa_intelligence_index < TRIAGE_AA_FLOOR {
         return 0.0;
     }
     model.aa_intelligence_index.powf(1.2) / (blended_cost(model) + 0.1).powf(0.7)
 }
 
 fn authoring_score(model: &LiveAaModel) -> f64 {
-    if model.aa_coding_index < 54.0 {
+    if model.aa_coding_index < AUTHORING_AA_FLOOR {
         return 0.0;
     }
     model.aa_coding_index.powf(3.0) / (blended_cost(model) + 0.5).powf(0.3)
@@ -778,8 +783,9 @@ pub fn compute_advisor(
                 tasks,
                 &eval_mode,
                 format!(
-                    "AA intelligence {:.1} above floor 45; blended cost ${:.3}/M.",
+                    "AA intelligence {:.1} above floor {}; blended cost ${:.3}/M.",
                     m.aa_intelligence_index,
+                    TRIAGE_AA_FLOOR,
                     blended_cost(m)
                 ),
             ))
@@ -805,8 +811,9 @@ pub fn compute_advisor(
                 tasks,
                 &eval_mode,
                 format!(
-                    "AA coding {:.1} above floor 62; blended cost ${:.3}/M.",
+                    "AA coding {:.1} above floor {}; blended cost ${:.3}/M.",
                     m.aa_coding_index,
+                    AUTHORING_AA_FLOOR,
                     blended_cost(m)
                 ),
             ))
@@ -1063,11 +1070,11 @@ mod tests {
         let response = compute_advisor(&conn, 50, "patch", "authoring", None).unwrap();
         assert!(!response.authoring_recommendations.is_empty());
         let top = &response.authoring_recommendations[0];
-        assert!(top.aa_coding_index >= 54.0);
+        assert!(top.aa_coding_index >= AUTHORING_AA_FLOOR);
         assert!(response
             .authoring_recommendations
             .iter()
-            .all(|r| r.aa_coding_index >= 54.0));
+            .all(|r| r.aa_coding_index >= AUTHORING_AA_FLOOR));
         assert!(!response
             .authoring_recommendations
             .iter()
@@ -1080,7 +1087,7 @@ mod tests {
         assert!(response
             .triage_recommendations
             .iter()
-            .all(|r| r.aa_intelligence_index >= 42.0));
+            .all(|r| r.aa_intelligence_index >= TRIAGE_AA_FLOOR));
         assert_eq!(response.cost_estimate.deterministic_funnel.total_tokens, 0);
         assert_eq!(
             response
@@ -1096,6 +1103,40 @@ mod tests {
         assert!(response.daily_driver.best_quality.is_some());
         assert!(response.daily_driver.best_value.is_some());
         assert!(response.daily_driver.lowest_cost.is_some());
+    }
+
+    #[test]
+    fn recommendation_reason_interpolates_actual_floor_constants() {
+        let conn = test_conn();
+        let response = compute_advisor(&conn, 10, "patch", "authoring", None).unwrap();
+        assert!(!response.authoring_recommendations.is_empty());
+        assert!(response.authoring_recommendations.iter().all(|r| r
+            .reason
+            .contains(&format!("above floor {}", AUTHORING_AA_FLOOR))));
+        assert!(response
+            .authoring_recommendations
+            .iter()
+            .all(|r| !r.reason.contains("floor 62")));
+        assert!(!response.triage_recommendations.is_empty());
+        assert!(response.triage_recommendations.iter().all(|r| r
+            .reason
+            .contains(&format!("above floor {}", TRIAGE_AA_FLOOR))));
+    }
+
+    #[test]
+    fn advisor_glm_flash_pricing_matches_static_price_table() {
+        let catalog = bundled_catalog();
+        let glm_flash = catalog
+            .iter()
+            .find(|m| m.model_id == "glm-5.3-flash")
+            .expect("glm-5.3-flash in bundled catalog");
+        assert!((glm_flash.input_usd_per_m - 0.15).abs() < 1e-9);
+        assert!((glm_flash.output_usd_per_m - 0.50).abs() < 1e-9);
+        let estimate =
+            crate::pricing::estimate_cost_usd(&glm_flash.model_id, 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(estimate.matched_rule, "glm_flash");
+        let expected = glm_flash.input_usd_per_m + glm_flash.output_usd_per_m;
+        assert!((estimate.cost_usd.unwrap() - expected).abs() < 1e-9);
     }
 
     #[test]

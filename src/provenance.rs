@@ -80,7 +80,7 @@ fn error_source_for(
     let value = match source {
         "claude_code" => "explicit_is_error",
         "gemini_cli" => "structured_status",
-        "opencode" => "structured_tool_state",
+        "opencode" | "mistral_vibe" => "structured_tool_state",
         "cursor" => {
             if content.trim().is_empty() {
                 "structured_status_empty_result"

@@ -8,9 +8,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +50,8 @@ pub(crate) fn micros_to_usd(micros: u64) -> f64 {
 const UNKNOWN_PRICING_SPEND_GUARD: &str =
     "unknown model pricing cannot be bounded by estimated spend limit";
 
+const SKIPPED_UNPRICED_MODEL_ERROR: &str = "skipped: model pricing unknown under spend limit";
+
 fn model_is_explicitly_free(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.contains(":free")
@@ -84,7 +84,7 @@ fn spend_limit_cost_estimate(
     }
 }
 
-fn record_pricing_guard_block(
+fn record_skipped_model_error(
     conn: &Connection,
     run_id: i64,
     job: &Job,
@@ -93,7 +93,7 @@ fn record_pricing_guard_block(
     let now = now_rfc3339();
     let verifier_json = json!({
         "passed": false,
-        "reason": "spend limit pricing guard",
+        "reason": "provider error",
         "error": reason,
     })
     .to_string();
@@ -250,6 +250,166 @@ pub struct ArenaMatrixCell {
     pub cost_usd: f64,
 }
 
+/// Version tag for the verifier stack. Bump when verification semantics change
+/// so comparisons across different verifier versions are never blended.
+pub const VERIFIER_VERSION: &str = "v1";
+
+const EXPERIMENT_HASH_PREFIX_LEN: usize = 16;
+
+/// Immutable experimental identity for an arena run. Two runs are directly
+/// comparable only when every field except the intended context intervention
+/// is identical. New runs persist this identity in `arena_runs.identity_json`
+/// and `arena_runs.identity_hash` at creation time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExperimentIdentity {
+    #[serde(default)]
+    pub benchmark_id: i64,
+    #[serde(default)]
+    pub benchmark_revision_hash: String,
+    #[serde(default)]
+    pub task_set_hash: String,
+    #[serde(default)]
+    pub execution_mode: String,
+    #[serde(default)]
+    pub max_output_tokens: i64,
+    #[serde(default)]
+    pub max_turns: u32,
+    #[serde(default)]
+    pub attempts_per_task: i64,
+    /// `"baseline"` or `"context:<sha256_prefix>"`.
+    #[serde(default)]
+    pub context_condition: String,
+    /// `"baseline"` or the full SHA-256 hex digest of the complete context.
+    #[serde(default)]
+    pub full_context_hash: String,
+    #[serde(default)]
+    pub verifier_version: String,
+}
+
+impl ExperimentIdentity {
+    /// Deterministic SHA-256 hex prefix over the canonical field encoding.
+    pub fn identity_hash(&self) -> String {
+        let canonical = format!(
+            "benchmark_id={};benchmark_revision_hash={};task_set_hash={};execution_mode={};max_output_tokens={};max_turns={};attempts_per_task={};context_condition={};full_context_hash={};verifier_version={}",
+            self.benchmark_id,
+            self.benchmark_revision_hash,
+            self.task_set_hash,
+            self.execution_mode,
+            self.max_output_tokens,
+            self.max_turns,
+            self.attempts_per_task,
+            self.context_condition,
+            self.full_context_hash,
+            self.verifier_version
+        );
+        let hash = crate::tasks::sha256_hex(&canonical);
+        hash[..EXPERIMENT_HASH_PREFIX_LEN.min(hash.len())].to_string()
+    }
+}
+
+/// Compute the full SHA-256 hex digest of a system context. `None` or blank
+/// context is `"baseline"`. Never truncates the input context.
+pub fn compute_full_context_hash(context: Option<&str>) -> String {
+    match context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => crate::tasks::sha256_hex(ctx),
+        None => "baseline".to_string(),
+    }
+}
+
+/// Derive the display context condition from a persisted full context hash.
+pub fn context_condition_from_full_hash(full_context_hash: &str) -> String {
+    let hash = full_context_hash.trim();
+    if hash.is_empty() || hash.eq_ignore_ascii_case("baseline") {
+        "baseline".to_string()
+    } else if hash.starts_with("context:") {
+        hash.to_string()
+    } else {
+        format!(
+            "context:{}",
+            &hash[..EXPERIMENT_HASH_PREFIX_LEN.min(hash.len())]
+        )
+    }
+}
+
+/// Compute the context condition label for a system context. `None` or blank
+/// context is `"baseline"`; otherwise `"context:<sha256_prefix>"`.
+pub fn compute_context_condition(system_context: Option<&str>) -> String {
+    context_condition_from_full_hash(&compute_full_context_hash(system_context))
+}
+
+/// Deterministic hash over the sorted task set: task ids, prompts, verifier
+/// types, and verifier configuration JSON.
+pub fn compute_task_set_hash(tasks: &[BenchmarkTaskFull]) -> String {
+    let mut sorted: Vec<&BenchmarkTaskFull> = tasks.iter().collect();
+    sorted.sort_by_key(|task| task.id);
+    let entries: Vec<serde_json::Value> = sorted
+        .iter()
+        .map(|task| {
+            json!({
+                "id": task.id,
+                "prompt": &task.prompt,
+                "verification_type": &task.verification_type,
+                "verification_config_json": &task.verification_spec_json,
+            })
+        })
+        .collect();
+    let canonical = serde_json::to_string(&entries).unwrap_or_default();
+    crate::tasks::sha256_hex(&canonical)
+}
+
+/// `arena_runs` does not persist `execution_mode`; legacy rows default to
+/// `"structured"`.
+pub fn run_execution_mode(_run: &ArenaRun) -> String {
+    "structured".to_string()
+}
+
+fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut columns = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
+            for name in rows.flatten() {
+                columns.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    columns
+}
+
+/// Idempotently add the persisted experimental-identity columns to
+/// `arena_runs` and the full context hash column to the Context A/B table.
+pub fn ensure_arena_identity_columns(conn: &Connection) -> Result<()> {
+    let columns = table_columns(conn, "arena_runs");
+    if !columns.is_empty() {
+        for (name, decl) in [
+            ("execution_mode", "TEXT"),
+            ("context_hash", "TEXT"),
+            ("benchmark_revision_hash", "TEXT"),
+            ("task_set_hash", "TEXT"),
+            ("verifier_version", "TEXT"),
+            ("max_turns", "INTEGER"),
+            ("identity_json", "TEXT"),
+            ("identity_hash", "TEXT"),
+        ] {
+            if !columns.contains(name) {
+                conn.execute(
+                    &format!("ALTER TABLE arena_runs ADD COLUMN {name} {decl}"),
+                    [],
+                )?;
+            }
+        }
+    }
+    for table in ["arena_ab_runs", "context_ab_runs"] {
+        let ab_columns = table_columns(conn, table);
+        if !ab_columns.is_empty() && !ab_columns.contains("full_context_hash") {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN full_context_hash TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArenaRunDetail {
     pub run: ArenaRun,
@@ -257,6 +417,10 @@ pub struct ArenaRunDetail {
     pub tasks: Vec<ArenaTaskInfo>,
     pub matrix: Vec<ArenaMatrixCell>,
     pub results: Vec<ArenaResultRow>,
+    #[serde(default)]
+    pub experiment_identity: Option<ExperimentIdentity>,
+    #[serde(default)]
+    pub experiment_identity_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +464,11 @@ pub fn compose_prompt(task: &BenchmarkTaskFull) -> String {
     if task.verification_type == "git_patch_test" {
         prompt.push_str(
             "\n\nReturn ONLY a valid unified diff (git apply compatible) inside a ```diff block or JSON response field.",
+        );
+    }
+    if task.verification_type == "python_exec" {
+        prompt.push_str(
+            "\n\nReturn ONLY the complete Python source code requested by the task inside a ```python block or JSON response field. Use only the Python standard library.",
         );
     }
     if let Some(starter) = &task.starter_code {
@@ -359,19 +528,18 @@ fn is_agentic_tool_context(system_context: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
-    let trimmed = raw.trim();
-    let unfenced = if trimmed.starts_with("```") {
-        let rest = trimmed
-            .trim_start_matches('`')
-            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-            .trim_start_matches(['\r', '\n']);
-        rest.rfind("```").map(|end| &rest[..end]).unwrap_or(rest)
-    } else {
-        trimmed
-    };
-    let value: serde_json::Value = serde_json::from_str(unfenced.trim())
-        .map_err(|_| anyhow!("arena model response is not valid JSON"))?;
+fn prompt_requests_python_code(prompt: &str) -> bool {
+    // `compose_prompt` only appends this instruction for `python_exec` tasks.
+    // Checking it avoids misclassifying JSON tasks that merely include a
+    // Python starter snippet or code fence.
+    prompt.contains("Return ONLY the complete Python source code")
+}
+
+fn extract_json_arena_response(
+    value: serde_json::Value,
+    raw_json: &str,
+    agentic: bool,
+) -> Result<String> {
     if let Some(text) = value.get("response").and_then(|v| v.as_str()) {
         return Ok(text.to_string());
     }
@@ -379,11 +547,54 @@ fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
         return Ok(obj.to_string());
     }
     if agentic && value.get("action").and_then(|v| v.as_str()).is_some() {
-        return Ok(unfenced.trim().to_string());
+        return Ok(raw_json.trim().to_string());
     }
     Err(anyhow!(
         "arena model response missing string 'response' field"
     ))
+}
+
+fn extract_arena_response_text(raw: &str, agentic: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("arena model response is empty"));
+    }
+    if trimmed.starts_with("```") {
+        let rest = trimmed
+            .trim_start_matches('`')
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .trim_start_matches(['\r', '\n']);
+        let inner = rest.rfind("```").map(|end| &rest[..end]).unwrap_or(rest);
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Err(anyhow!("arena model response fence is empty"));
+        }
+        if inner.starts_with('{') || inner.starts_with('[') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(inner) {
+                return extract_json_arena_response(value, inner, agentic);
+            }
+        }
+        return Ok(inner.to_string());
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(value) => extract_json_arena_response(value, trimmed, agentic),
+        Err(_) => {
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return Err(anyhow!("arena model response is not valid JSON"));
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
+fn arena_base_instruction(agentic: bool, python_code_requested: bool) -> &'static str {
+    if agentic {
+        "Return only JSON matching the schema: {\"response\": \"<one JSON tool action object>\"}. Put exactly one tool action object as a string in the response field, for example {\"response\":\"{\\\"action\\\":\\\"list_files\\\",\\\"path\\\":\\\".\\\"}\"}. Do not wrap the JSON in markdown fences."
+    } else if python_code_requested {
+        "Answer the benchmark task. The prompt asks for Python code: return only JSON matching the schema: {\"response\": \"<complete Python source code only>\"}. Put the full Python source code in the response string, using only the Python standard library, with no markdown fences and no extra prose."
+    } else {
+        "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences."
+    }
 }
 
 impl ArenaProvider for FireworksArenaProvider {
@@ -417,11 +628,8 @@ impl ArenaProvider for FireworksArenaProvider {
             let started = Instant::now();
             let schema = arena_response_schema();
             let agentic = is_agentic_tool_context(request.system_context.as_deref());
-            let base_instruction = if agentic {
-                "Return only JSON matching the schema: {\"response\": \"<one JSON tool action object>\"}. Put exactly one tool action object as a string in the response field, for example {\"response\":\"{\\\"action\\\":\\\"list_files\\\",\\\"path\\\":\\\".\\\"}\"}. Do not wrap the JSON in markdown fences."
-            } else {
-                "Answer the benchmark task. Return only JSON matching the schema: {\"response\": \"<final answer or code only>\"}. Do not wrap the JSON in markdown fences."
-            };
+            let python_code_requested = prompt_requests_python_code(&request.prompt);
+            let base_instruction = arena_base_instruction(agentic, python_code_requested);
             let system_content = match request
                 .system_context
                 .as_deref()
@@ -479,6 +687,323 @@ impl ArenaProvider for FireworksArenaProvider {
                     response.model
                 },
             })
+        })
+    }
+}
+
+/// OpenRouter chat-completions provider supporting provider-prefixed model
+/// slugs (for example `anthropic/claude-sonnet-5.5`, `openai/gpt-5.6-luna`).
+pub struct OpenRouterArenaProvider {
+    pub api_key: String,
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl OpenRouterArenaProvider {
+    pub fn new(api_key: String, base_url: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            api_key,
+            base_url,
+            http,
+        }
+    }
+}
+
+impl ArenaProvider for OpenRouterArenaProvider {
+    fn name(&self) -> &'static str {
+        "openrouter"
+    }
+
+    fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+        let context_chars = request
+            .system_context
+            .as_deref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let prompt_tokens = estimate_tokens(request.prompt.chars().count() + context_chars + 300);
+        let output_tokens = request.max_output_tokens as i64;
+        pricing::estimate_cost_usd(&request.model, prompt_tokens, output_tokens, 0, 0).cost_usd
+    }
+
+    fn generate<'a>(
+        &'a self,
+        request: ArenaRequest,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ArenaResponse>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let agentic = is_agentic_tool_context(request.system_context.as_deref());
+            let python_code_requested = prompt_requests_python_code(&request.prompt);
+            let base_instruction = arena_base_instruction(agentic, python_code_requested);
+            let system_content = match request
+                .system_context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ctx) => format!("{ctx}\n\n{base_instruction}"),
+                None => base_instruction.to_string(),
+            };
+            let messages = vec![
+                ChatMessage {
+                    role: "system".to_string(),
+                    content: system_content,
+                },
+                ChatMessage {
+                    role: "user".to_string(),
+                    content: request.prompt.clone(),
+                },
+            ];
+            let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+            let body = json!({
+                "model": request.model.clone(),
+                "messages": messages,
+                "max_tokens": request.max_output_tokens,
+                "temperature": 0.0,
+            });
+            let max_retries = 2usize;
+            let mut attempt = 0usize;
+            let payload = loop {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("inference cancelled"));
+                }
+                let send = self
+                    .http
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("HTTP-Referer", "http://127.0.0.1:8472")
+                    .header("X-Title", "Palinex")
+                    .json(&body)
+                    .send();
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                    r = send => r,
+                };
+                match outcome {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            let parsed = tokio::select! {
+                                _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                                r = resp.json::<serde_json::Value>() => r,
+                            };
+                            match parsed {
+                                Ok(value) => break value,
+                                Err(_) => {
+                                    return Err(anyhow!(
+                                        "OpenRouter returned invalid JSON envelope"
+                                    ))
+                                }
+                            }
+                        }
+                        let retryable = status.as_u16() == 429 || status.is_server_error();
+                        let text = resp.text().await.unwrap_or_default();
+                        let snippet: String = text.chars().take(300).collect();
+                        let msg = format!(
+                            "OpenRouter returned HTTP {}: {}",
+                            status.as_u16(),
+                            snippet.trim()
+                        );
+                        if !retryable || attempt >= max_retries {
+                            return Err(anyhow!(msg));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("OpenRouter request failed: {e}");
+                        if attempt >= max_retries {
+                            return Err(anyhow!(msg));
+                        }
+                    }
+                }
+                attempt += 1;
+                let delay_ms = 500u64.saturating_mul(1u64 << attempt.min(4));
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(10_000))) => {}
+                }
+            };
+            let finish_reason = payload
+                .pointer("/choices/0/finish_reason")
+                .and_then(|v| v.as_str());
+            if finish_reason == Some("length") {
+                return Err(anyhow!(
+                    "provider response truncated (finish_reason=length)"
+                ));
+            }
+            let content = payload
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text = extract_arena_response_text(&content, agentic)?;
+            let usage = payload.get("usage");
+            let mut prompt_tokens = usage
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let mut completion_tokens = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if prompt_tokens == 0 && completion_tokens == 0 {
+                let prompt_chars = request.prompt.chars().count()
+                    + request
+                        .system_context
+                        .as_deref()
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                prompt_tokens = estimate_tokens(prompt_chars);
+                completion_tokens = estimate_tokens(content.chars().count());
+            }
+            let returned_model = payload
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| request.model.clone());
+            let usage_cost = usage
+                .and_then(|u| u.get("cost"))
+                .and_then(|v| v.as_f64())
+                .filter(|c| c.is_finite() && *c >= 0.0);
+            let cost = usage_cost.or_else(|| {
+                pricing::estimate_cost_usd(&returned_model, prompt_tokens, completion_tokens, 0, 0)
+                    .cost_usd
+            });
+            Ok(ArenaResponse {
+                response_text: text,
+                input_tokens: prompt_tokens,
+                output_tokens: completion_tokens,
+                latency_ms: started.elapsed().as_millis() as i64,
+                cost_usd: cost,
+                model: returned_model,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArenaProviderRoute {
+    Fireworks,
+    OpenRouter,
+}
+
+/// Routes Fireworks model IDs to Fireworks and provider-prefixed model slugs
+/// (for example `anthropic/...`, `openai/...`, `google/...`) to OpenRouter.
+pub struct HybridArenaProvider {
+    pub fireworks: Option<FireworksArenaProvider>,
+    pub openrouter: Option<OpenRouterArenaProvider>,
+}
+
+impl HybridArenaProvider {
+    pub fn new(
+        fireworks: Option<FireworksArenaProvider>,
+        openrouter: Option<OpenRouterArenaProvider>,
+    ) -> Self {
+        Self {
+            fireworks,
+            openrouter,
+        }
+    }
+
+    pub fn route_model(&self, model: &str) -> std::result::Result<ArenaProviderRoute, String> {
+        let trimmed = model.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("accounts/fireworks/") {
+            return if self.fireworks.is_some() {
+                Ok(ArenaProviderRoute::Fireworks)
+            } else {
+                Err(format!(
+                    "model '{trimmed}' requires Fireworks (set FIREWORKS_API_KEY and FIREWORKS_MODEL)"
+                ))
+            };
+        }
+        const OPENROUTER_PREFIXES: &[&str] = &[
+            "anthropic/",
+            "openai/",
+            "google/",
+            "deepseek/",
+            "qwen/",
+            "moonshotai/",
+            "z-ai/",
+            "meta-llama/",
+            "mistralai/",
+            "x-ai/",
+        ];
+        let provider_prefixed = OPENROUTER_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+        if provider_prefixed || lower.contains('/') {
+            return if self.openrouter.is_some() {
+                Ok(ArenaProviderRoute::OpenRouter)
+            } else {
+                Err(format!(
+                    "model '{trimmed}' requires OpenRouter (set OPENROUTER_API_KEY)"
+                ))
+            };
+        }
+        if self.fireworks.is_some() {
+            Ok(ArenaProviderRoute::Fireworks)
+        } else {
+            Err(format!(
+                "model '{trimmed}' requires Fireworks (set FIREWORKS_API_KEY and FIREWORKS_MODEL); \
+                 alternatively use a provider-prefixed OpenRouter slug such as \
+                 'anthropic/claude-sonnet-5.5' with OPENROUTER_API_KEY configured"
+            ))
+        }
+    }
+
+    pub fn ensure_routable(&self, model: &str) -> std::result::Result<(), String> {
+        self.route_model(model).map(|_| ())
+    }
+}
+
+impl ArenaProvider for HybridArenaProvider {
+    fn name(&self) -> &'static str {
+        "hybrid"
+    }
+
+    fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+        match self.route_model(&request.model) {
+            Ok(ArenaProviderRoute::Fireworks) => self
+                .fireworks
+                .as_ref()
+                .and_then(|provider| provider.estimate_cost_usd(request)),
+            Ok(ArenaProviderRoute::OpenRouter) => self
+                .openrouter
+                .as_ref()
+                .and_then(|provider| provider.estimate_cost_usd(request)),
+            Err(_) => None,
+        }
+    }
+
+    fn generate<'a>(
+        &'a self,
+        request: ArenaRequest,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ArenaResponse>> {
+        Box::pin(async move {
+            match self.route_model(&request.model) {
+                Ok(ArenaProviderRoute::Fireworks) => {
+                    let provider = self
+                        .fireworks
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Fireworks is not configured"))?;
+                    provider.generate(request, cancel).await
+                }
+                Ok(ArenaProviderRoute::OpenRouter) => {
+                    let provider = self
+                        .openrouter
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("OpenRouter is not configured"))?;
+                    provider.generate(request, cancel).await
+                }
+                Err(message) => Err(anyhow!(message)),
+            }
         })
     }
 }
@@ -738,7 +1263,84 @@ fn count_non_validated_tasks(conn: &Connection, benchmark_id: i64) -> Result<i64
     Ok(count)
 }
 
+fn compute_benchmark_revision_hash(conn: &Connection, benchmark_id: i64) -> Result<String> {
+    type BenchmarkRevisionRow = (
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
+    let row: Option<BenchmarkRevisionRow> = conn
+        .query_row(
+            "SELECT name, description, version, origin, language, updated_at
+             FROM benchmarks WHERE id = ?1",
+            params![benchmark_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let canonical = match row {
+        Some((name, description, version, origin, language, updated_at)) => {
+            serde_json::to_string(&json!([
+                benchmark_id,
+                name,
+                description,
+                version,
+                origin,
+                language,
+                updated_at
+            ]))?
+        }
+        None => format!("benchmark:{benchmark_id}"),
+    };
+    Ok(crate::tasks::sha256_hex(&canonical))
+}
+
+fn resolve_execution_mode(req: &StartArenaRequest, tasks: &[BenchmarkTaskFull]) -> String {
+    if let Some(explicit) = req
+        .execution_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match explicit.to_ascii_lowercase().as_str() {
+            "agentic" => "agentic".to_string(),
+            "python_exec" => "python_exec".to_string(),
+            "patch" | "structured" => "structured".to_string(),
+            other => other.to_string(),
+        };
+    }
+    if !tasks.is_empty()
+        && tasks
+            .iter()
+            .all(|task| task.verification_type == "python_exec")
+    {
+        "python_exec".to_string()
+    } else {
+        "structured".to_string()
+    }
+}
+
 pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
+    create_run_with_context(conn, req, None)
+}
+
+pub fn create_run_with_context(
+    conn: &Connection,
+    req: &StartArenaRequest,
+    system_context: Option<&str>,
+) -> Result<i64> {
+    ensure_arena_identity_columns(conn)?;
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM benchmarks WHERE id = ?1",
@@ -791,14 +1393,39 @@ pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
             return Err(anyhow!("spend_limit_usd must be a non-negative number"));
         }
     }
+    let execution_mode = resolve_execution_mode(req, &tasks);
+    let max_turns = req.normalized_max_turns();
+    let benchmark_revision_hash = compute_benchmark_revision_hash(conn, req.benchmark_id)?;
+    let task_set_hash = compute_task_set_hash(&tasks);
+    let full_context_hash = compute_full_context_hash(system_context);
+    let context_condition = context_condition_from_full_hash(&full_context_hash);
+    let identity = ExperimentIdentity {
+        benchmark_id: req.benchmark_id,
+        benchmark_revision_hash: benchmark_revision_hash.clone(),
+        task_set_hash: task_set_hash.clone(),
+        execution_mode: execution_mode.clone(),
+        max_output_tokens,
+        max_turns,
+        attempts_per_task: attempts,
+        context_condition,
+        full_context_hash: full_context_hash.clone(),
+        verifier_version: VERIFIER_VERSION.to_string(),
+    };
+    let identity_json = serde_json::to_string(&identity)?;
+    let identity_hash = identity.identity_hash();
     let total_requests = (tasks.len() as i64) * (models.len() as i64) * attempts;
     let now = now_rfc3339();
     conn.execute(
         "INSERT INTO arena_runs (
             benchmark_id, status, models_json, attempts_per_task, concurrency,
             max_output_tokens, spend_limit_usd, total_requests, completed_requests,
-            estimated_cost_usd, started_at, finished_at, created_at
-         ) VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0.0, NULL, NULL, ?8)",
+            estimated_cost_usd, started_at, finished_at, created_at,
+            execution_mode, context_hash, benchmark_revision_hash, task_set_hash,
+            verifier_version, max_turns, identity_json, identity_hash
+         ) VALUES (
+            ?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0.0, NULL, NULL, ?8,
+            ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+         )",
         params![
             req.benchmark_id,
             serde_json::to_string(&models)?,
@@ -807,7 +1434,15 @@ pub fn create_run(conn: &Connection, req: &StartArenaRequest) -> Result<i64> {
             max_output_tokens,
             spend_limit,
             total_requests,
-            now
+            now,
+            execution_mode,
+            full_context_hash,
+            benchmark_revision_hash,
+            task_set_hash,
+            VERIFIER_VERSION,
+            max_turns,
+            identity_json,
+            identity_hash
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -900,13 +1535,98 @@ pub fn get_run_detail(conn: &Connection, run_id: i64) -> Result<Option<ArenaRunD
     } else {
         100.0
     };
+    let experiment_identity = experiment_identity_for_run(conn, &run);
+    let experiment_identity_hash = experiment_identity.as_ref().map(|i| i.identity_hash());
     Ok(Some(ArenaRunDetail {
         run,
         progress_percent: progress,
         tasks,
         matrix,
         results,
+        experiment_identity,
+        experiment_identity_hash,
     }))
+}
+
+/// Return the immutable experimental identity of a run, preferring the
+/// identity persisted at run creation and falling back to deterministic
+/// derivation for legacy runs.
+fn experiment_identity_for_run(conn: &Connection, run: &ArenaRun) -> Option<ExperimentIdentity> {
+    let benchmark_id = run.benchmark_id?;
+    let columns = table_columns(conn, "arena_runs");
+    if columns.contains("identity_json") {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT identity_json FROM arena_runs WHERE id = ?1",
+                params![run.id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        if let Some(raw) = raw {
+            if let Ok(identity) = serde_json::from_str::<ExperimentIdentity>(&raw) {
+                return Some(identity);
+            }
+        }
+    }
+    let context_condition =
+        ab_optimized_context_condition(conn, run.id).unwrap_or_else(|| "baseline".to_string());
+    let full_context_hash = ab_optimized_context_full_hash(conn, run.id)
+        .unwrap_or_else(|| context_condition.trim_start_matches("context:").to_string());
+    Some(ExperimentIdentity {
+        benchmark_id,
+        benchmark_revision_hash: String::new(),
+        task_set_hash: String::new(),
+        execution_mode: run_execution_mode(run),
+        max_output_tokens: run.max_output_tokens,
+        max_turns: 0,
+        attempts_per_task: run.attempts_per_task,
+        context_condition,
+        full_context_hash,
+        verifier_version: VERIFIER_VERSION.to_string(),
+    })
+}
+
+fn ab_optimized_context_values(
+    conn: &Connection,
+    run_id: i64,
+) -> Option<(Option<String>, Option<String>)> {
+    let columns = table_columns(conn, "arena_ab_runs");
+    if columns.is_empty() {
+        return None;
+    }
+    let sql = if columns.contains("full_context_hash") {
+        "SELECT context_preview, full_context_hash FROM arena_ab_runs
+         WHERE optimized_run_id = ?1 ORDER BY id DESC LIMIT 1"
+    } else {
+        "SELECT context_preview, NULL FROM arena_ab_runs
+         WHERE optimized_run_id = ?1 ORDER BY id DESC LIMIT 1"
+    };
+    conn.query_row(sql, params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Context condition for a run that is the optimized side of a Context A/B
+/// pair. Prefers the persisted full context hash and only falls back to the
+/// legacy 240-char preview for older rows. Returns `None` for baseline runs.
+fn ab_optimized_context_condition(conn: &Connection, run_id: i64) -> Option<String> {
+    let (preview, full_hash) = ab_optimized_context_values(conn, run_id)?;
+    if let Some(hash) = full_hash.filter(|h| !h.trim().is_empty()) {
+        return Some(context_condition_from_full_hash(&hash));
+    }
+    Some(match preview {
+        Some(p) => compute_context_condition(Some(&p)),
+        None => "baseline".to_string(),
+    })
+}
+
+fn ab_optimized_context_full_hash(conn: &Connection, run_id: i64) -> Option<String> {
+    let (_, full_hash) = ab_optimized_context_values(conn, run_id)?;
+    full_hash.filter(|h| !h.trim().is_empty())
 }
 
 #[derive(Clone)]
@@ -1082,6 +1802,7 @@ pub async fn execute_run_with_options(
     let mut spent = 0.0f64;
     let mut budget_stopped = false;
     let mut cancelled = false;
+    let mut skipped_models: HashSet<String> = HashSet::new();
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut join_set: JoinSet<(Job, JobExecutionResult)> = JoinSet::new();
     let spend_limit = run.spend_limit_usd;
@@ -1095,6 +1816,19 @@ pub async fn execute_run_with_options(
         }
         while next_idx < total_jobs && join_set.len() < concurrency && !budget_stopped {
             let mut job = jobs[next_idx].clone();
+            if skipped_models.contains(&job.model) {
+                let conn = db.lock().unwrap();
+                record_skipped_model_error(&conn, run_id, &job, SKIPPED_UNPRICED_MODEL_ERROR)?;
+                conn.execute(
+                    "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                    params![completed + 1, spent, run_id],
+                )?;
+                drop(conn);
+                completed += 1;
+                error_rows += 1;
+                next_idx += 1;
+                continue;
+            }
             let prompt = compose_prompt(&job.task);
             let arena_req = ArenaRequest {
                 task_id: job.task.id,
@@ -1120,24 +1854,50 @@ pub async fn execute_run_with_options(
                         budget_stopped = true;
                         break;
                     }
-                    if let Err(reason) = spend_limit_cost_estimate(provider.as_ref(), &arena_req) {
+                    if spend_limit_cost_estimate(provider.as_ref(), &arena_req).is_err() {
                         let conn = db.lock().unwrap();
-                        record_pricing_guard_block(&conn, run_id, &job, &reason)?;
+                        record_skipped_model_error(
+                            &conn,
+                            run_id,
+                            &job,
+                            SKIPPED_UNPRICED_MODEL_ERROR,
+                        )?;
+                        conn.execute(
+                            "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                            params![completed + 1, spent, run_id],
+                        )?;
                         drop(conn);
-                        budget_stopped = true;
-                        break;
+                        skipped_models.insert(job.model.clone());
+                        completed += 1;
+                        error_rows += 1;
+                        next_idx += 1;
+                        continue;
                     }
                 } else {
                     // Hard pre-flight reservation: atomically reserve the
                     // estimated request cost BEFORE firing the provider call.
                     let est = match spend_limit_cost_estimate(provider.as_ref(), &arena_req) {
                         Ok(est) => est,
-                        Err(reason) => {
+                        Err(_reason) => {
+                            // Unknown pricing only skips this model; priced
+                            // models in the same run continue normally.
                             let conn = db.lock().unwrap();
-                            record_pricing_guard_block(&conn, run_id, &job, &reason)?;
+                            record_skipped_model_error(
+                                &conn,
+                                run_id,
+                                &job,
+                                SKIPPED_UNPRICED_MODEL_ERROR,
+                            )?;
+                            conn.execute(
+                                "UPDATE arena_runs SET completed_requests=?1, estimated_cost_usd=?2 WHERE id=?3",
+                                params![completed + 1, spent, run_id],
+                            )?;
                             drop(conn);
-                            budget_stopped = true;
-                            break;
+                            skipped_models.insert(job.model.clone());
+                            completed += 1;
+                            error_rows += 1;
+                            next_idx += 1;
+                            continue;
                         }
                     };
                     let est_micros = usd_to_micros(est);
@@ -1580,6 +2340,35 @@ impl std::fmt::Display for AbRunError {
 
 impl std::error::Error for AbRunError {}
 
+/// Four independent evaluation-integrity states plus the derived validity
+/// flags for quality and cost comparisons. Quality validity is explicitly
+/// decoupled from pricing availability: a sound quality comparison stays
+/// valid even when model pricing is unknown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct EvaluationIntegrityStates {
+    /// Both runs reached `"completed"` with zero provider errors and zero
+    /// skipped tasks.
+    pub executed: bool,
+    /// Baseline and optimized runs share identical `benchmark_id`,
+    /// `max_output_tokens`, `attempts_per_task`, `execution_mode`, and
+    /// requested `models` (differing only on the intended context
+    /// intervention).
+    pub comparable: bool,
+    /// `executed && comparable && matched_evaluated_tasks >= 5`.
+    pub informative: bool,
+    /// `attempts_per_task >= 2` on both runs.
+    pub replicated: bool,
+    /// `executed && comparable && matched_evaluated_tasks > 0`, independent of
+    /// pricing availability.
+    pub quality_comparison_valid: bool,
+    /// `quality_comparison_valid` AND all evaluated responses have known
+    /// pricing (no unknown/missing `$0` on non-free models).
+    pub cost_comparison_valid: bool,
+}
+
+/// Minimum number of matched evaluated tasks for an informative comparison.
+const INFORMATIVE_MIN_MATCHED_TASKS: i64 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbModelComparison {
     pub model: String,
@@ -1615,6 +2404,28 @@ pub struct AbModelComparison {
     pub comparison_conclusive: bool,
     pub cost_comparison_valid: bool,
     pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub integrity: EvaluationIntegrityStates,
+    #[serde(default)]
+    pub quality_comparison_valid: bool,
+    #[serde(default)]
+    pub evaluation_caveats: Vec<String>,
+    #[serde(default)]
+    pub baseline_provider_reliability: f64,
+    #[serde(default)]
+    pub optimized_provider_reliability: f64,
+    #[serde(default)]
+    pub baseline_truncation_count: i64,
+    #[serde(default)]
+    pub baseline_truncation_rate: f64,
+    #[serde(default)]
+    pub optimized_truncation_count: i64,
+    #[serde(default)]
+    pub optimized_truncation_rate: f64,
+    /// `sum(optimized.input_tokens) - sum(baseline.input_tokens)` over matched
+    /// evaluated tasks.
+    #[serde(default)]
+    pub context_overhead_input_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1707,6 +2518,12 @@ pub struct ContextAbRunDetail {
     pub comparison_conclusive: bool,
     pub cost_comparison_valid: bool,
     pub inconclusive_reason: Option<String>,
+    #[serde(default)]
+    pub integrity: EvaluationIntegrityStates,
+    #[serde(default)]
+    pub quality_comparison_valid: bool,
+    #[serde(default)]
+    pub evaluation_caveats: Vec<String>,
     pub models: Vec<AbModelComparison>,
     pub tasks: Vec<ArenaTaskInfo>,
     pub matrix: Vec<AbTaskComparisonCell>,
@@ -1744,6 +2561,17 @@ struct SideStats {
     cost_usd: f64,
     latest_status: Option<String>,
     missing_cost: bool,
+    truncation_count: i64,
+}
+
+fn row_is_truncated(r: &ArenaResultRow) -> bool {
+    r.error_message
+        .as_deref()
+        .map(|m| {
+            let lower = m.to_ascii_lowercase();
+            lower.contains("finish_reason=length") || lower.contains("truncated")
+        })
+        .unwrap_or(false)
 }
 
 fn median_f64(values: &[f64]) -> Option<f64> {
@@ -1776,6 +2604,7 @@ where
     let mut cost_usd = 0.0f64;
     let mut latest_status = None;
     let mut missing_cost = false;
+    let mut truncation_count = 0i64;
 
     for r in rows {
         if !matches!(r.status.as_str(), "passed" | "failed" | "error") {
@@ -1784,6 +2613,9 @@ where
         attempts += 1;
         latest_status = Some(r.status.clone());
         cost_usd += r.cost_usd;
+        if row_is_truncated(r) {
+            truncation_count += 1;
+        }
         match r.status.as_str() {
             "passed" => {
                 passed += 1;
@@ -1839,6 +2671,7 @@ where
         cost_usd,
         latest_status,
         missing_cost,
+        truncation_count,
     }
 }
 
@@ -1908,12 +2741,129 @@ where
     (matched, paired_baseline, paired_optimized, paired_delta)
 }
 
+/// `sum(optimized.input_tokens) - sum(baseline.input_tokens)` over keys that
+/// have an evaluated (passed/failed) outcome on both sides.
+fn paired_context_overhead_input_tokens<K, F>(
+    baseline_rows: &[&ArenaResultRow],
+    optimized_rows: &[&ArenaResultRow],
+    key: F,
+) -> i64
+where
+    K: std::hash::Hash + Eq,
+    F: Fn(&ArenaResultRow) -> K,
+{
+    let mut baseline_sums: HashMap<K, i64> = HashMap::new();
+    for r in baseline_rows {
+        if matches!(r.status.as_str(), "passed" | "failed") {
+            *baseline_sums.entry(key(r)).or_insert(0) += r.input_tokens;
+        }
+    }
+    let mut optimized_sums: HashMap<K, i64> = HashMap::new();
+    for r in optimized_rows {
+        if matches!(r.status.as_str(), "passed" | "failed") {
+            *optimized_sums.entry(key(r)).or_insert(0) += r.input_tokens;
+        }
+    }
+    let mut overhead = 0i64;
+    for (k, baseline_tokens) in &baseline_sums {
+        if let Some(optimized_tokens) = optimized_sums.get(k) {
+            overhead += optimized_tokens - baseline_tokens;
+        }
+    }
+    overhead
+}
+
 struct ComparisonFlags {
+    integrity: EvaluationIntegrityStates,
+    quality_comparison_valid: bool,
     comparison_conclusive: bool,
     cost_comparison_valid: bool,
     inconclusive_reason: Option<String>,
+    caveats: Vec<String>,
 }
 
+/// `completed_responses / attempts` (0 when there are no recorded attempts).
+fn provider_reliability(stats: &SideStats) -> f64 {
+    if stats.attempts > 0 {
+        stats.completed_responses as f64 / stats.attempts as f64
+    } else {
+        0.0
+    }
+}
+
+/// Truncated responses divided by all recorded attempts (0 when empty).
+fn truncation_rate(stats: &SideStats) -> f64 {
+    if stats.attempts > 0 {
+        stats.truncation_count as f64 / stats.attempts as f64
+    } else {
+        0.0
+    }
+}
+
+/// Configuration dimensions in which baseline and optimized runs differ.
+/// An empty list means the two runs are directly comparable (they differ only
+/// on the intended context intervention).
+fn run_configuration_differences(baseline_run: &ArenaRun, optimized_run: &ArenaRun) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if baseline_run.benchmark_id != optimized_run.benchmark_id {
+        diffs.push(format!(
+            "benchmark_id (baseline={:?}, optimized={:?})",
+            baseline_run.benchmark_id, optimized_run.benchmark_id
+        ));
+    }
+    if baseline_run.max_output_tokens != optimized_run.max_output_tokens {
+        diffs.push(format!(
+            "max_output_tokens (baseline={}, optimized={})",
+            baseline_run.max_output_tokens, optimized_run.max_output_tokens
+        ));
+    }
+    if baseline_run.attempts_per_task != optimized_run.attempts_per_task {
+        diffs.push(format!(
+            "attempts_per_task (baseline={}, optimized={})",
+            baseline_run.attempts_per_task, optimized_run.attempts_per_task
+        ));
+    }
+    let baseline_mode = run_execution_mode(baseline_run);
+    let optimized_mode = run_execution_mode(optimized_run);
+    if baseline_mode != optimized_mode {
+        diffs.push(format!(
+            "execution_mode (baseline={}, optimized={})",
+            baseline_mode, optimized_mode
+        ));
+    }
+    let mut baseline_models: Vec<String> = baseline_run
+        .models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    baseline_models.sort();
+    baseline_models.dedup();
+    let mut optimized_models: Vec<String> = optimized_run
+        .models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    optimized_models.sort();
+    optimized_models.dedup();
+    if baseline_models != optimized_models {
+        diffs.push(format!(
+            "models (baseline=[{}], optimized=[{}])",
+            baseline_models.join(", "),
+            optimized_models.join(", ")
+        ));
+    }
+    diffs
+}
+
+/// Compute the four independent evaluation-integrity states and the derived
+/// validity flags. Quality validity is decoupled from pricing availability:
+/// a completed, comparable comparison with at least one matched evaluated task
+/// is a valid quality comparison even when costs are unknown. The legacy
+/// `comparison_conclusive` flag additionally requires known pricing so
+/// historical consumers keep seeing cost-inconclusive comparisons as
+/// inconclusive; the reason is documented in `inconclusive_reason`.
 fn comparison_flags(
     baseline_run: &ArenaRun,
     optimized_run: &ArenaRun,
@@ -1921,17 +2871,42 @@ fn comparison_flags(
     optimized: &SideStats,
     matched_evaluated_tasks: i64,
 ) -> ComparisonFlags {
-    let missing_cost = baseline.missing_cost || optimized.missing_cost;
-    let comparison_conclusive = baseline_run.status == "completed"
+    let config_differences = run_configuration_differences(baseline_run, optimized_run);
+    let comparable = config_differences.is_empty();
+    let executed = baseline_run.status == "completed"
         && optimized_run.status == "completed"
         && baseline.errors == 0
         && optimized.errors == 0
         && baseline.skipped == 0
-        && optimized.skipped == 0
-        && matched_evaluated_tasks > 0
-        && !missing_cost;
-    let cost_comparison_valid =
-        comparison_conclusive && baseline.errors == 0 && optimized.errors == 0 && !missing_cost;
+        && optimized.skipped == 0;
+    let replicated = baseline_run.attempts_per_task >= 2 && optimized_run.attempts_per_task >= 2;
+    let missing_cost = baseline.missing_cost || optimized.missing_cost;
+    let quality_comparison_valid = executed && comparable && matched_evaluated_tasks > 0;
+    let cost_comparison_valid = quality_comparison_valid && !missing_cost;
+    let informative =
+        executed && comparable && matched_evaluated_tasks >= INFORMATIVE_MIN_MATCHED_TASKS;
+    let comparison_conclusive = quality_comparison_valid && cost_comparison_valid;
+    let integrity = EvaluationIntegrityStates {
+        executed,
+        comparable,
+        informative,
+        replicated,
+        quality_comparison_valid,
+        cost_comparison_valid,
+    };
+    let mut caveats = Vec::new();
+    if quality_comparison_valid && matched_evaluated_tasks < INFORMATIVE_MIN_MATCHED_TASKS {
+        caveats.push(format!(
+            "Small sample (n={} matched tasks): executed and comparable, but insufficient sample size for broad conclusions.",
+            matched_evaluated_tasks
+        ));
+    }
+    if !replicated {
+        caveats.push(
+            "Single attempt per task (attempts_per_task < 2): results are not replicated; pass/fail noise is not averaged out."
+                .to_string(),
+        );
+    }
     let inconclusive_reason = if comparison_conclusive {
         None
     } else {
@@ -1954,6 +2929,12 @@ fn comparison_flags(
                 baseline.skipped, optimized.skipped
             ));
         }
+        if !comparable {
+            issues.push(format!(
+                "baseline and optimized runs are not comparable (experimental configuration differs: {})",
+                config_differences.join("; ")
+            ));
+        }
         if matched_evaluated_tasks == 0 {
             issues.push("no tasks had verifiable responses on both sides".to_string());
         }
@@ -1969,9 +2950,12 @@ fn comparison_flags(
         ))
     };
     ComparisonFlags {
+        integrity,
+        quality_comparison_valid,
         comparison_conclusive,
         cost_comparison_valid,
         inconclusive_reason,
+        caveats,
     }
 }
 
@@ -2049,6 +3033,7 @@ pub fn create_ab_run(
     req: &StartContextAbRequest,
 ) -> std::result::Result<CreatedAbRun, AbRunError> {
     apply_ab_migration(conn).map_err(AbRunError::Internal)?;
+    ensure_arena_identity_columns(conn).map_err(AbRunError::Internal)?;
 
     let custom_ctx = req
         .optimized_context
@@ -2150,21 +3135,22 @@ pub fn create_ab_run(
         .map(str::to_string)
         .or(fetched_title);
     let context_preview = make_context_preview(&system_context);
+    let full_context_hash = compute_full_context_hash(Some(&system_context));
     let now = now_rfc3339();
 
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| AbRunError::Internal(e.into()))?;
-    let baseline_run_id =
-        create_run(&tx, &base_req).map_err(|e| AbRunError::BadRequest(e.to_string()))?;
-    let optimized_run_id =
-        create_run(&tx, &base_req).map_err(|e| AbRunError::BadRequest(e.to_string()))?;
+    let baseline_run_id = create_run_with_context(&tx, &base_req, None)
+        .map_err(|e| AbRunError::BadRequest(e.to_string()))?;
+    let optimized_run_id = create_run_with_context(&tx, &base_req, Some(&system_context))
+        .map_err(|e| AbRunError::BadRequest(e.to_string()))?;
 
     tx.execute(
         "INSERT INTO arena_ab_runs (
             benchmark_id, baseline_run_id, optimized_run_id, artifact_id,
-            artifact_title, context_preview, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            artifact_title, context_preview, created_at, full_context_hash
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             req.benchmark_id,
             baseline_run_id,
@@ -2172,7 +3158,8 @@ pub fn create_ab_run(
             req.artifact_id,
             artifact_title,
             context_preview,
-            now
+            now,
+            full_context_hash
         ],
     )
     .map_err(|e| AbRunError::Internal(e.into()))?;
@@ -2285,6 +3272,7 @@ fn row_to_ab_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<AbRowMeta> {
 
 pub fn list_ab_runs(conn: &Connection) -> Result<Vec<ContextAbRunSummary>> {
     apply_ab_migration(conn)?;
+    ensure_arena_identity_columns(conn)?;
     let mut stmt = conn.prepare(
         "SELECT ab.id, ab.benchmark_id, b.name, ab.baseline_run_id, ab.optimized_run_id,
                 ab.artifact_id, ab.artifact_title, ab.context_preview, ab.created_at
@@ -2342,6 +3330,7 @@ pub fn list_ab_runs(conn: &Connection) -> Result<Vec<ContextAbRunSummary>> {
 
 pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<ContextAbRunDetail>> {
     apply_ab_migration(conn)?;
+    ensure_arena_identity_columns(conn)?;
     let meta: Option<AbRowMeta> = conn
         .query_row(
             "SELECT ab.id, ab.benchmark_id, b.name, ab.baseline_run_id, ab.optimized_run_id,
@@ -2423,6 +3412,8 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
             &o_stats,
             matched_evaluated_tasks,
         );
+        let context_overhead_input_tokens =
+            paired_context_overhead_input_tokens(&b_model, &o_model, |r| r.task_id);
         models.push(AbModelComparison {
             model: model.clone(),
             baseline_attempts: b_stats.attempts,
@@ -2457,6 +3448,16 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
             comparison_conclusive: flags.comparison_conclusive,
             cost_comparison_valid: flags.cost_comparison_valid,
             inconclusive_reason: flags.inconclusive_reason,
+            integrity: flags.integrity.clone(),
+            quality_comparison_valid: flags.quality_comparison_valid,
+            evaluation_caveats: flags.caveats.clone(),
+            baseline_provider_reliability: provider_reliability(&b_stats),
+            optimized_provider_reliability: provider_reliability(&o_stats),
+            baseline_truncation_count: b_stats.truncation_count,
+            baseline_truncation_rate: truncation_rate(&b_stats),
+            optimized_truncation_count: o_stats.truncation_count,
+            optimized_truncation_rate: truncation_rate(&o_stats),
+            context_overhead_input_tokens,
         });
     }
 
@@ -2573,6 +3574,9 @@ pub fn get_ab_run_detail(conn: &Connection, ab_id: i64) -> Result<Option<Context
         comparison_conclusive: overall_flags.comparison_conclusive,
         cost_comparison_valid: overall_flags.cost_comparison_valid,
         inconclusive_reason: overall_flags.inconclusive_reason,
+        integrity: overall_flags.integrity,
+        quality_comparison_valid: overall_flags.quality_comparison_valid,
+        evaluation_caveats: overall_flags.caveats,
         models,
         tasks,
         matrix,
@@ -2688,7 +3692,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_model_pricing_is_blocked_under_spend_limit() {
+    async fn unknown_model_pricing_skips_only_that_model_under_spend_limit() {
         let db = Arc::new(Mutex::new(test_db()));
         let benchmark_id = {
             let conn = db.lock().unwrap();
@@ -2696,8 +3700,12 @@ mod tests {
         };
         // Default mock cost is 0.0, which used to look like "free" even for an
         // unpriced model name.
-        let provider =
-            Arc::new(MockArenaProvider::new().with_model_default("mystery-model-xyz", "1"));
+        let provider = Arc::new(
+            MockArenaProvider::new()
+                .with_model_default("mystery-model-xyz", "1")
+                .with_model_default("model-a", "1")
+                .with_cost_per_request(0.0),
+        );
         let provider_trait: Arc<dyn ArenaProvider> = provider.clone();
         let detail = run_arena(
             db,
@@ -2719,19 +3727,128 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(provider.calls(), 0);
-        assert_eq!(detail.run.status, "budget_exhausted");
-        assert_eq!(detail.run.completed_requests, 0);
+        assert_eq!(detail.run.status, "provider_failure");
+        assert_eq!(detail.run.completed_requests, 2);
+        assert!(detail.results.iter().all(|r| r.status == "error"));
         let blocked = detail
             .results
             .iter()
             .find(|r| {
-                r.error_message
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("unknown model pricing cannot be bounded by estimated spend limit")
+                r.error_message.as_deref()
+                    == Some("skipped: model pricing unknown under spend limit")
             })
-            .expect("blocked job must record a clear pricing guard error");
+            .expect("unpriced model job must record a clear skip error");
         assert_eq!(blocked.status, "error");
+    }
+
+    #[tokio::test]
+    async fn unpriced_model_does_not_abort_priced_models_in_same_run() {
+        struct MixedCostProvider;
+        impl ArenaProvider for MixedCostProvider {
+            fn name(&self) -> &'static str {
+                "mixed"
+            }
+            fn estimate_cost_usd(&self, request: &ArenaRequest) -> Option<f64> {
+                if request.model == "model-a" {
+                    Some(0.01)
+                } else {
+                    Some(0.0)
+                }
+            }
+            fn generate<'a>(
+                &'a self,
+                request: ArenaRequest,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<ArenaResponse>> {
+                Box::pin(async move {
+                    let answer = if request.prompt.contains("Return 2") {
+                        "2"
+                    } else {
+                        "1"
+                    };
+                    Ok(ArenaResponse {
+                        response_text: answer.to_string(),
+                        input_tokens: 10,
+                        output_tokens: 10,
+                        latency_ms: 5,
+                        cost_usd: Some(0.01),
+                        model: request.model,
+                    })
+                })
+            }
+        }
+        let db = Arc::new(Mutex::new(test_db()));
+        let benchmark_id = {
+            let conn = db.lock().unwrap();
+            benchmark_with_tasks(&conn)
+        };
+        // model-a is priced; mystery-model-xyz reports $0 without static pricing.
+        let provider_trait: Arc<dyn ArenaProvider> = Arc::new(MixedCostProvider);
+        let detail = run_arena(
+            db,
+            provider_trait,
+            StartArenaRequest {
+                benchmark_id,
+                models: vec!["model-a".to_string(), "mystery-model-xyz".to_string()],
+                attempts_per_task: Some(1),
+                concurrency: Some(1),
+                max_output_tokens: Some(64),
+                spend_limit_usd: Some(1.0),
+                allow_local_exec: false,
+                execution_mode: None,
+                max_turns: None,
+                allow_draft_experimental: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.status, "partially_completed");
+        let model_a_results: Vec<_> = detail
+            .results
+            .iter()
+            .filter(|r| r.model == "model-a")
+            .collect();
+        assert_eq!(model_a_results.len(), 2);
+        assert!(model_a_results.iter().all(|r| r.status == "passed"));
+        let skipped_results: Vec<_> = detail
+            .results
+            .iter()
+            .filter(|r| r.model == "mystery-model-xyz")
+            .collect();
+        assert_eq!(skipped_results.len(), 2);
+        assert!(skipped_results.iter().all(|r| {
+            r.status == "error"
+                && r.error_message.as_deref()
+                    == Some("skipped: model pricing unknown under spend limit")
+        }));
+    }
+
+    #[test]
+    fn prompt_requests_python_code_only_matches_python_exec_tasks() {
+        let json_task_with_python_snippet = "Normalize the CSV into deterministic JSON.\n\nStarter code:\n```python\ndef normalize_csv(csv_text):\n    return {\"rows\": []}\n```\n\nReturn only a JSON object with keys rows, duplicate_ids, dropped_count.";
+        assert!(!prompt_requests_python_code(json_task_with_python_snippet));
+
+        let python_exec_task = BenchmarkTaskFull {
+            id: 0,
+            benchmark_id: 0,
+            title: "Python exec".to_string(),
+            category: None,
+            difficulty: None,
+            origin: "synthetic".to_string(),
+            source_session_id: None,
+            prompt: "Implement solution.py so the tests pass.".to_string(),
+            starter_code: None,
+            constraints_json: "[]".to_string(),
+            verification_type: "python_exec".to_string(),
+            verification_spec_json: "{}".to_string(),
+            reference_solution: None,
+            validation_status: "validated".to_string(),
+            validation_report_json: "{}".to_string(),
+            created_at: now_rfc3339(),
+        };
+        let composed = compose_prompt(&python_exec_task);
+        assert!(prompt_requests_python_code(&composed));
     }
 
     #[tokio::test]
@@ -2960,6 +4077,15 @@ mod tests {
         assert_eq!(
             extract_arena_response_text(fenced, true).unwrap(),
             r#"{"action":"finish"}"#
+        );
+        let fenced_diff = "```diff\n--- a/x\n+++ b/x\n```";
+        assert_eq!(
+            extract_arena_response_text(fenced_diff, false).unwrap(),
+            "--- a/x\n+++ b/x"
+        );
+        assert_eq!(
+            extract_arena_response_text("plain answer", false).unwrap(),
+            "plain answer"
         );
     }
 
@@ -3296,6 +4422,29 @@ mod tests {
         cost_usd: f64,
         error_message: Option<&str>,
     ) {
+        insert_ab_result_full(
+            conn,
+            run_id,
+            task_id,
+            model,
+            status,
+            cost_usd,
+            10,
+            error_message,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_ab_result_full(
+        conn: &Connection,
+        run_id: i64,
+        task_id: i64,
+        model: &str,
+        status: &str,
+        cost_usd: f64,
+        input_tokens: i64,
+        error_message: Option<&str>,
+    ) {
         let (response_text, verifier_json) = if status == "error" {
             (
                 None,
@@ -3317,7 +4466,7 @@ mod tests {
                 run_id, task_id, model, attempt, status, response_text,
                 verifier_output_json, input_tokens, output_tokens, latency_ms,
                 cost_usd, error_message, created_at
-             ) VALUES (?1,?2,?3,1,?4,?5,?6,10,10,10,?7,?8,'2026-01-01T00:00:00Z')",
+             ) VALUES (?1,?2,?3,1,?4,?5,?6,?9,10,10,?7,?8,'2026-01-01T00:00:00Z')",
             params![
                 run_id,
                 task_id,
@@ -3326,7 +4475,8 @@ mod tests {
                 response_text,
                 verifier_json,
                 cost_usd,
-                error_message
+                error_message,
+                input_tokens
             ],
         )
         .unwrap();
@@ -3617,6 +4767,183 @@ mod tests {
             cell_for(&detail, tasks[1], "model-a").outcome,
             "unchanged_pass"
         );
+    }
+
+    #[test]
+    fn ab_single_task_run_is_valid_quality_but_not_informative_or_replicated() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        // One-task benchmark schedule: both runs only ever run task 0.
+        conn.execute(
+            "UPDATE arena_runs SET total_requests = 1 WHERE id IN (?1, ?2)",
+            params![base, opt],
+        )
+        .unwrap();
+        insert_ab_result(&conn, base, tasks[0], "model-a", "passed", 0.01, None);
+        insert_ab_result(&conn, opt, tasks[0], "model-a", "failed", 0.01, None);
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert_eq!(detail.matched_evaluated_tasks, 1);
+        let integrity = &detail.integrity;
+        assert!(integrity.executed);
+        assert!(integrity.comparable);
+        assert!(integrity.quality_comparison_valid);
+        assert!(!integrity.informative);
+        assert!(!integrity.replicated);
+        assert!(detail.quality_comparison_valid);
+        assert!(detail.cost_comparison_valid);
+        let model = &detail.models[0];
+        assert!(model.integrity.executed);
+        assert!(model.integrity.comparable);
+        assert!(model.integrity.quality_comparison_valid);
+        assert!(!model.integrity.informative);
+        assert!(!model.integrity.replicated);
+        assert!(model.quality_comparison_valid);
+        // Explicit small-sample caveat names the exact matched-task count.
+        assert!(
+            detail
+                .evaluation_caveats
+                .iter()
+                .any(|c| c.contains("Small sample (n=1 matched tasks)")),
+            "{:?}",
+            detail.evaluation_caveats
+        );
+        assert!(model
+            .evaluation_caveats
+            .iter()
+            .any(|c| c.contains("Small sample (n=1 matched tasks)")));
+    }
+
+    #[test]
+    fn ab_unknown_pricing_decouples_quality_from_cost_comparison() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        // `model-a` is not an explicitly free model, so a $0 cost means
+        // unknown pricing on every evaluated response.
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.0, None);
+            insert_ab_result(&conn, opt, *task, "model-a", "failed", 0.0, None);
+        }
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert!(detail.quality_comparison_valid);
+        assert!(!detail.cost_comparison_valid);
+        assert!(detail.integrity.executed);
+        assert!(detail.integrity.comparable);
+        assert!(detail.integrity.quality_comparison_valid);
+        assert!(!detail.integrity.cost_comparison_valid);
+        // The legacy conclusive flag keeps requiring known pricing.
+        assert!(!detail.comparison_conclusive);
+        assert!(detail
+            .inconclusive_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing cost"));
+        let model = &detail.models[0];
+        assert!(model.quality_comparison_valid);
+        assert!(!model.cost_comparison_valid);
+        assert!(model.integrity.quality_comparison_valid);
+        assert!(!model.integrity.cost_comparison_valid);
+    }
+
+    #[test]
+    fn ab_truncation_and_context_overhead_metrics_compute_exact_values() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        // Baseline: 100 + 120 input tokens; one truncated response.
+        insert_ab_result_full(&conn, base, tasks[0], "model-a", "passed", 0.01, 100, None);
+        insert_ab_result_full(
+            &conn,
+            base,
+            tasks[1],
+            "model-a",
+            "passed",
+            0.01,
+            120,
+            Some("provider stop: finish_reason=length"),
+        );
+        // Optimized: 150 + 190 input tokens; one truncated response.
+        insert_ab_result_full(&conn, opt, tasks[0], "model-a", "passed", 0.01, 150, None);
+        insert_ab_result_full(
+            &conn,
+            opt,
+            tasks[1],
+            "model-a",
+            "passed",
+            0.01,
+            190,
+            Some("output was truncated"),
+        );
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        let model = &detail.models[0];
+        assert_eq!(model.baseline_truncation_count, 1);
+        assert!((model.baseline_truncation_rate - 0.5).abs() < 1e-9);
+        assert_eq!(model.optimized_truncation_count, 1);
+        assert!((model.optimized_truncation_rate - 0.5).abs() < 1e-9);
+        // (150 + 190) - (100 + 120) = 120 extra input tokens for the context.
+        assert_eq!(model.context_overhead_input_tokens, 120);
+        // Reliability: 2 completed responses out of 2 recorded attempts.
+        assert!((model.baseline_provider_reliability - 1.0).abs() < 1e-9);
+        assert!((model.optimized_provider_reliability - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ab_two_attempts_per_task_sets_replicated() {
+        let conn = test_db_with_ab();
+        let (ab_id, base, opt, tasks) = ab_fixture(&conn, "model-a");
+        set_ab_run_status(&conn, base, "completed");
+        set_ab_run_status(&conn, opt, "completed");
+        conn.execute(
+            "UPDATE arena_runs SET attempts_per_task = 2 WHERE id IN (?1, ?2)",
+            params![base, opt],
+        )
+        .unwrap();
+        for task in &tasks {
+            insert_ab_result(&conn, base, *task, "model-a", "passed", 0.01, None);
+            insert_ab_result(&conn, opt, *task, "model-a", "passed", 0.01, None);
+        }
+        let detail = get_ab_run_detail(&conn, ab_id).unwrap().unwrap();
+        assert!(detail.integrity.replicated);
+        assert!(detail.models[0].integrity.replicated);
+        assert!(!detail
+            .evaluation_caveats
+            .iter()
+            .any(|c| c.contains("not replicated")));
+    }
+
+    #[test]
+    fn experiment_identity_hash_is_deterministic_and_context_labeled() {
+        let base = ExperimentIdentity {
+            benchmark_id: 7,
+            benchmark_revision_hash: "benchmark-rev".to_string(),
+            task_set_hash: "task-set".to_string(),
+            execution_mode: "structured".to_string(),
+            max_output_tokens: 2048,
+            max_turns: 8,
+            attempts_per_task: 2,
+            context_condition: "baseline".to_string(),
+            full_context_hash: "baseline".to_string(),
+            verifier_version: VERIFIER_VERSION.to_string(),
+        };
+        let same = base.clone();
+        assert_eq!(base.identity_hash(), same.identity_hash());
+        assert_eq!(base.identity_hash().len(), 16);
+        let mut different = base.clone();
+        different.max_output_tokens = 512;
+        assert_ne!(base.identity_hash(), different.identity_hash());
+        // Baseline context vs hashed context are distinct conditions.
+        assert_eq!(compute_context_condition(None), "baseline".to_string());
+        assert_eq!(
+            compute_context_condition(Some("   ")),
+            "baseline".to_string()
+        );
+        let ctx = compute_context_condition(Some("Always double check arithmetic."));
+        assert!(ctx.starts_with("context:"));
+        assert_eq!(ctx.len(), "context:".len() + 16);
     }
 }
 

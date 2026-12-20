@@ -14,6 +14,10 @@ enabled = true
 enabled = true
 # paths = ["~/.hermes"]
 
+[sources.mistral_vibe]
+enabled = true
+# paths = ["~/.vibe/logs/session"]
+
 [sources.cursor]
 enabled = true
 # paths = ["~/.config/Cursor/User"]

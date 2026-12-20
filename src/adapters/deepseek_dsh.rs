@@ -42,7 +42,13 @@ pub fn index_dsh_dir(conn: &mut Connection, root: &Path, summary: &mut ScanSumma
             continue;
         }
         if let Err(e) = index_dsh_path(conn, path, summary) {
-            summary.errors.push(format!("{}: {}", path.display(), e));
+            let message = e.to_string();
+            let path_str = path.display().to_string();
+            if message.contains(&path_str) {
+                summary.errors.push(message);
+            } else {
+                summary.errors.push(format!("{path_str}: {message}"));
+            }
         }
     }
     Ok(())
@@ -280,6 +286,12 @@ fn index_dsh_sqlite(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
     Ok(())
 }
 
+struct DshToolCall {
+    name: String,
+    args: String,
+    call_id: Option<String>,
+}
+
 fn index_dsh_jsonl_file(
     conn: &mut Connection,
     path: &Path,
@@ -303,97 +315,55 @@ fn index_dsh_jsonl_file(
     let mut seq = 0i64;
 
     for val in &values {
-        if let Some(sid) = val
-            .get("sessionId")
-            .or_else(|| val.get("session_id"))
-            .and_then(|v| v.as_str())
-        {
-            if !sid.trim().is_empty() {
-                session_id = sid.to_string();
-            }
+        let nodes = collect_dsh_nodes(val);
+        if nodes.is_empty() {
+            continue;
+        }
+
+        if let Some(sid) = find_dsh_session_id(&nodes) {
+            session_id = sid;
         }
         if cwd.is_none() {
-            cwd = val
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            cwd = find_dsh_string(
+                &nodes,
+                &[
+                    "cwd",
+                    "working_directory",
+                    "workingDirectory",
+                    "workspace",
+                    "project_path",
+                    "projectPath",
+                ],
+            );
         }
-        if let Some(ts) = val.get("timestamp").and_then(|v| v.as_str()) {
+        if title.is_none() {
+            title = find_dsh_string(
+                &nodes,
+                &["title", "session_title", "sessionTitle", "summary"],
+            )
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.chars().take(120).collect());
+        }
+        let record_ts = find_dsh_timestamp(&nodes);
+        if let Some(ref ts) = record_ts {
             if started_at.is_none() {
-                started_at = Some(ts.to_string());
+                started_at = Some(ts.clone());
             }
-            ended_at = Some(ts.to_string());
-        }
-        if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
-            if title.is_none() && !t.trim().is_empty() {
-                title = Some(t.chars().take(120).collect());
-            }
+            ended_at = Some(ts.clone());
         }
 
-        let msg = val.get("message").unwrap_or(val);
-        let raw_type = msg
-            .get("role")
-            .or_else(|| val.get("type"))
-            .or_else(|| msg.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let (role, event_type) = match raw_type {
-            "user" | "human" => ("user", "message"),
-            "assistant" | "ai" | "model" => ("assistant", "message"),
-            "tool" | "tool_result" | "toolResult" => ("tool", "tool_result"),
-            "system" => ("system", "message"),
-            _ => {
-                if msg.get("tool_calls").is_some() || msg.get("toolCalls").is_some() {
-                    ("assistant", "message")
-                } else {
-                    continue;
-                }
-            }
-        };
-
-        let model = msg
-            .get("model")
-            .or_else(|| val.get("model"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string());
+        let model = find_dsh_model(&nodes);
         if primary_model.is_none() {
             primary_model = model.clone();
         }
 
-        let content = extract_content(msg.get("content").or_else(|| val.get("content")));
-        let usage = msg
-            .get("usage")
-            .or_else(|| val.get("usage"))
-            .or_else(|| val.get("tokens"));
-        let in_tok = usage
-            .and_then(|u| {
-                u.get("input_tokens")
-                    .or_else(|| u.get("input"))
-                    .or_else(|| u.get("prompt_tokens"))
-            })
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let out_tok = usage
-            .and_then(|u| {
-                u.get("output_tokens")
-                    .or_else(|| u.get("output"))
-                    .or_else(|| u.get("completion_tokens"))
-            })
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let cache_r = usage
-            .and_then(|u| {
-                u.get("cache_read_tokens")
-                    .or_else(|| u.get("cached_tokens"))
-                    .or_else(|| u.get("cache_read"))
-            })
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let cache_w = usage
-            .and_then(|u| u.get("cache_write_tokens").or_else(|| u.get("cache_write")))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let content = find_dsh_content(&nodes);
+        let (in_tok, out_tok, cache_r, cache_w) = find_dsh_usage(&nodes);
+        let mut tool_calls = collect_dsh_tool_calls(&nodes);
+
+        let Some((role, event_type)) = classify_dsh_record(&nodes, !tool_calls.is_empty()) else {
+            continue;
+        };
 
         if role == "user" && title.is_none() && !content.trim().is_empty() {
             title = Some(
@@ -407,43 +377,44 @@ fn index_dsh_jsonl_file(
             );
         }
 
-        let ev_ts = val
-            .get("timestamp")
-            .or_else(|| msg.get("timestamp"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let ev_err = msg
-            .get("is_error")
-            .or_else(|| val.get("is_error"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        if event_type == "tool_use" {
+            if tool_calls.is_empty() {
+                let name = find_dsh_tool_name(&nodes).unwrap_or_else(|| "tool".to_string());
+                let args = find_dsh_tool_args(&nodes, &content);
+                let call_id = find_dsh_call_id(&nodes, true);
+                tool_calls.push(DshToolCall {
+                    name,
+                    args,
+                    call_id,
+                });
+            }
+            for tc in tool_calls {
+                seq += 1;
+                let mut tev = ParsedEvent::new(
+                    seq,
+                    "assistant",
+                    "tool_use",
+                    tc.args.chars().take(4_000).collect::<String>(),
+                );
+                tev.timestamp = record_ts.clone();
+                tev.model = model.clone();
+                tev.tool_name = Some(tc.name);
+                tev.tool_call_id = tc.call_id;
+                events.push(tev);
+            }
+            continue;
+        }
 
-        // Tool calls embedded in message.
-        let tool_calls = msg
-            .get("tool_calls")
-            .or_else(|| msg.get("toolCalls"))
-            .or_else(|| val.get("tool_calls"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let result_call_id = msg
-            .get("tool_call_id")
-            .or_else(|| msg.get("toolCallId"))
-            .or_else(|| val.get("tool_call_id"))
-            .or_else(|| val.get("toolCallId"))
-            .or_else(|| msg.get("call_id"))
-            .or_else(|| val.get("call_id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let ev_ts = record_ts;
+        let ev_err = find_dsh_is_error(&nodes);
+        let result_call_id = find_dsh_call_id(&nodes, event_type == "tool_result");
 
         if !content.trim().is_empty() || tool_calls.is_empty() {
             seq += 1;
             let mut ev = ParsedEvent::new(
                 seq,
-                role,
-                event_type,
+                &role,
+                &event_type,
                 content.chars().take(16_000).collect::<String>(),
             );
             ev.timestamp = ev_ts.clone();
@@ -460,36 +431,17 @@ fn index_dsh_jsonl_file(
         }
 
         for tc in tool_calls {
-            let name = tc
-                .get("name")
-                .or_else(|| tc.get("function").and_then(|f| f.get("name")))
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let args = tc
-                .get("arguments")
-                .or_else(|| tc.get("args"))
-                .or_else(|| tc.get("function").and_then(|f| f.get("arguments")))
-                .map(value_to_text)
-                .unwrap_or_default();
-            let call_id = tc
-                .get("id")
-                .or_else(|| tc.get("call_id"))
-                .or_else(|| tc.get("callId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
             seq += 1;
             let mut tev = ParsedEvent::new(
                 seq,
                 "assistant",
                 "tool_use",
-                args.chars().take(4_000).collect::<String>(),
+                tc.args.chars().take(4_000).collect::<String>(),
             );
             tev.timestamp = ev_ts.clone();
             tev.model = model.clone();
-            tev.tool_name = Some(name);
-            tev.tool_call_id = call_id;
+            tev.tool_name = Some(tc.name);
+            tev.tool_call_id = tc.call_id;
             events.push(tev);
         }
     }
@@ -509,6 +461,587 @@ fn index_dsh_jsonl_file(
     session.events = events;
     persist_parsed_session(conn, session, summary)?;
     Ok(event_count)
+}
+
+fn collect_dsh_nodes(val: &Value) -> Vec<&Value> {
+    fn visit<'a>(v: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+        if depth > 5 || !v.is_object() {
+            return;
+        }
+        out.push(v);
+        for key in [
+            "event", "data", "payload", "message", "record", "body", "session", "delta",
+        ] {
+            if let Some(child) = v.get(key) {
+                if child.is_object() {
+                    visit(child, out, depth + 1);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(val, &mut out, 0);
+    out
+}
+
+fn normalize_dsh_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev_lower = false;
+    for ch in s.chars() {
+        if ch.is_ascii_uppercase() {
+            if prev_lower {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower = false;
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_lower = true;
+        } else {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_lower = false;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn find_dsh_session_id(nodes: &[&Value]) -> Option<String> {
+    for node in nodes {
+        for key in [
+            "sessionId",
+            "session_id",
+            "conversation_id",
+            "conversationId",
+            "chat_id",
+            "chatId",
+        ] {
+            if let Some(v) = node.get(key) {
+                if let Some(s) = v.as_str() {
+                    if !s.trim().is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+                if let Some(s) = v.get("id").and_then(|x| x.as_str()) {
+                    if !s.trim().is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(v) = node.get("session") {
+            if let Some(s) = v.as_str() {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            if let Some(s) = v.get("id").and_then(|x| x.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        let looks_like_session = ["kind", "type", "event_type", "eventType"]
+            .iter()
+            .any(|key| {
+                node.get(*key)
+                    .and_then(|v| v.as_str())
+                    .map(|v| {
+                        matches!(
+                            normalize_dsh_token(v).as_str(),
+                            "session"
+                                | "session_meta"
+                                | "session_start"
+                                | "session_header"
+                                | "session_info"
+                                | "session_created"
+                        )
+                    })
+                    .unwrap_or(false)
+            });
+        if looks_like_session {
+            if let Some(s) = node.get("id").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_dsh_string(nodes: &[&Value], keys: &[&str]) -> Option<String> {
+    for node in nodes {
+        for key in keys {
+            if let Some(s) = node.get(*key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_dsh_model(nodes: &[&Value]) -> Option<String> {
+    for node in nodes {
+        for key in ["model", "model_name", "modelName"] {
+            if let Some(v) = node.get(key) {
+                if let Some(s) = v.as_str() {
+                    if !s.trim().is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+                if let Some(s) = v
+                    .get("name")
+                    .or_else(|| v.get("id"))
+                    .and_then(|x| x.as_str())
+                {
+                    if !s.trim().is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_dsh_timestamp(nodes: &[&Value]) -> Option<String> {
+    for node in nodes {
+        for key in [
+            "timestamp",
+            "ts",
+            "created_at",
+            "createdAt",
+            "time",
+            "at",
+            "date",
+            "event_time",
+            "eventTime",
+            "updated_at",
+            "updatedAt",
+        ] {
+            if let Some(v) = node.get(key) {
+                if let Some(ts) = value_to_timestamp(v) {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn value_to_timestamp(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(n) => {
+            let num = n.as_f64()?;
+            if !num.is_finite() || num <= 0.0 {
+                return None;
+            }
+            let dt = if num >= 1e14 {
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis((num / 1000.0) as i64)
+            } else if num >= 1e11 {
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(num as i64)
+            } else {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(num as i64, 0)
+            }?;
+            Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        }
+        _ => None,
+    }
+}
+
+fn find_dsh_content(nodes: &[&Value]) -> String {
+    for node in nodes {
+        for key in ["content", "text", "parts", "delta", "output", "result"] {
+            if let Some(v) = node.get(key) {
+                let text = extract_content(Some(v));
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn find_dsh_usage(nodes: &[&Value]) -> (i64, i64, i64, i64) {
+    for node in nodes {
+        for key in [
+            "usage",
+            "token_usage",
+            "tokenUsage",
+            "tokens",
+            "usage_stats",
+            "usageStats",
+        ] {
+            if let Some(u) = node.get(key) {
+                if let Some(v) = parse_dsh_usage(u) {
+                    return v;
+                }
+            }
+        }
+        let has_explicit = [
+            "input_tokens",
+            "inputTokens",
+            "prompt_tokens",
+            "promptTokens",
+            "output_tokens",
+            "outputTokens",
+            "completion_tokens",
+            "completionTokens",
+            "cache_read_tokens",
+            "cached_tokens",
+        ]
+        .iter()
+        .any(|k| node.get(*k).is_some());
+        if has_explicit {
+            if let Some(v) = parse_dsh_usage(node) {
+                return v;
+            }
+        }
+    }
+    (0, 0, 0, 0)
+}
+
+fn parse_dsh_usage(u: &Value) -> Option<(i64, i64, i64, i64)> {
+    if !u.is_object() {
+        return None;
+    }
+    let input = u
+        .get("input_tokens")
+        .or_else(|| u.get("inputTokens"))
+        .or_else(|| u.get("input"))
+        .or_else(|| u.get("prompt_tokens"))
+        .or_else(|| u.get("promptTokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let output = u
+        .get("output_tokens")
+        .or_else(|| u.get("outputTokens"))
+        .or_else(|| u.get("output"))
+        .or_else(|| u.get("completion_tokens"))
+        .or_else(|| u.get("completionTokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_tokens")
+        .or_else(|| u.get("cacheReadTokens"))
+        .or_else(|| u.get("cache_read"))
+        .or_else(|| u.get("cached_tokens"))
+        .or_else(|| u.get("cachedTokens"))
+        .or_else(|| {
+            u.get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+        })
+        .or_else(|| {
+            u.get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+        })
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let cache_write = u
+        .get("cache_write_tokens")
+        .or_else(|| u.get("cacheWriteTokens"))
+        .or_else(|| u.get("cache_write"))
+        .or_else(|| {
+            u.get("cache_creation")
+                .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+        })
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+        None
+    } else {
+        Some((input, output, cache_read, cache_write))
+    }
+}
+
+fn collect_dsh_tool_calls(nodes: &[&Value]) -> Vec<DshToolCall> {
+    let mut out = Vec::new();
+    for node in nodes {
+        for key in ["tool_calls", "toolCalls", "function_calls", "functionCalls"] {
+            if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
+                for tc in arr {
+                    out.push(parse_dsh_tool_call(tc));
+                }
+            }
+        }
+        for key in ["content", "parts"] {
+            if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
+                for part in arr {
+                    let part_type = part
+                        .get("type")
+                        .or_else(|| part.get("kind"))
+                        .and_then(|v| v.as_str())
+                        .map(normalize_dsh_token)
+                        .unwrap_or_default();
+                    if part_type.contains("tool_use")
+                        || part_type.contains("tool_call")
+                        || part_type.contains("function_call")
+                    {
+                        out.push(parse_dsh_tool_call(part));
+                    }
+                }
+            }
+        }
+    }
+    let mut unique: Vec<DshToolCall> = Vec::new();
+    for tc in out {
+        let dup = tc.call_id.is_some()
+            && unique
+                .iter()
+                .any(|u| u.name == tc.name && u.args == tc.args && u.call_id == tc.call_id);
+        if !dup {
+            unique.push(tc);
+        }
+    }
+    unique
+}
+
+fn parse_dsh_tool_call(tc: &Value) -> DshToolCall {
+    let name = tc
+        .get("name")
+        .or_else(|| tc.get("tool_name"))
+        .or_else(|| tc.get("toolName"))
+        .or_else(|| tc.get("tool"))
+        .or_else(|| tc.get("function").and_then(|f| f.get("name")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tool")
+        .to_string();
+    let args = tc
+        .get("arguments")
+        .or_else(|| tc.get("args"))
+        .or_else(|| tc.get("input"))
+        .or_else(|| tc.get("parameters"))
+        .or_else(|| tc.get("function").and_then(|f| f.get("arguments")))
+        .map(value_to_text)
+        .unwrap_or_default();
+    let call_id = tc
+        .get("id")
+        .or_else(|| tc.get("call_id"))
+        .or_else(|| tc.get("callId"))
+        .or_else(|| tc.get("tool_call_id"))
+        .or_else(|| tc.get("toolCallId"))
+        .or_else(|| tc.get("tool_use_id"))
+        .or_else(|| tc.get("toolUseId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    DshToolCall {
+        name,
+        args,
+        call_id,
+    }
+}
+
+fn find_dsh_tool_name(nodes: &[&Value]) -> Option<String> {
+    for node in nodes {
+        for key in [
+            "tool_name",
+            "toolName",
+            "tool",
+            "function_name",
+            "functionName",
+            "name",
+        ] {
+            if let Some(s) = node.get(key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_dsh_tool_args(nodes: &[&Value], fallback: &str) -> String {
+    for node in nodes {
+        for key in [
+            "arguments",
+            "args",
+            "input",
+            "parameters",
+            "tool_input",
+            "toolInput",
+        ] {
+            if let Some(v) = node.get(key) {
+                let text = value_to_text(v);
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+        }
+        if let Some(args) = node.get("function").and_then(|f| f.get("arguments")) {
+            let text = value_to_text(args);
+            if !text.trim().is_empty() {
+                return text;
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+fn find_dsh_call_id(nodes: &[&Value], allow_generic_id: bool) -> Option<String> {
+    for node in nodes {
+        for key in [
+            "tool_call_id",
+            "toolCallId",
+            "call_id",
+            "callId",
+            "tool_use_id",
+            "toolUseId",
+        ] {
+            if let Some(s) = node.get(key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        if allow_generic_id {
+            if let Some(s) = node.get("id").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_dsh_is_error(nodes: &[&Value]) -> bool {
+    for node in nodes {
+        for key in ["is_error", "isError"] {
+            if let Some(v) = node.get(key) {
+                if let Some(b) = v.as_bool() {
+                    if b {
+                        return true;
+                    }
+                } else if let Some(i) = v.as_i64() {
+                    if i != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(v) = node.get("error") {
+            match v {
+                Value::Bool(true) => return true,
+                Value::String(s) if !s.trim().is_empty() && s != "false" && s != "null" => {
+                    return true
+                }
+                Value::Object(_) => return true,
+                _ => {}
+            }
+        }
+        if let Some(s) = node.get("status").and_then(|v| v.as_str()) {
+            let l = s.to_lowercase();
+            if l.contains("error") || l == "failed" || l == "failure" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_dsh_record(nodes: &[&Value], has_tool_calls: bool) -> Option<(String, String)> {
+    let mut role_values = Vec::new();
+    let mut type_values = Vec::new();
+    for node in nodes {
+        if let Some(r) = node.get("role").and_then(|v| v.as_str()) {
+            role_values.push(normalize_dsh_token(r));
+        }
+        for key in ["kind", "event_type", "eventType", "type"] {
+            if let Some(t) = node.get(key).and_then(|v| v.as_str()) {
+                type_values.push(normalize_dsh_token(t));
+            }
+        }
+    }
+    for r in &role_values {
+        if r.is_empty() {
+            continue;
+        }
+        if r.contains("user") || r == "human" {
+            return Some(("user".to_string(), "message".to_string()));
+        }
+        if r.contains("assistant") || matches!(r.as_str(), "ai" | "model" | "bot") {
+            return Some(("assistant".to_string(), "message".to_string()));
+        }
+        if matches!(r.as_str(), "system" | "developer") {
+            return Some(("system".to_string(), "message".to_string()));
+        }
+        if matches!(r.as_str(), "tool_use" | "tool_call" | "function_call") {
+            return Some(("assistant".to_string(), "tool_use".to_string()));
+        }
+        if r == "tool"
+            || r == "function"
+            || r == "tool_result"
+            || r == "tool_output"
+            || r == "function_output"
+            || r.contains("tool")
+        {
+            return Some(("tool".to_string(), "tool_result".to_string()));
+        }
+    }
+    for t in &type_values {
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains("tool_result")
+            || t.contains("tool_output")
+            || t.contains("function_call_output")
+            || t.contains("tool_response")
+            || matches!(
+                t.as_str(),
+                "tool" | "function" | "function_output" | "tool_message"
+            )
+        {
+            return Some(("tool".to_string(), "tool_result".to_string()));
+        }
+        if t.contains("tool_use")
+            || t.contains("tool_call")
+            || t.contains("function_call")
+            || t.contains("tool_invocation")
+        {
+            return Some(("assistant".to_string(), "tool_use".to_string()));
+        }
+        if t.contains("user") || matches!(t.as_str(), "human" | "human_message") {
+            return Some(("user".to_string(), "message".to_string()));
+        }
+        if t.contains("assistant")
+            || t.contains("model_response")
+            || t.contains("model_message")
+            || t.contains("ai_message")
+            || matches!(
+                t.as_str(),
+                "completion" | "response" | "reasoning" | "thinking"
+            )
+        {
+            return Some(("assistant".to_string(), "message".to_string()));
+        }
+        if t.contains("system") || t == "developer" {
+            return Some(("system".to_string(), "message".to_string()));
+        }
+    }
+    if has_tool_calls {
+        return Some(("assistant".to_string(), "message".to_string()));
+    }
+    for t in &type_values {
+        if matches!(t.as_str(), "message" | "chat_message" | "turn" | "text") {
+            return Some(("assistant".to_string(), "message".to_string()));
+        }
+    }
+    None
 }
 
 fn read_dsh_values(path: &Path) -> Result<Vec<Value>> {
@@ -575,11 +1108,30 @@ fn extract_content(content: Option<&Value>) -> String {
         let mut parts = Vec::new();
         for item in arr {
             if let Some(s) = item.as_str() {
-                parts.push(s.to_string());
+                if !s.is_empty() {
+                    parts.push(s.to_string());
+                }
             } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                parts.push(t.to_string());
-            } else if let Some(t) = item.get("content").and_then(|v| v.as_str()) {
-                parts.push(t.to_string());
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
+            } else if let Some(t) = item.get("thinking").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
+            } else if let Some(t) = item.get("content") {
+                let text = extract_content(Some(t));
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            } else if let Some(t) = item.get("value").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
+            } else if let Some(t) = item.get("output").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
             }
         }
         return parts.join("\n");
@@ -587,8 +1139,26 @@ fn extract_content(content: Option<&Value>) -> String {
     if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
         return t.to_string();
     }
-    if let Some(t) = c.get("content").and_then(|v| v.as_str()) {
+    if let Some(t) = c.get("content") {
+        let text = extract_content(Some(t));
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    if let Some(t) = c.get("parts") {
+        let text = extract_content(Some(t));
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    if let Some(t) = c.get("value").and_then(|v| v.as_str()) {
         return t.to_string();
+    }
+    if let Some(t) = c.get("message") {
+        let text = extract_content(Some(t));
+        if !text.is_empty() {
+            return text;
+        }
     }
     String::new()
 }

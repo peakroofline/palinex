@@ -1,29 +1,231 @@
 # Palinex
 
-**Local-first AI Engineering Workbench** built around a continuous 5-stage loop:
+**See what your coding agents did, what they cost, and hand the work to the next one.**
 
-**Observe → Understand → Optimize → Benchmark → Apply**
+```bash
+palinex --demo                         # Explore with a self-contained synthetic workspace (no API key needed)
+palinex                                # Scan local coding-agent history and launch dashboard on 127.0.0.1:8472
+palinex status                         # Inspect canonical project intelligence for the current directory
+palinex resume --task "Fix ..." --copy # Generate a task-focused offline handoff brief and copy to clipboard
+palinex recall "MSVC linker error"     # Recover previously discovered commands, fixes, and decisions offline
+palinex doctor                         # Surface actionable diagnostics with interventions and verification steps
+palinex init                           # Show what is known about this project and how to connect your agent
+palinex mcp                            # Local MCP server: agents fetch project context themselves
+```
 
-*From Greek **pálin** (again) + **ex** (extract / execute).*
+Palinex reads the session logs that coding agents already keep on your computer. It puts 11 agents into one searchable history, shows tokens and cost for each, and writes handoff briefs so a new agent can continue where the last one stopped.
 
-Palinex turns your local coding-agent history into a fast, private, single-executable engineering workbench:
+It is a single Rust binary with a built-in dashboard and SQLite. Indexing, search, usage, handoffs and diagnostics work offline and need no API key.
 
-- **Zero-dependency single binary:** Rust backend (Axum + Tokio + bundled SQLite/FTS5) with an embedded HTML/CSS/JavaScript frontend (vendored Alpine.js and Apache ECharts). No Node.js, Electron, Python, Docker, or external database required.
-- **Privacy-first by default:** All discovery, indexing, analytics, context optimization, and deterministic verification run locally on loopback (`127.0.0.1`).
-- **10 coding-agent adapters:** One config-driven registry normalizes ten local coding-tool sources into a unified session, event, model-usage, and tool-call schema.
-- **Workload fingerprint and active-time accounting:** Deterministic, zero-model-cost analysis that decomposes your history into task episodes, classifies them into six capabilities, and measures merged developer-active time and workflow efficiency.
-- **Reproducible evaluation you can trust:** 8 parameterized deterministic templates with mutant checks, executable git-bundle benchmarks, a blind multi-turn agentic loop with anti-reward-hacking guards, and a matched-comparison leaderboard with an escalation policy simulator.
-- **Closed-loop engineering workflow:** Move directly from historical telemetry and deterministic diagnostics to evidence-backed context artifacts, reproducible evaluation benchmarks, and live multi-model comparisons.
+## Quick Start
+
+Requires [Rust](https://rustup.rs) 1.85 or later.
+
+```bash
+git clone https://github.com/peakroofline/palinex.git
+cd palinex
+cargo build --release
+./target/release/palinex --demo   # synthetic data, nothing of yours is read
+./target/release/palinex          # your own history, at http://127.0.0.1:8472
+```
+
+The first scan reads all logs and can take several minutes for a long history. Later scans read only what changed.
 
 ---
 
-## The 5-Stage Loop
+## Core Workflow
 
-1. **Observe** — Incrementally index local sessions, events, token/cost telemetry, tool invocations, and project paths across 10 coding agents without modifying external tool databases.
-2. **Understand** — Analyze usage trends, period comparisons, adoption evolution, deterministic insights with provenance/deduplication, and canonical project roll-ups.
-3. **Optimize** — Surface high-leverage improvement opportunities and synthesize evidence-backed repository context (`AGENTS.md`, `REPO_MAP.md`, `TROUBLESHOOTING.md`, `HANDOFF.md`) under explicit token budgets with unified diffs and safe apply/revert.
-4. **Benchmark** — Turn natural-language specs, historical sessions, or JSON/JSONL suites into reproducible tasks checked by 6 zero-Docker deterministic verifiers, inspect environment readiness, and run concurrent multi-model or Context A/B trials in the Live Model Arena.
-5. **Apply** — Promote winning context artifacts and model/prompt configurations back into your local repositories with full diff review and one-click revert.
+**Recover previous work → Diagnose failures → Extract a reproducible task → Evaluate an alternative → Continue development**
+
+1. **Recover previous work** — Index local sessions from 11 coding agents into one schema, then inspect canonical project intelligence and generate an offline cross-agent handoff.
+2. **Diagnose failures** — Surface truncation, repeated reads, verification friction, recurring blockers, and workflow inefficiencies from your own history.
+3. **Extract a reproducible task** — Turn a historical session, commit, or synthetic specification into a deterministic benchmark task with an executable verification gate.
+4. **Evaluate an alternative** — Compare models, context artifacts, and execution budgets in the Live Model Arena and inspect matched outcomes on your own tasks.
+5. **Continue development** — Copy the generated handoff brief or apply reviewed context artifacts back into the repository.
+
+---
+
+## Measured Results & Reproducibility
+
+### Experiment F — Does a handoff beat a handwritten notes file?
+
+180 read-only runs: 9 "find the code that does this" tasks in 3 repositories (Rust, Python, JavaScript), 4 conditions, 5 repeats each. Every run used the same agent and model (Claude Code, `claude-haiku-5-5`) in random order. Tasks, answer keys and the handwritten notes were fixed before any handoff for them was generated, and handoffs were not edited.
+
+| Context given to the agent | Correct | Tool calls | Agent time | Input tokens | Cost per run |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| None | 43 / 45 | 7.8 | 16.0 s | 84,100 | $0.0048 |
+| Short handwritten notes | 43 / 45 | 5.7 | 12.6 s | 57,200 | $0.0039 |
+| Previous `palinex resume` | 42 / 45 | 5.1 | 13.3 s | 61,200 | $0.0044 |
+| **Current `palinex resume`** | 42 / 45 | 5.2 | 12.7 s | 56,200 | $0.0036 |
+
+- **Against no context:** 34% fewer tool calls (95% interval 22% to 45%) and 25% lower cost (15% to 34%), with similar accuracy.
+- **Against handwritten notes:** no significant difference. Palinex produced context of similar value without anyone writing it.
+- **Against the previous version:** no fewer tool calls, but 19% lower cost (5% to 31%).
+- **A miss:** on one task the handoff named a similar function in the wrong file, and 3 of 5 runs followed it. Handoffs are hints to verify.
+
+Limits: one small model, lookup tasks only, three repositories by one developer. Time excludes about one second to create a handoff.
+
+### Experiment A — Cross-Agent Handoff Evaluation (`palinex resume`)
+
+To test whether Palinex's 100% offline handoff brief reduces redundant exploration when switching coding agents, we ran three paired takeover tasks on the Palinex repository comparing fresh read-only agents **without Palinex** versus **with `palinex resume --budget detailed`** (verified directly from agent transcripts):
+
+| Task | Without Palinex (Tools / Shell Cmds) | With `palinex resume` (Tools / Shell Cmds) | Tool Call Reduction | Recovered Windows `vcvars64.bat` Constraint? |
+| --- | :---: | :---: | :---: | :---: |
+| **T1** — Arena & Matched Leaderboard | 40 tools (11 cmds) | 30 tools (8 cmds) | **-25.0%** | Baseline: No · Palinex: **Yes** |
+| **T2** — Frontend SPA & Responsive UI | 20 tools (10 cmds) | 5 tools (2 cmds) | **-75.0%** | Baseline: No · Palinex: **Yes** |
+| **T3** — Project Intel & Diagnostics | 34 tools (22 cmds) | 15 tools (6 cmds) | **-55.9%** | Baseline: Yes · Palinex: **Yes** |
+| **Total (3 paired tasks)** | **94 tools (43 cmds)** | **50 tools (16 cmds)** | **-46.8% tools (-62.8% cmds)** | **1/3 (33%) → 3/3 (100%)** |
+
+Every Palinex-assisted agent also finished faster (57s to 4m 01s faster per task) at **\$0.00 API cost** because `palinex resume` runs deterministically offline.
+
+### Experiment B — Historical Git Reconstruction Funnel
+
+To measure real-world viability of historical fail-to-pass Git reconstruction without cherry-picking, we ran Palinex's discovery, preflight, Git mining, and isolated worktree verification gate across a 943-session local corpus:
+
+| Funnel Stage | Observed Count | Notes |
+| --- | :---: | --- |
+| Historical sessions examined | 943 | Across 98 indexed projects |
+| Top environment candidates discovered | 50 | Across 11 local `.git` repositories on disk |
+| Sampled for end-to-end reconstruction | 10 | Tested sequentially with `timeout_secs=45` |
+| Preflight passed | 10 / 10 | Validated repo availability & Git state |
+| Mined with non-empty code + test patches | 7 / 10 | 2 rejected for empty `code_patch`; 1 missing commit in session window |
+| **Independently verified fail-before → pass-after** | **2 / 7** | Both `uv run pytest` tasks (`status=verified`, `7/7` checklist items); remaining 5 hit compile timeouts or local JS/venv setup issues |
+
+### Experiment C — Controlled Output-Budget Sweeps (Fireworks `auto`)
+
+On a frozen 8-task structured-output benchmark using Fireworks (`model: auto`, `attempts_per_task: 1`, `temperature: 0.0`), raising the maximum output-token budget from 512 to 2,048 improved evaluation coverage and sharply reduced truncated responses:
+
+| Max Output Tokens | Evaluated Tasks | Evaluation Coverage | Truncation Errors |
+| --- | --- | --- | --- |
+| 512 | 2 / 8 | 25.0% | 6 |
+| 2,048 | 7 / 8 | 87.5% | 1 |
+
+Evaluation coverage improved from **25.0% (2/8)** to **87.5% (7/8)**, cutting truncation errors from **6 to 1**, an **83.3% reduction in truncation errors** (**+62.5 percentage points** of evaluation coverage).
+
+We also ran a 4-budget live sweep on Palinex's 5-task executable Python suite (`python_exec`, including 3/3 mutation-killing tests, total cost ~\$0.02 on Fireworks `auto`):
+
+| Max Output Tokens | Evaluated | Coverage | Passed (`unittest` + mutants) | Truncated | Median Latency | Est. Cost |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 512 | 2 / 5 | 40.0% | 2 / 5 | 3 | 1,845 ms | \$0.0011 |
+| 1,024 | 5 / 5 | 100.0% | 5 / 5 | 0 | 1,447 ms | \$0.0043 |
+| 2,048 | 3 / 5 | 60.0% | 3 / 5 | 2 | 1,330 ms | \$0.0029 |
+| 4,096 | 5 / 5 | 100.0% | 5 / 5 | 0 | 1,183 ms | \$0.0117 |
+
+Palinex's paired-only diagnostics (`GET /api/diagnostics`) automatically paired the `512` and `4,096` runs on the same benchmark, model, execution mode, and context (`40.0% → 100.0%` coverage) while noting that every evaluated response passed 100% — separating output truncation from code-quality failures.
+
+These were controlled experiments on frozen suites. They are not universal claims across all models, tasks, or providers.
+
+### Inspect the Fixture Offline
+
+Everything needed to inspect and verify the result without spending API credits is in [`examples/output-budget-experiment/`](examples/output-budget-experiment/):
+
+- [`benchmark.json`](examples/output-budget-experiment/benchmark.json) — the frozen 8-task benchmark in Palinex portable import format.
+- [`experiment-config.json`](examples/output-budget-experiment/experiment-config.json) — the frozen experimental identity and primary comparison.
+- [`results-sanitized.json`](examples/output-budget-experiment/results-sanitized.json) — sanitized per-task outcomes for 512 and 2,048 output tokens.
+- [`expected-verification.json`](examples/output-budget-experiment/expected-verification.json) — expected deterministic summary metrics for manual or automated checks.
+- [`README.md`](examples/output-budget-experiment/README.md) — how to verify the fixture and how to re-run the experiment live in Palinex.
+
+### About `palinex --demo`
+
+`palinex --demo` seeds a **synthetic** workspace (3 synthetic projects, 42 synthetic sessions across 6 sources, a seeded benchmark, and synthetic Arena and Context A/B runs) to demonstrate the UI and leaderboard mechanics immediately. The demo data is synthetic and is not a claim of real positive savings from a real user workload.
+
+---
+
+## Workspace Overview
+
+- **Home** — Cost and tokens for the last 24 hours, 7, 30 or 90 days, a year, or all time. Charts show bars or lines, grouped by agent or by model.
+- **Projects** — One search box for projects, sessions, and known fixes. Each project has its last objective, verified commands, central files and blockers, a handoff generator (`compact` / `standard` / `detailed`), **Project Memory** that you confirm or reject, a Context Optimizer, and its sessions.
+- **Activity** — Workload fingerprint, bounded active-time accounting, adoption evolution, deterministic insights, and session transcript explorer (with optional `raven-1` trajectory evidence auditing).
+- **Experiments** — Commit Replay / Environments (historical Git fail-to-pass reconstruction), Executable Python Benchmarks (`python_exec`, including mutation-killing test authoring), Live Model Arena & Context A/B, and Matched Personal Leaderboard with immutable experimental identity.
+- **Doctor** — Recurring failures in your own history, each with evidence and a suggested fix.
+- **Settings** — Switch a coding agent off, remove its indexed data, remove or restore projects, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
+
+---
+
+## How Usage and Cost Are Counted
+
+- **Tokens** come from what each agent recorded per request: new input, cached input, cache writes and output. Output includes thinking. A request that was copied into a resumed or forked session counts once.
+- **Prices** come from LiteLLM's public price list. Each request is priced on its own, because long prompts and fast service cost more on some models. If the agent recorded a cost, that cost is used.
+- **The result is an estimate at API prices, not your bill.** Subscriptions are not considered.
+- **No price, no guess.** A model that is not on the list counts as $0 and its tokens are reported as unpriced.
+
+A copy of the price list is built in. If T3 Code is installed, Palinex uses its newer copy of the list, and its records of Claude Code sessions whose logs were deleted.
+
+GitHub Copilot CLI and Hermes sessions are indexed, but the logs we tested contain no token counts, so their usage shows as zero.
+
+---
+
+## CLI Commands & Flags
+
+```bash
+palinex                                         # Scan local sources and start the dashboard on 127.0.0.1:8472
+palinex --demo                                  # Launch with a synthetic demo workspace (isolated temp DB, skips local scan)
+palinex --no-scan                               # Skip the background startup scan and serve cached data immediately
+palinex --port <PORT>                           # Bind a specific loopback port (falls back to an OS-assigned port if busy)
+palinex --no-open                               # Start the server without opening the browser
+palinex scan                                    # Run an incremental scan and exit
+palinex status [--project-id <id>] [--json]     # Show canonical project intelligence for the current directory
+palinex resume [--task "<desc>"] [--session <id>] [--budget compact|standard|detailed] [--copy] [--json]
+                                                # Print a task-focused deterministic offline handoff brief
+palinex recall "<query>" [--project-id <id>] [--all] [--limit <n>] [--json]
+                                                # Recall historical fixes, compound command recipes, and decisions offline
+palinex doctor [--all] [--dismiss <id>] [--reactivate <id>] [--json]
+                                                # Surface actionable configuration and workflow remediation findings
+palinex init [--write]                          # Show project knowledge and agent setup; --write adds a marked block to AGENTS.md
+palinex mcp [--no-scan]                         # Local stdio MCP server (tools: palinex_context, palinex_recall)
+palinex --help                                  # Show usage, flags, and environment variables
+palinex --version                               # Print the crate version
+```
+
+`palinex status`, `palinex resume`, `palinex recall`, and `palinex doctor` default to the canonical project containing the current working directory (including nested subdirectories and Git worktrees) and accept `--project-id <id>` to target any indexed project explicitly. `palinex doctor --all` produces a global diagnostic report instead of a single-project report.
+
+---
+
+## Connect a Coding Agent
+
+```bash
+claude mcp add palinex -- palinex mcp    # Claude Code
+codex mcp add palinex -- palinex mcp     # Codex
+```
+
+The agent can then call `palinex_context` at the start of a task and `palinex_recall` when a command fails. Answers come from the local index and cover only the project in the working directory. The text an agent receives becomes part of its conversation, so it reaches that agent's model provider. Secrets are redacted first, and general chat messages are not offered as project rules.
+
+---
+
+## How Fireworks Nexus Was Used
+
+Palinex v0.3 was built using parallel coding agents routed through **Fireworks Nexus (`nexus-fireworks/auto`)** across independent Rust and frontend modules.
+
+Palinex uses Fireworks AI inference (`FIREWORKS_API_KEY` / `FIREWORKS_MODEL`) for opt-in cloud features:
+
+- **Live Model Arena** model runs and comparisons.
+- **Context Optimizer** cloud generation.
+- **Benchmark synthesis** from natural language and sessions.
+- **Workload refinement** for ambiguous task episodes.
+
+Optional **OpenRouter** support (`OPENROUTER_API_KEY` or the Settings UI) enables cross-provider Arena comparisons and `langchain/raven-1:free` trajectory auditing in the session explorer.
+
+All core local features work **100% offline with zero API keys**: discovery, indexing, FTS5 search, project intelligence, durable project memory, `palinex status`, `palinex resume`, `palinex recall`, `palinex doctor`, the task-aware Handoff generator, offline instruction drafting, workload and activity analytics, deterministic insights, and structured verifier execution.
+
+---
+
+## Privacy & Execution Safety Matrix
+
+| Execution Mode | Where Code Runs | Default | Safety Boundary |
+| --- | --- | --- | --- |
+| **Structured Verifiers** (`exact_match`, `json_schema`, `json_compare`, `numeric_tolerance`, `text_transform`, `regex_match`) | Pure Rust in-process | Enabled | Zero generated-code execution |
+| **Local Python Executable** (`python_exec`) | Host (`python -I -B -m unittest`) | **Disabled** (explicit opt-in `allow_local_exec`) | Temp dir, stripped env, timeout + process-tree kill; **not** an OS security sandbox |
+| **Git Worktree Replay** (`git_patch_test`) | Temporary local Git worktree | **Disabled** (explicit opt-in) | Isolated worktree + scope check; runs project `verify_cmd` locally |
+| **Docker Execution** | Ephemeral Docker container (`--network=none` by default) | Optional (when Docker configured) | Container boundary |
+| **Remote Sandbox Server** (`sandbox-server/`) | Separate host running Docker | Optional (`PALINEX_SANDBOX_URL`) | Remote container boundary |
+
+Additional local privacy controls:
+
+- **Localhost-only bind:** The dashboard server binds to `127.0.0.1` and is not exposed to external interfaces.
+- **Read-only external database access:** Live tool SQLite databases are opened read-only and are never modified.
+- **OS app-data storage:** Palinex stores its own SQLite database in the OS app-data directory unless `PALINEX_DB_PATH` overrides it, never inside tracked project repositories.
+- **Local redaction before cloud inference:** Opt-in cloud calls pass through Palinex's deterministic local redactor first. High-risk secrets block automatic submission unless explicitly allowed.
+- **Confined artifact writes:** Context Optimizer writes and reverts are confined inside the target project root with unified diff review.
 
 ---
 
@@ -32,101 +234,22 @@ Palinex turns your local coding-agent history into a fast, private, single-execu
 | Source ID | Coding Agent | Local Storage Format |
 | --- | --- | --- |
 | `claude_code` | Claude Code | JSONL |
-| `codex_cli` | Codex CLI | JSONL |
+| `codex_cli` | Codex CLI | JSONL, also compressed and archived |
 | `opencode` | OpenCode | SQLite (`opencode.db`) |
 | `gemini_cli` | Gemini CLI | JSON / JSONL |
-| `antigravity` | Antigravity (Gemini) | `transcript.jsonl` |
+| `antigravity` | Antigravity app, CLI and IDE | `transcript.jsonl`; token usage from the conversation databases |
 | `pi` | Pi Coding Agent | Tree JSONL (`id` / `parentId`) |
 | `deepseek_dsh` | DeepSeek Harness (`dsh`) | JSONL, `.jsonl.zstd`, SQLite (`session-query.sqlite`) |
 | `copilot_cli` | GitHub Copilot CLI | JSONL + `workspace.yaml` |
 | `hermes` | Hermes Agent | SQLite (`state.db`) / JSONL |
 | `cursor` | Cursor IDE | SQLite (`state.vscdb`) |
-
----
-
-## Workspaces
-
-### Analyze
-- **Overview:** Multi-range date filtering (`Today`, `Yesterday`, `7D`, `30D`, `90D`, `180D`, `1Y`, `This month`, `Previous month`, `This year`, `All time`, and custom inclusive UTC ranges), period-over-period comparisons, usage charts (`Total` / `By model`), `Tokens` / `Est. cost` toggles, model/project/tool breakdowns, and an accessible daily usage table.
-- **Workload:** Bounded active-time accounting and workflow-efficiency analytics (`GET /api/analytics/activity`): developer-active time on a merged timeline (parallel agent activity is never double-counted), total agent activity, parallel activity, timestamp coverage, and a 60s / 120s / 300s gap-cap sensitivity warning. Efficiency rows cover median time to first edit, median recovery after error, median tools before first edit, and sessions resumed after interruption. The six-capability workload fingerprint (`GET /api/workload/fingerprint`) reports episodes, frequency, active time, cost share, and friction per capability (data transformation, business logic, debugging/repair, constraint adherence, repository navigation, context utilization), with four suite recommendations and an optional Fireworks-backed semantic refinement for ambiguous episodes (`POST /api/workload/refine`).
-- **Evolution:** Interactive historical timeline with selectable metrics (`sessions`, `tokens`, `cost`, `tool_calls`, `active_projects`, `corrections`, `errors`), breakdowns by model, source, or project, total/stacked/percentage display modes, automatic or overridden hour/day/week/month granularity, agent adoption history, and returning-project lifecycle tracking.
-- **Insights:** Deterministic detectors with evidence references, sample sizes, methodology notes, provenance/dedupe filtering (separating genuine human turns from system-injected text, continuation summaries, and duplicate ingestion), and Simpson's-paradox warnings when aggregate shifts reverse across subgroups.
-- **Sessions:** Split-pane transcript explorer with source, project, and data-quality filters, paginated event loading, tool-call/result attribution, and local FTS5 search (`Ctrl/Cmd+K`).
-- **Projects:** Canonical project identity roll-up across path-normalized aliases, git worktrees (such as `.claude/worktrees`), and moved checkouts sharing a git remote, while keeping unresolved sessions visible.
-
-### Improve
-- **Opportunities:** Prioritized improvement candidates linking recurring errors, high-cost sessions, and workflow friction directly to actionable next steps.
-- **Context Optimizer:** Generates evidence-backed repository guidance artifacts—`AGENTS.md`, `REPO_MAP.md`, `TROUBLESHOOTING.md`, and `HANDOFF.md` (as well as `CLAUDE.md` and `SKILL.md` drafts)—within explicit token budgets (`compact`: 500, `standard`: 1,500, `detailed`: 4,000 tokens), previewed as unified diffs with safe, root-confined apply and revert.
-
-### Evaluate
-- **Benchmark Studio:** Create and manage evaluation suites via natural-language generation, session-derived task extraction, or JSON/JSONL import and export. Tasks are validated by **7 deterministic verifiers** with zero host code execution by default:
-  - `exact_match`
-  - `json_schema`
-  - `json_compare`
-  - `numeric_tolerance`
-  - `text_transform`
-  - `regex_match`
-  - `git_patch_test` (executable benchmark; see below)
-- **Personalized Benchmark Builder:** One click from the Workload view builds a verified suite from **8 parameterized deterministic templates** (`csv_schema_normalize`, `nested_json_rollup`, `utc_range_window`, `rank_filter_tiebreak`, `buggy_config_fallback`, `buggy_state_machine`, `mini_repo_localization`, `constraint_preserving_edit`). Every template derives its inputs, exact expected-output oracle, and at least two realistic mutant outputs from `(template, seed, difficulty)`; the self-verification gate refuses to publish a task unless the reference solution passes and every mutant is rejected. Suite profiles (`Daily Driver`, `Pain Points`, `Expensive Work`, `Context Efficiency`) weight the mix from your workload fingerprint, and a seed makes every suite byte-identical and reproducible.
-- **Executable Git Benchmarks (`git_patch_test`):** Turn a git commit into a task: Palinex reconstructs the repository state as a git bundle, applies the candidate's patch, and runs your real `verify_cmd` (for example `cargo test` or `pytest`) inside an isolated environment. Patches that fail to apply or modify out-of-scope files are rejected before any command runs.
-- **Blind Multi-Turn Agentic Loop + Anti-Reward-Hacking:** In agentic mode the model never sees verifier outputs or test results, only redacted tool observations. Guards reject reward hacking: forged success markers, attempts to modify or delete the verifier, out-of-scope file edits, and non-idempotent state tricks all fail the task. The run enforces hard budget reservations per provider call so the spend cap can never be overshot by in-flight requests.
-- **Live Model Arena:** Concurrent multi-model runner (bounded semaphore concurrency with immediate per-result persistence and cancellation), **Context A/B** comparison (evaluating baseline vs. optimized context artifacts), configurable **spend caps** (`spend_limit_usd`), validated-only task gating with an explicit opt-in for draft/experimental tasks, and explicit terminal run statuses (`completed`, `budget_exhausted`, `provider_failure`, `partially_completed`, `cancelled`).
-- **Personal Leaderboard:** Aggregates verified Arena outcomes across models, tasks, and context variants using your own tasks rather than public static leaderboards. **Matched comparison mode** (default) restricts comparative recommendations to the shared task intersection across compared models so easy-vs-hard workload skews cannot produce misleading rankings; **All runs (exploratory)** keeps the historical every-attempt view. Provider errors are reported as a separate `provider_error_rate` and never counted as test failures. The **Escalation Policy Simulator** computes the savings of "run the cheaper daily driver first, escalate only its failures to the strongest model" strictly from matched per-task outcomes.
-- **Environment Lab:** Discovers historical task candidates from sessions and repositories, evaluates transparent **readiness checklists** (developer objective, repository availability, language, test evidence, starting commit, dependency specification), and performs **read-only git commit recovery** and pre-flight checks without altering working trees.
-
-### Remote Sandbox Server (`sandbox-server/`)
-
-Optional helper for executable benchmarks on a separate machine. `sandbox-server/server.py` is a standard-library-only HTTP service that creates ephemeral Docker containers from git bundles, applies patches, and runs verify commands with a 64 MB body limit, output truncation, and container cleanup on exit. Full and single-commit bundles are supported (single-commit bundles are unpacked via `git init` + `git fetch <bundle> '+refs/*:refs/*'`). Point Palinex at it with `PALINEX_SANDBOX_URL` / `PALINEX_SANDBOX_TOKEN` and pick an image with `PALINEX_DOCKER_IMAGE` (default `python:3.12-slim`); the container network is disabled unless `SANDBOX_ALLOW_NETWORK=1` is set on the server.
-
----
-
-## Quick Start
-
-### Zero-Setup Demo Mode
-
-Launch Palinex with a self-contained synthetic demo workspace for immediate evaluation (no local agent history required):
-
-```bash
-palinex --demo
-```
-
-The demo seeds 3 projects, 42 sessions across 6 sources, a personalized parametric benchmark with 6 validated template tasks, and completed 3-model Arena runs with complementary pass/fail patterns, so the Matched Leaderboard and the Escalation Policy Simulator show real positive savings immediately.
-
-### Build from Source
-
-Requires Rust 1.85+.
-
-```bash
-cargo build --release
-```
-
-### Run Against Local Coding-Agent History
-
-Scan local agent sources, bind `127.0.0.1:8472`, and open the dashboard in your browser:
-
-```bash
-palinex
-```
-
-If port `8472` (or a requested `--port`) is busy, Palinex automatically falls back to an OS-assigned loopback port.
-
-### CLI Commands & Flags
-
-```bash
-palinex --demo          # launch with a synthetic demo workspace for immediate evaluation
-palinex                 # scan local sources and start the dashboard on 127.0.0.1:8472
-palinex scan            # run an incremental scan and exit
-palinex --port 8473     # bind a specific loopback port
-palinex --no-open       # start the server without opening a browser
-palinex --help          # show usage, flags, and environment variables
-palinex --version       # print version
-```
+| `mistral_vibe` | Mistral Vibe | JSON snapshots and JSONL journals (`~/.vibe/logs/session`) |
 
 ---
 
 ## Configuration & Environment Variables
 
-Palinex works out of the box with zero configuration. To enable/disable specific adapters or override discovery paths, copy `config.example.toml` to `config.toml` in your OS configuration directory:
+Palinex works out of the box with zero configuration. To enable or disable specific adapters or override discovery paths, copy `config.example.toml` to `config.toml` in your OS configuration directory:
 
 - **Windows:** `%APPDATA%\palinex\palinex\config\config.toml`
 - **macOS:** `~/Library/Application Support/dev.palinex.palinex/config.toml`
@@ -138,9 +261,12 @@ Paths in `config.toml` support `~` home-directory expansion and override default
 
 | Variable | Purpose |
 | --- | --- |
-| `FIREWORKS_API_KEY` | Opt-in API key for Fireworks AI features (Context Optimizer generation, Benchmark NL/session synthesis, Workload semantic refinement, Live Model Arena) |
+| `FIREWORKS_API_KEY` | Opt-in API key for Fireworks AI features (Live Model Arena, Context Optimizer generation, Benchmark synthesis, Workload refinement) |
 | `FIREWORKS_MODEL` | Fireworks model id used by semantic features (for example `accounts/fireworks/models/...` or `auto`). `PALINEX_FIREWORKS_MODEL` is accepted as a fallback |
 | `FIREWORKS_BASE_URL` | Optional override for the Fireworks AI API base URL |
+| `OPENROUTER_API_KEY` | Optional OpenRouter API key for cross-provider Arena comparisons and `langchain/raven-1:free` trajectory auditing (also configurable in Settings) |
+| `OPENROUTER_BASE_URL` | Optional override for the OpenRouter API base URL |
+| `OPENROUTER_TRAJECTORY_MODEL` | Optional override for the trajectory auditing model (default `langchain/raven-1:free`) |
 | `PALINEX_SANDBOX_URL` | Base URL of a remote sandbox server (`sandbox-server/`) for remote executable benchmark execution |
 | `PALINEX_SANDBOX_TOKEN` | Bearer token sent to the remote sandbox server |
 | `PALINEX_DOCKER_IMAGE` | Docker image used for isolated local or remote executable benchmark containers (default `python:3.12-slim`) |
@@ -148,22 +274,43 @@ Paths in `config.toml` support `~` home-directory expansion and override default
 | `PALINEX_DB_PATH` | Override the local SQLite database path |
 | `PALINEX_CONFIG_PATH` | Override the `config.toml` file path |
 | `ANTIGRAVITY_BRAIN_DIR` | Override the Antigravity brain directory |
+| `VIBE_HOME` | Override the Mistral Vibe data directory (default `~/.vibe`) |
 
 See `.env.example` and `config.example.toml` for templates.
 
 ---
 
-## Privacy & Safety Guarantees
+## Known Limitations
 
-- **Localhost-only bind:** The HTTP server binds strictly to `127.0.0.1` and is never exposed to external network interfaces.
-- **Read-only external database access:** Live tool SQLite databases (`opencode.db`, `state.db`, `state.vscdb`, `session-query.sqlite`) are opened strictly with `SQLITE_OPEN_READ_ONLY` and are never modified or write-locked.
-- **OS app-data storage outside repositories:** Palinex stores its own SQLite database in your OS app-data directory (unless overridden via `PALINEX_DB_PATH`), never inside tracked project repositories.
-- **Local PII & secret redaction before cloud inference:** Any opt-in Fireworks AI call first passes through Palinex's deterministic local redactor (`src/redaction.rs`), replacing private keys, API keys, access tokens, credentials, sensitive environment values, emails, personal identifiers, URLs, absolute paths, and repository identifiers with stable placeholders—and blocking automatic submission when high-risk secrets are detected unless explicitly allowed.
-- **Zero-Docker deterministic verifiers:** Benchmark Studio verifiers evaluate candidate outputs purely as strings and JSON values; Palinex never executes untrusted generated code on the host.
-- **Confined artifact writes:** Context Optimizer writes and reverts are strictly confined inside the target canonical project root with unified diff review.
+- **Deleted logs cannot be read.** Agents delete old sessions. Palinex keeps what it indexed, but cannot recover what was deleted before its first scan.
+- **Some request times are estimated.** Mistral Vibe keeps details only for recent requests. Its totals are exact, but older requests are spread evenly over their session.
+- **Host execution is opt-in, not an OS sandbox.** `python_exec` and local Git worktree replay run on the host after explicit opt-in. They use temporary directories, stripped environments, scope checks, and timeouts, but they do not provide the isolation boundary of a container or virtual machine. Use Docker or the remote sandbox server when that boundary is required.
+- **Git reconstruction depends on local repository and dependency availability.** Commit Replay / Environments reconstruct historical fail-to-pass tasks from local Git objects and must run the project's `verify_cmd`; missing checkouts, commits, or installed dependencies prevent verification.
+- **`raven-1` scores are uncalibrated model assessments.** Trajectory auditing scores and labels are model-generated and best used to locate evidence spans for human review, not as calibrated ground truth.
+- **Output-budget results are scoped to their frozen suite.** The 512 vs. 2,048 token experiment is a controlled result on 8 structured tasks and should not be generalized to every model or workload.
 
 ---
 
-## License
+## Development & Testing
 
-MIT. See [LICENSE](LICENSE). Vendored frontend library licenses and notices are in `ui/vendor/LICENSES.txt`.
+Requires Rust 1.85+.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets
+cargo test                              # unit tests, and the real program against made-up logs
+node --test tests/ui/app.test.mjs       # dashboard logic (Node 22 or later)
+node --test tests/ui/browser.test.mjs   # dashboard in Chrome, after `cargo build`
+```
+
+- `src/**` has the unit tests, next to the code they check.
+- `tests/end_to_end.rs` creates a home folder with the logs of six agents, scans it twice, and checks tokens, cost and the dashboard API.
+- `tests/ui/` checks the dashboard. It needs no packages.
+
+GitHub runs all of them on Linux for every pull request, and all but the browser test on Windows. Python and Docker are only needed for executable benchmark modes.
+
+---
+
+## License and Credits
+
+MIT. See [LICENSE](LICENSE). The usage page design, the pricing rules, and the usage readers for Antigravity, Codex and OpenCode are adapted from [T3 Code](https://github.com/pingdotgg/t3code) (MIT). Prices come from [LiteLLM](https://github.com/BerriAI/litellm) (MIT). See [NOTICE](NOTICE). Vendored frontend library licenses and notices are in `ui/vendor/LICENSES.txt`.
