@@ -9,6 +9,10 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 
+/// Raise this when the rules that derive facts change. Otherwise a stored
+/// result from before the change stays until the next new session.
+const RULES: u32 = 2;
+
 /// Cheap summary of the indexed evidence of a project. `scope` is a SQL
 /// condition on the alias `s` with the project id bound to `?1`.
 pub fn evidence_fingerprint(conn: &Connection, project_id: i64, scope: &str) -> Result<String> {
@@ -23,7 +27,7 @@ pub fn evidence_fingerprint(conn: &Connection, project_id: i64, scope: &str) -> 
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
     Ok(format!(
-        "{}|{sessions}|{ended}|{events}|{max_event}",
+        "{}/{RULES}|{sessions}|{ended}|{events}|{max_event}",
         env!("CARGO_PKG_VERSION")
     ))
 }

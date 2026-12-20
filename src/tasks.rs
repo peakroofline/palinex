@@ -275,6 +275,15 @@ fn is_diff_dump(source: &str, content: &str) -> bool {
         || (source == "copilot_cli" && trimmed.contains("<diff"))
 }
 
+/// Text that an agent adds in the name of the user: finished background jobs,
+/// loaded skills and captions of images.
+pub(crate) fn is_agent_injected(content: &str) -> bool {
+    let text = content.trim_start().to_ascii_lowercase();
+    text.contains("<task-notification>")
+        || text.starts_with("base directory for this skill:")
+        || text.starts_with("[image: original")
+}
+
 fn non_human_marker(source: &str, content: &str) -> Option<(&'static str, &'static str)> {
     let lower = content.to_ascii_lowercase();
     if lower.contains("this session is being continued") {
@@ -286,6 +295,7 @@ fn non_human_marker(source: &str, content: &str) -> Option<(&'static str, &'stat
         || lower.contains("<command-message>")
         || lower.contains("<local-command")
         || lower.contains("<artifact-content-authored-by-others")
+        || is_agent_injected(content)
     {
         return Some(("system_injected", "system_injection_marker"));
     }
@@ -2658,6 +2668,22 @@ pub fn get_task(conn: &Connection, task_key: &str) -> Result<Option<TaskRecord>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_added_by_an_agent_is_not_a_request() {
+        assert!(is_agent_injected(
+            "<task-notification> <task-id>b1</task-id>"
+        ));
+        assert!(is_agent_injected(
+            "Base directory for this skill: C:/x # Charts"
+        ));
+        assert!(is_agent_injected(
+            "[Image: original 2890x1000, displayed at 2000x692.]"
+        ));
+        assert!(!is_agent_injected(
+            "change the base directory for this skill"
+        ));
+    }
 
     #[test]
     fn classification_helpers_are_deterministic() {

@@ -725,7 +725,8 @@ fn parse_ts(raw: &str) -> Option<DateTime<Utc>> {
 
 fn is_non_human_message(content: &str) -> bool {
     let lower = content.to_ascii_lowercase();
-    lower.contains("<system-reminder>")
+    crate::tasks::is_agent_injected(content)
+        || lower.contains("<system-reminder>")
         || lower.contains("stop hook feedback")
         || lower.contains("<command-name>")
         || lower.contains("<command-message>")
