@@ -228,11 +228,11 @@ test("Trends compares a period with an earlier one", async () => {
 
 test("the recorded example matches the published results", () => {
   const ui = app(null);
-  const published = JSON.parse(fs.readFileSync(new URL("../../examples/hard-python/results.json", import.meta.url), "utf8"));
+  const published = JSON.parse(fs.readFileSync(new URL("../../examples/agents/results.json", import.meta.url), "utf8"));
   const example = JSON.parse(read("example-run.json"));
   assert.equal(example.results.length, published.results.length);
   for (const m of ui.arenaModelSummary(example)) {
-    const rows = published.results.filter((r) => r.model === m.model);
+    const rows = published.results.filter((r) => r.agent === m.model);
     assert.equal(m.passed, rows.filter((r) => r.status === "passed").length);
     assert.ok(Math.abs(m.cost - rows.reduce((sum, r) => sum + r.cost_usd, 0)) < 1e-4);
   }

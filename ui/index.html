@@ -3146,7 +3146,7 @@
                   <span class="run-step-num" aria-hidden="true">2</span>
                   <div class="run-step-main">
                     <div class="run-step-head"><h2 class="section-title">Choose agents and models</h2></div>
-                    <p class="scope-note" x-show="harnessesLoading">Looking for coding agents on this computer…</p>
+                    <p class="scope-note" x-show="harnessesLoading" x-text="harnesses.length ? 'Looking for more agents…' : 'Looking for coding agents on this computer…'"></p>
                     <p class="scope-note" x-show="harnesses.length > 0" x-text="'Found ' + harnesses.map((h) => h.name).join(', ') + '. They run as you use them, with your own login.'"></p>
                     <div class="connect-card" x-show="arenaProviders && !harnessesLoading && !arenaAnyProviderConfigured()" x-cloak>
                       <p><strong>No coding agent was found.</strong> Install one, such as Claude Code or OpenCode, or paste a Fireworks API key to test models directly. It stays on this computer, in the Palinex config file.</p>
@@ -3399,7 +3399,7 @@
                   <span class="scope-note" x-text="shownRunMeta()"></span>
                   <button class="btn btn-secondary btn-sm race-replay" type="button" x-show="!raceVisible() && raceLength() > 0" @click="playRace()">▶ Replay the race</button>
                 </div>
-                <p class="example-note" x-show="shownRun()?.example">These are real results that we recorded on December 20, 2026. They are not from your computer. Run a test to replace them with your own.</p>
+                <p class="example-note" x-show="shownRun()?.example">These are real results that we recorded on December 21, 2026. They are not from your computer. Run a test to replace them with your own.</p>
                 <div class="progress-row" x-show="arenaIsRunning() && !shownRun()?.example">
                   <div class="progress" role="progressbar" :aria-valuenow="shownRun()?.run?.completed_requests" :aria-valuemax="shownRun()?.run?.total_requests" aria-label="Test progress">
                     <span class="progress-fill" :style="'width:' + Math.min(100, Math.max(0, Number(shownRun()?.progress_percent || 0))) + '%'"></span>

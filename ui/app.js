@@ -1397,7 +1397,7 @@ function palinexApp() {
     homeRaceLabel() {
       const race = this.homeRace;
       if (!race) return "";
-      if (race.example) return "Find the best model · recorded example, December 20, 2026";
+      if (race.example) return "Find the best model · recorded example, December 21, 2026";
       const name = (this.benchmarks || []).find((b) => b.id === race.run.benchmark_id)?.name;
       return "Find the best model · your largest test" + (name ? ", " + this.headingText(name) : "");
     },
@@ -1804,13 +1804,22 @@ function palinexApp() {
       if (this.harnessesLoading || this.harnessesLoaded) return;
       this.harnessesLoading = true;
       try {
+        // Most agents are there at once. Some need seconds to list their models.
+        this.harnesses = await fetchJson("/api/arena/harnesses?quick=true");
+        this.selectFirstAgents();
+        await this.loadArenaModelsPool();
         this.harnesses = await fetchJson("/api/arena/harnesses");
         this.harnessesLoaded = true;
       } catch {
-        this.harnesses = [];
+        this.harnesses = this.harnesses || [];
       } finally {
         this.harnessesLoading = false;
       }
+      this.selectFirstAgents();
+      await this.loadArenaModelsPool();
+    },
+
+    selectFirstAgents() {
       // Start with the model you use most in each agent, at most three.
       const order = ["claude-code", "antigravity", "opencode", "codex", "vibe", "gemini-cli"];
       const first = order
@@ -1823,7 +1832,6 @@ function palinexApp() {
         if (first.length === 1) for (const id of this.harnesses[0].models.slice(1, 3)) selected[id.id] = true;
         this.arenaSelectedModels = selected;
       }
-      await this.loadArenaModelsPool();
     },
 
     modelHint(model) {
@@ -2189,7 +2197,7 @@ function palinexApp() {
     shownRunTitle() {
       const detail = this.shownRun();
       if (!detail) return "";
-      if (detail.example) return "Recorded example: five models, six hard tasks";
+      if (detail.example) return "Recorded example: five coding agents, six hard tasks";
       const name = this.arenaRunBenchmark?.benchmark?.id === detail.run.benchmark_id ? this.arenaRunBenchmark.benchmark.name : "";
       return "Result" + (name ? ": " + this.headingText(name) : " of run #" + detail.run.id);
     },

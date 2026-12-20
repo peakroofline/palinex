@@ -640,7 +640,8 @@ pub fn get_leaderboard_with_mode(
         // errors, such as a lost connection, say nothing about it.
         let sql = format!(
             "SELECT r.model, \
-             CASE WHEN r.status='error' AND r.error_message LIKE '%finish_reason=length%' \
+             CASE WHEN r.status='error' AND (r.error_message LIKE '%finish_reason=length%' \
+                       OR r.error_message LIKE '%agent did not finish in%') \
                   THEN 'failed' ELSE r.status END, \
              r.task_id, t.category, r.latency_ms, r.cost_usd, \
              ar.benchmark_id, ar.status, t.validation_status, ar.max_output_tokens, \
@@ -1029,7 +1030,7 @@ pub fn get_leaderboard_with_mode(
         _ => None,
     });
     let mut notes = vec![
-        "Pass rate counts passed attempts divided by all recorded attempts; provider errors count as non-passed. An answer that reached the token limit counts as failed.".to_string(),
+        "Pass rate counts passed attempts divided by all recorded attempts; provider errors count as non-passed. An answer that reached the token limit, or an agent that reached the time limit, counts as failed.".to_string(),
         "Workload-weighted pass rate is sum(w_c * pass_rate(m,c)) over observed task categories. Missing categories are reported in missing_categories and are not silently renormalized.".to_string(),
         "Recommendations are emitted only when evidence exists; open_weight detection uses model-label heuristics.".to_string(),
     ];
@@ -2403,6 +2404,14 @@ mod tests {
         let lb = get_leaderboard_with_mode(&conn, Some(13), None, "matched").unwrap();
         let talker = lb.models.iter().find(|m| m.model == "talker").unwrap();
         assert_eq!((talker.passed, talker.failed, talker.errors), (1, 1, 0));
+        conn.execute(
+            "UPDATE arena_results SET error_message='the agent did not finish in 15 minutes' WHERE status='error'",
+            [],
+        )
+        .unwrap();
+        let lb = get_leaderboard_with_mode(&conn, Some(13), None, "matched").unwrap();
+        let talker = lb.models.iter().find(|m| m.model == "talker").unwrap();
+        assert_eq!((talker.failed, talker.errors), (1, 0));
         assert_eq!(
             lb.recommendations.best_quality.as_ref().unwrap().model,
             "careful"

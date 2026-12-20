@@ -1477,11 +1477,20 @@ async fn api_arena_providers(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct HarnessQuery {
+    #[serde(default)]
+    quick: bool,
+}
+
 /// Coding agents on this computer. Some take seconds to list their models, so
 /// this is not part of the providers.
-async fn api_arena_harnesses(State(state): State<Arc<AppState>>) -> Response {
+async fn api_arena_harnesses(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HarnessQuery>,
+) -> Response {
     let used = harness::used_by_all(&state.db.conn.lock().unwrap());
-    match tokio::task::spawn_blocking(move || harness::installed(&used)).await {
+    match tokio::task::spawn_blocking(move || harness::installed(&used, query.quick)).await {
         Ok(list) => (StatusCode::OK, Json(list)).into_response(),
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

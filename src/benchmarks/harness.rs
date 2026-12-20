@@ -837,10 +837,15 @@ pub struct HarnessInfo {
     pub models: Vec<HarnessModel>,
 }
 
-/// The models that an agent lists itself. This takes seconds, so ask once.
+/// Only these can list their models. The list takes seconds.
+fn lists_models(harness: Harness) -> bool {
+    matches!(harness, Harness::Antigravity | Harness::OpenCode)
+}
+
+/// The models that an agent lists itself. Ask once and keep the answer.
 fn listed_models(harness: Harness) -> Vec<String> {
     static LISTS: OnceLock<Mutex<HashMap<Harness, Vec<String>>>> = OnceLock::new();
-    if !matches!(harness, Harness::Antigravity | Harness::OpenCode) {
+    if !lists_models(harness) {
         return Vec::new();
     }
     let lists = LISTS.get_or_init(Default::default);
@@ -894,8 +899,9 @@ fn used_models(conn: &Connection, harness: Harness) -> Vec<(String, i64)> {
     ask().unwrap_or_default()
 }
 
-/// Agents on this computer, each with the models to offer.
-pub fn installed(used: &HashMap<Harness, Vec<(String, i64)>>) -> Vec<HarnessInfo> {
+/// Agents on this computer, each with the models to offer. `quick` leaves out
+/// the agents that take seconds to answer.
+pub fn installed(used: &HashMap<Harness, Vec<(String, i64)>>, quick: bool) -> Vec<HarnessInfo> {
     let info = |harness: Harness| HarnessInfo {
         id: harness.id(),
         name: harness.name(),
@@ -908,6 +914,7 @@ pub fn installed(used: &HashMap<Harness, Vec<(String, i64)>>) -> Vec<HarnessInfo
     std::thread::scope(|scope| {
         let found: Vec<_> = Harness::ALL
             .into_iter()
+            .filter(|h| !(quick && lists_models(*h)))
             .filter(|h| h.find().is_some())
             .map(|h| scope.spawn(move || info(h)))
             .collect();

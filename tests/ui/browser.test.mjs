@@ -110,7 +110,7 @@ after(async () => {
   chrome?.kill();
   server?.kill();
   await sleep(500);
-  fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+  fs.rmSync(work, { recursive: true, force: true, maxRetries: 12, retryDelay: 1000 });
 });
 
 const chart = () => run(`echarts.getInstanceByDom(document.getElementById("chart-daily")).getOption().series.map((s) => s.type)`);
@@ -175,7 +175,7 @@ test("Home leads to the next steps", async () => {
   await open("#/home");
   await until(`${visible(".next-card")}.length === 2 && ${visible(".home-lanes .race-lane")}.length === 5`);
   await run(`${visible("button")}.find((b) => b.innerText.trim() === "Skip to the result")?.click()`);
-  await until(`${visible(".home-hero-title")}[0].innerText.includes("did best")`);
+  await until(`${visible(".home-hero-title")}[0].innerText.includes("12 of 12")`);
   await click("▶ Replay the race");
   await until(`${visible(".home-hero .race-clock")}.length === 1`);
   await click("Skip to the result");
@@ -197,7 +197,7 @@ test("Compare models opens ready to run, with an example result", async () => {
   // Some attempts failed: the grid shows how many passed, not a tick.
   await run(`document.querySelector(".run-result details").open = true`);
   await until(`${visible(".matrix-cell")}.length === 30`);
-  assert.equal(await run(`${visible(".matrix-cell")}.every((c) => ["0/3", "1/3", "2/3", "3/3"].includes(c.innerText.trim()))`), true);
+  assert.equal(await run(`${visible(".matrix-cell")}.every((c) => ["0/2", "1/2", "2/2"].includes(c.innerText.trim()))`), true);
   // The old links, and the page for commits, still open.
   for (const [link, view] of [["arena", ".run-page"], ["leaderboard", ".view-leaderboard"], ["environments", ".view-environments"], ["benchmarks", ".bench-layout"]]) {
     await open(`#/${link}`);
