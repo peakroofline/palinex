@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -259,6 +259,8 @@ fn mistral_vibe(home: &Home) {
 struct Server {
     process: Child,
     address: String,
+    /// Kept open: the server stops when it cannot print.
+    _output: BufReader<ChildStdout>,
 }
 
 impl Server {
@@ -270,13 +272,18 @@ impl Server {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut output = BufReader::new(process.stdout.take().unwrap());
         let address = output
+            .by_ref()
             .lines()
             .map_while(Result::ok)
             .find_map(|line| line.split("http://").nth(1).map(str::to_string))
             .expect("the server prints its address");
-        Self { process, address }
+        Self {
+            process,
+            address,
+            _output: output,
+        }
     }
 
     fn get(&self, path: &str) -> String {
