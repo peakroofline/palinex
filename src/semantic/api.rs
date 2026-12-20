@@ -74,7 +74,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 fn semantic_config(state: &AppState) -> SemanticConfig {
     let mut config = SemanticConfig::from_env();
-    config.inference = state.fireworks.config.clone();
+    config.inference = state.fireworks().config.clone();
     config
 }
 
@@ -122,7 +122,7 @@ async fn api_semantic_status(State(state): State<Arc<AppState>>) -> impl IntoRes
         .query_row("SELECT COUNT(*) FROM semantic_findings", [], |r| r.get(0))
         .unwrap_or(0);
     Json(SemanticStatusResponse {
-        fireworks_configured: state.fireworks.is_configured(),
+        fireworks_configured: state.fireworks().is_configured(),
         model: config.model_display(),
         pricing_configured: config.pricing_configured(),
         budget_usd: config.budget_usd(),
@@ -235,13 +235,13 @@ async fn api_semantic_tasks_reanalyze(
     Json(req): Json<ReanalyzeRequest>,
 ) -> impl IntoResponse {
     let config = semantic_config(&state);
-    if !state.fireworks.semantic_ready() {
+    if !state.fireworks().semantic_ready() {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required)",
+            "Fireworks is not configured. Add an API key in Settings",
         );
     }
-    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks.clone());
+    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks());
     match start_reanalyze_tasks(
         state.db.conn.clone(),
         backend,
@@ -286,14 +286,14 @@ async fn api_semantic_create_job(
             "preview requests must use POST /api/semantic/preview",
         );
     }
-    if !state.fireworks.semantic_ready() {
+    if !state.fireworks().semantic_ready() {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required). Preview, task inventory and /api/semantic/demo remain available.",
+            "Fireworks is not configured. Add an API key in Settings. Preview, task inventory and /api/semantic/demo remain available.",
         );
     }
     let config = semantic_config(&state);
-    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks.clone());
+    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks());
     match start_analysis_job(
         state.db.conn.clone(),
         backend,
@@ -343,11 +343,11 @@ async fn api_semantic_job_resume(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    if !state.fireworks.semantic_ready() {
+    if !state.fireworks().semantic_ready() {
         return error_response(StatusCode::BAD_REQUEST, "Fireworks is not configured");
     }
     let config = semantic_config(&state);
-    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks.clone());
+    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks());
     let db = state.db.conn.clone();
     let jid = job_id.clone();
     tokio::spawn(async move {
@@ -364,11 +364,11 @@ async fn api_semantic_job_retry(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    if !state.fireworks.semantic_ready() {
+    if !state.fireworks().semantic_ready() {
         return error_response(StatusCode::BAD_REQUEST, "Fireworks is not configured");
     }
     let config = semantic_config(&state);
-    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks.clone());
+    let backend: Arc<dyn SemanticBackend> = Arc::new(state.fireworks());
     let db = state.db.conn.clone();
     let jid = job_id.clone();
     tokio::spawn(async move {

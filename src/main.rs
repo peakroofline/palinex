@@ -12,6 +12,7 @@ mod demo_mode;
 mod discovery;
 mod environments;
 mod evolution;
+mod fireworks_settings;
 mod inference;
 mod insights;
 mod opportunities;
@@ -37,13 +38,12 @@ mod workload;
 
 use anyhow::Result;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::TcpListener;
 
 use crate::adapters::{run_full_scan, ScanSummary};
 use crate::config::AppConfig;
 use crate::database::Database;
-use crate::inference::FireworksClient;
 use crate::server::{build_router, AppState, ScanRuntimeStatus};
 
 fn print_usage() {
@@ -246,7 +246,7 @@ async fn main() -> Result<()> {
     let scan_status = Arc::new(Mutex::new(ScanRuntimeStatus::default()));
     let state = Arc::new(AppState {
         db: db.clone(),
-        fireworks: FireworksClient::from_env(),
+        fireworks_client: Arc::new(RwLock::new(config.fireworks.client())),
         config: config.clone(),
         scan_status: scan_status.clone(),
         demo_mode: demo_flag,

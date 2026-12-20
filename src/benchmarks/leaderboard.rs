@@ -636,8 +636,13 @@ pub fn get_leaderboard_with_mode(
         let verifier_version_expr = column_expr("verifier_version");
         let benchmark_revision_hash_expr = column_expr("benchmark_revision_hash");
         let max_turns_expr = column_expr("max_turns");
+        // An answer that reached the token limit is a failure of the model. Other
+        // errors, such as a lost connection, say nothing about it.
         let sql = format!(
-            "SELECT r.model, r.status, r.task_id, t.category, r.latency_ms, r.cost_usd, \
+            "SELECT r.model, \
+             CASE WHEN r.status='error' AND r.error_message LIKE '%finish_reason=length%' \
+                  THEN 'failed' ELSE r.status END, \
+             r.task_id, t.category, r.latency_ms, r.cost_usd, \
              ar.benchmark_id, ar.status, t.validation_status, ar.max_output_tokens, \
              ar.attempts_per_task, {exec_mode_expr}, {system_context_expr}, \
              {context_hash_expr}, ar.id, t.title, {identity_hash_expr}, \
@@ -737,8 +742,11 @@ pub fn get_leaderboard_with_mode(
                 "failed" => {
                     acc.failed += 1;
                     cat.failed += 1;
-                    acc.latencies.push(latency_ms as f64);
-                    cat.latencies.push(latency_ms as f64);
+                    // Older runs have no time for a cut-off answer.
+                    if latency_ms > 0 {
+                        acc.latencies.push(latency_ms as f64);
+                        cat.latencies.push(latency_ms as f64);
+                    }
                 }
                 "error" => {
                     acc.errors += 1;
@@ -1021,7 +1029,7 @@ pub fn get_leaderboard_with_mode(
         _ => None,
     });
     let mut notes = vec![
-        "Pass rate counts passed attempts divided by all recorded attempts; provider errors count as non-passed.".to_string(),
+        "Pass rate counts passed attempts divided by all recorded attempts; provider errors count as non-passed. An answer that reached the token limit counts as failed.".to_string(),
         "Workload-weighted pass rate is sum(w_c * pass_rate(m,c)) over observed task categories. Missing categories are reported in missing_categories and are not silently renormalized.".to_string(),
         "Recommendations are emitted only when evidence exists; open_weight detection uses model-label heuristics.".to_string(),
     ];
@@ -1254,6 +1262,11 @@ fn matched_analysis(
             .partial_cmp(&a.pass_rate)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
+                a.provider_error_rate
+                    .partial_cmp(&b.provider_error_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
                 b.weighted_pass_rate
                     .unwrap_or(-1.0)
                     .partial_cmp(&a.weighted_pass_rate.unwrap_or(-1.0))
@@ -1296,15 +1309,18 @@ fn matched_analysis(
                 ),
             ));
         }
-        notes.push(format!(
-            "Escalation simulation on {} matched task(s): always-frontier cost ${:.6} vs simulated ${:.6} ({:.1}% cost reduction at {:.1}% simulated pass rate). {}",
-            matched_task_ids.len(),
-            sim.always_frontier_cost_usd,
-            sim.simulated_cost_usd,
-            sim.estimated_cost_reduction_pct,
-            sim.simulated_pass_rate * 100.0,
-            ESCALATION_SIMULATION_NOTE
-        ));
+        // Without a saving there is no policy to suggest.
+        if sim.estimated_cost_reduction_pct > 0.0 {
+            notes.push(format!(
+                "Escalation simulation on {} matched task(s): always-frontier cost ${:.6} vs simulated ${:.6} ({:.1}% cost reduction at {:.1}% simulated pass rate). {}",
+                matched_task_ids.len(),
+                sim.always_frontier_cost_usd,
+                sim.simulated_cost_usd,
+                sim.estimated_cost_reduction_pct,
+                sim.simulated_pass_rate * 100.0,
+                ESCALATION_SIMULATION_NOTE
+            ));
+        }
     }
 
     let recommendations = Recommendations {
@@ -2360,6 +2376,36 @@ mod tests {
         assert_eq!(
             lb.recommendations.best_quality.as_ref().unwrap().model,
             "model-a"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_off_counts_as_failed() {
+        let conn = test_db();
+        seed_benchmark(
+            &conn,
+            13,
+            &[131, 132],
+            13,
+            r#"["careful","talker"]"#,
+            &[
+                (131, "careful", "passed", 100, 0.1),
+                (132, "careful", "passed", 100, 0.1),
+                (131, "talker", "passed", 100, 0.1),
+                (132, "talker", "error", 900, 0.4),
+            ],
+        );
+        conn.execute(
+            "UPDATE arena_results SET error_message='provider response truncated (finish_reason=length)' WHERE status='error'",
+            [],
+        )
+        .unwrap();
+        let lb = get_leaderboard_with_mode(&conn, Some(13), None, "matched").unwrap();
+        let talker = lb.models.iter().find(|m| m.model == "talker").unwrap();
+        assert_eq!((talker.passed, talker.failed, talker.errors), (1, 1, 0));
+        assert_eq!(
+            lb.recommendations.best_quality.as_ref().unwrap().model,
+            "careful"
         );
     }
 

@@ -188,7 +188,8 @@ async fn api_generate_artifact(
         target_path: body.target_path,
         dry_run,
     };
-    match generate_artifact(state.db.conn.clone(), &state.fireworks, req).await {
+    let fireworks = state.fireworks();
+    match generate_artifact(state.db.conn.clone(), &fireworks, req).await {
         Ok(record) => {
             let links = {
                 let conn = state.db.conn.lock().unwrap();

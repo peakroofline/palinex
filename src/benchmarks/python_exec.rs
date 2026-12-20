@@ -2539,6 +2539,25 @@ mod tests {
     }
 
     #[test]
+    fn the_hard_set_imports_as_drafts_and_its_references_pass() {
+        let conn = test_db();
+        let file = include_str!("../../ui/hard-python-tests.json");
+        let detail = super::super::builder::import_benchmark(&conn, file, Some("json")).unwrap();
+        assert_eq!(detail.tasks.len(), 6);
+        // Importing a file must not run the code in it.
+        assert!(detail
+            .tasks
+            .iter()
+            .all(|t| t.validation_status != "validated"));
+        if python_available() {
+            for task in get_full_tasks(&conn, detail.benchmark.id).unwrap() {
+                let report = validate_task_with_options(&task, true);
+                assert!(report.passed, "{}: {report:?}", task.title);
+            }
+        }
+    }
+
+    #[test]
     fn generate_python_exec_benchmark_verifies_when_requested() {
         if !python_available() {
             eprintln!("skipping verified generation test: no Python interpreter available");

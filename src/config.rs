@@ -1,3 +1,4 @@
+use crate::inference::FireworksClient;
 use anyhow::{anyhow, Context, Result};
 use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,8 @@ pub struct AppConfig {
     pub sources: BTreeMap<String, SourceConfig>,
     #[serde(default)]
     pub openrouter: OpenRouterConfig,
+    #[serde(default)]
+    pub fireworks: FireworksConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -25,6 +28,53 @@ pub struct OpenRouterConfig {
     pub trajectory_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_model: Option<String>,
+}
+
+/// A Fireworks key and model saved in Settings. They win over the
+/// environment variables.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FireworksConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl FireworksConfig {
+    fn saved(value: &Option<String>) -> Option<String> {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Where the key comes from: "config", "env" or "none".
+    pub fn key_source(&self) -> &'static str {
+        if Self::saved(&self.api_key).is_some() {
+            "config"
+        } else if self.client().is_configured() {
+            "env"
+        } else {
+            "none"
+        }
+    }
+
+    pub fn client(&self) -> FireworksClient {
+        let mut client = FireworksClient::from_env();
+        if let Some(key) = Self::saved(&self.api_key) {
+            client.api_key = Some(key);
+            // A key without a model would leave most features off.
+            client
+                .config
+                .model
+                .get_or_insert_with(|| "auto".to_string());
+        }
+        if let Some(model) = Self::saved(&self.model) {
+            client.config.model = Some(model);
+        }
+        client
+    }
 }
 
 impl OpenRouterConfig {

@@ -26,7 +26,8 @@ pub fn now_rfc3339() -> String {
 }
 
 pub fn validate_verification_type(value: &str) -> Result<()> {
-    if VALID_VERIFICATION_TYPES.contains(&value) {
+    // `python_exec` is valid in a file, but models are not asked to write it.
+    if VALID_VERIFICATION_TYPES.contains(&value) || value == "python_exec" {
         Ok(())
     } else {
         Err(anyhow!(
