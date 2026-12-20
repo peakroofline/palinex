@@ -894,6 +894,38 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_usage_of_deleted_databases() {
+        let app = std::env::temp_dir().join(format!("palinex_agy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::create_dir_all(app.join("conversations")).unwrap();
+        let path = app.join("conversations").join("c.db");
+        let usage = [number(2, 9), bytes(11, b"r")].concat();
+        let generation = bytes(1, &bytes(4, &usage));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+            .unwrap();
+        db.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [generation])
+            .unwrap();
+        drop(db);
+
+        let conn = crate::adapters::test_support::memory_db();
+        let mut errors = Vec::new();
+        let apps = [app.clone()];
+        let first = read_all(&conn, &apps, &mut errors).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let second = read_all(&conn, &apps, &mut errors).unwrap();
+        // A damaged file is reported once, not on every scan.
+        std::fs::write(app.join("conversations").join("bad.db"), "not a database").unwrap();
+        for _ in 0..2 {
+            read_all(&conn, &apps, &mut errors).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&app);
+        assert_eq!(first["c"].requests[0].input, 9);
+        assert_eq!(first["c"].digest(), second["c"].digest());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
     fn requests_land_on_their_replies() {
         let event = |role: &str, time: &str| {
             let mut e = ParsedEvent::new(1, role, "message", "text");

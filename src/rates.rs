@@ -80,8 +80,7 @@ fn local_copy() -> Option<Value> {
     if cfg!(test) {
         return None;
     }
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-    let path = home.join(".t3/userdata/usage-model-rates.json");
+    let path = crate::discovery::home_dir()?.join(".t3/userdata/usage-model-rates.json");
     let mut file: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     (file.get("fetchedAtMs")?.as_i64()? > BUNDLED_AT_MS).then(|| file["document"].take())
 }

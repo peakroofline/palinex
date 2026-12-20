@@ -98,10 +98,10 @@ fn default_candidates(name: &str, home: &Path) -> Vec<PathBuf> {
             if let Some(dir) = env_path("ANTIGRAVITY_BRAIN_DIR") {
                 push_unique(&mut out, dir);
             }
-            push_unique(
-                &mut out,
-                home.join(".gemini").join("antigravity").join("brain"),
-            );
+            // Any of them leads to the others, which are next to it.
+            for app in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+                push_unique(&mut out, home.join(".gemini").join(app).join("brain"));
+            }
         }
         "pi" => {
             if let Some(dir) = env_path("PI_CODING_AGENT_DIR") {

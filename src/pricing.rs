@@ -777,6 +777,39 @@ mod tests {
         assert!((session_cost - after.corrected_total_cost_usd).abs() < 1e-9);
     }
 
+    /// Two short requests must not be priced as one long one.
+    #[test]
+    fn repricing_uses_single_requests() {
+        let mut conn = memory_db();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, source_name, title) VALUES ('s', 'claude_code', 'S');
+             INSERT INTO events (session_id, seq, timestamp, role, event_type, model, content,
+                                 input_tokens, reported_cost_usd)
+             VALUES ('s', 1, '2026-01-01T00:00:00Z', 'assistant', 'message',
+                     'claude-haiku-5-5', '', 60000, NULL),
+                    ('s', 2, '2026-01-01T00:01:00Z', 'assistant', 'message',
+                     'claude-haiku-5-5', '', 60000, NULL),
+                    ('s', 3, '2026-01-02T00:00:00Z', 'assistant', 'message',
+                     'no-such-model', '', 5, 0.75);
+             INSERT INTO model_usage (session_id, model, day, input_tokens, turns)
+             VALUES ('s', 'claude-haiku-5-5', '2026-01-01', 120000, 2),
+                    ('s', 'no-such-model', '2026-01-02', 5, 1);",
+        )
+        .unwrap();
+        assert!(refresh_stale_pricing(&mut conn).unwrap().is_some());
+        let costs: Vec<f64> = conn
+            .prepare("SELECT estimated_cost_usd FROM model_usage ORDER BY day")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // $0.10 per million below 100K tokens, and the cost the agent recorded.
+        assert!((costs[0] - 0.012).abs() < 1e-12, "{costs:?}");
+        assert_eq!(costs[1], 0.75);
+        assert!(refresh_stale_pricing(&mut conn).unwrap().is_none());
+    }
+
     fn assert_eq_rows(summary: &PricingRecomputeSummary) {
         assert_eq!(summary.rows_scanned, 2);
         assert_eq!(summary.unknown_model_rows, 1);

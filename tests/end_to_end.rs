@@ -1,0 +1,468 @@
+//! Runs the real program against a made-up home folder that has the log
+//! layout of every supported kind: scan, scan again, then the dashboard API.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("palinex_e2e_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    /// A path inside the home folder, with its parent folders created.
+    fn path(&self, relative: &str) -> PathBuf {
+        let path = self.0.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    }
+
+    fn write(&self, relative: &str, content: impl AsRef<[u8]>) {
+        std::fs::write(self.path(relative), content).unwrap();
+    }
+
+    fn database(&self) -> PathBuf {
+        self.path("palinex/test.db")
+    }
+
+    /// Palinex with nothing of the real user visible to it.
+    fn palinex(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_palinex"));
+        for name in [
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "GEMINI_CLI_HOME",
+            "ANTIGRAVITY_BRAIN_DIR",
+            "PI_CODING_AGENT_DIR",
+            "DSH_HOME",
+            "DSH_SESSIONS_DIR",
+            "HERMES_HOME",
+            "VIBE_HOME",
+            "FIREWORKS_API_KEY",
+            "OPENROUTER_API_KEY",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .args(args)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("USERPROFILE", &self.0)
+            .env("APPDATA", self.0.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", self.0.join("AppData/Local"))
+            .env("PALINEX_DB_PATH", self.database())
+            .env("PALINEX_CONFIG_PATH", self.0.join("palinex/config.toml"));
+        command
+    }
+
+    fn scan(&self) -> String {
+        let output = self.palinex(&["scan"]).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}\n{errors}");
+        assert!(!text.contains("Warnings:"), "{text}\n{errors}");
+        text
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn lines(values: &[Value]) -> String {
+    values.iter().map(|v| format!("{v}\n")).collect()
+}
+
+// ---- logs of each agent ----
+
+/// Two sessions. The second was resumed from the first and repeats its reply.
+fn claude_code(home: &Home) {
+    let reply = |session: &str, id: &str, output: i64, usage: Value| {
+        let mut usage = usage;
+        usage["output_tokens"] = json!(output);
+        json!({"type": "assistant", "sessionId": session, "cwd": "/work/demo",
+               "timestamp": "2026-01-05T10:00:01.000Z", "requestId": format!("req-{id}"),
+               "message": {"id": id, "role": "assistant", "model": "claude-opus-5-5",
+                           "content": [{"type": "text", "text": "Fixed the zebra parser"}],
+                           "usage": usage}})
+    };
+    let first = json!({"input_tokens": 100, "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": 200,
+        "cache_creation": {"ephemeral_1h_input_tokens": 200}});
+    home.write(
+        ".claude/projects/-work-demo/a.jsonl",
+        // One reply is logged once per content block, with a growing count.
+        lines(&[
+            reply("a", "m1", 10, first.clone()),
+            reply("a", "m1", 40, first.clone()),
+        ]),
+    );
+    home.write(
+        ".claude/projects/-work-demo/b.jsonl",
+        lines(&[
+            reply("b", "m1", 40, first),
+            reply("b", "m2", 5, json!({"input_tokens": 10})),
+        ]),
+    );
+}
+
+/// One current session and one that Codex archived and compressed.
+fn codex(home: &Home) {
+    let usage = json!({"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 10});
+    let log = lines(&[
+        json!({"timestamp": "2026-01-05T11:00:00Z", "type": "turn_context",
+               "payload": {"model": "gpt-5.5", "cwd": "/work/demo"}}),
+        json!({"timestamp": "2026-01-05T11:00:01Z", "type": "response_item",
+               "payload": {"type": "message", "role": "assistant",
+                           "content": [{"type": "output_text", "text": "Done"}]}}),
+        json!({"timestamp": "2026-01-05T11:00:02Z", "type": "event_msg",
+               "payload": {"type": "token_count", "info": {
+                   "last_token_usage": usage, "total_token_usage": usage}}}),
+    ]);
+    home.write(".codex/sessions/2026/01/05/rollout-new.jsonl", &log);
+    let packed = zstd::encode_all(log.as_bytes(), 3).unwrap();
+    home.write(".codex/archived_sessions/rollout-old.jsonl.zst", packed);
+}
+
+fn proto_number(key: u8, mut value: u64) -> Vec<u8> {
+    let mut out = vec![key << 3];
+    while value > 127 {
+        out.push((value & 127) as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+fn proto_bytes(key: u16, value: &[u8]) -> Vec<u8> {
+    let tag = key << 3 | 2;
+    let mut out = if tag > 127 {
+        vec![(tag & 127) as u8 | 128, (tag >> 7) as u8]
+    } else {
+        vec![tag as u8]
+    };
+    out.push(value.len() as u8);
+    out.extend(value);
+    out
+}
+
+/// Only the command-line version is installed. Its second conversation was
+/// copied from the first one.
+fn antigravity(home: &Home) {
+    let usage = [
+        proto_number(2, 300),
+        proto_number(3, 30),
+        proto_number(5, 5000),
+        proto_bytes(11, b"request-1"),
+    ]
+    .concat();
+    // 2026-01-05T12:00:00Z
+    let time = proto_bytes(4, &proto_number(1, 1_767_614_400));
+    let generation = [
+        proto_bytes(4, &usage),
+        proto_bytes(9, &time),
+        proto_bytes(19, b"Gemini 4 Neon (High)"),
+    ]
+    .concat();
+    for name in ["c1", "c2"] {
+        let path = format!(".gemini/antigravity-cli/conversations/{name}.db");
+        let db = Connection::open(home.path(&path)).unwrap();
+        db.execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO gen_metadata VALUES (0, ?1)",
+            params![proto_bytes(1, &generation)],
+        )
+        .unwrap();
+    }
+    home.write(
+        ".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl",
+        lines(&[
+            json!({"type": "USER_INPUT", "source": "USER_EXPLICIT",
+                   "created_at": "2026-01-05T11:59:58Z", "content": "Add a test"}),
+            json!({"type": "PLANNER_RESPONSE", "created_at": "2026-01-05T12:00:01Z",
+                   "content": "Added"}),
+        ]),
+    );
+}
+
+fn opencode(home: &Home) {
+    let db = Connection::open(home.path(".local/share/opencode/opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT,
+                               time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                               data TEXT);
+         INSERT INTO session VALUES ('o1', '/work/demo', 'Demo', 1767618000000, 1767618000000);",
+    )
+    .unwrap();
+    let message = json!({"role": "assistant", "modelID": "auto", "providerID": "fireworks",
+        "cost": 0.25, "tokens": {"input": 100, "output": 20, "reasoning": 5,
+                                 "cache": {"read": 50, "write": 0}}});
+    db.execute(
+        "INSERT INTO message VALUES ('m1', 'o1', 1767618000000, ?1)",
+        [message.to_string()],
+    )
+    .unwrap();
+}
+
+fn gemini_cli(home: &Home) {
+    home.write(
+        ".gemini/tmp/demo/chats/session-1.json",
+        json!({"sessionId": "g1", "startTime": "2026-01-05T14:00:00Z", "messages": [
+            {"type": "user", "content": "Hello", "timestamp": "2026-01-05T14:00:00Z"},
+            {"type": "gemini", "model": "gemini-2.5-pro", "content": "Hi",
+             "timestamp": "2026-01-05T14:00:01Z",
+             "tokens": {"input": 300, "cached": 40, "output": 60, "thoughts": 5}}]})
+        .to_string(),
+    );
+}
+
+fn mistral_vibe(home: &Home) {
+    let folder = ".vibe/logs/session/unified/v1";
+    let write =
+        |path: &str, value: Value| home.write(&format!("{folder}/{path}"), value.to_string());
+    write("CURRENT", json!({"generation": "1"}));
+    write(
+        "generations/1/manifest.json",
+        json!({"snapshot_sequence": 1, "projection_state": {"chunks": ["x"]}}),
+    );
+    write(
+        "generations/1/runtime-state.json",
+        json!({"session_metadata": {"active_model": "mistral-5-0-flash", "cwd": "/work/demo"}}),
+    );
+    write(
+        "generations/1/checkpoint.json",
+        json!({"committed_token_usage": {"input_tokens": 100, "cached_input_tokens": 80,
+                                         "output_tokens": 7}}),
+    );
+    write(
+        "chunks/x.json",
+        json!([{"id": "e1", "type": "message", "role": "assistant", "createdAt": 1767625200000i64,
+                "content": [{"type": "text", "text": "Bonjour"}]}]),
+    );
+}
+
+// ---- the dashboard server ----
+
+struct Server {
+    process: Child,
+    address: String,
+}
+
+impl Server {
+    fn start(home: &Home, args: &[&str]) -> Self {
+        let mut process = home
+            .palinex(args)
+            .args(["--no-open", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let address = output
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.split("http://").nth(1).map(str::to_string))
+            .expect("the server prints its address");
+        Self { process, address }
+    }
+
+    fn get(&self, path: &str) -> String {
+        let mut stream = TcpStream::connect(&self.address).unwrap();
+        let host = &self.address;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8_lossy(&response);
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        body.to_string()
+    }
+
+    fn json(&self, path: &str) -> Value {
+        serde_json::from_str(&self.get(path)).unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+// ---- tests ----
+
+#[derive(Debug, PartialEq)]
+struct Usage {
+    sessions: i64,
+    /// New input, cached input, cache writes, output.
+    tokens: [i64; 4],
+}
+
+fn usage(database: &Path, source: &str) -> (Usage, f64) {
+    let db = Connection::open(database).unwrap();
+    db.query_row(
+        "SELECT COUNT(DISTINCT s.id), SUM(m.input_tokens), SUM(m.cache_read_tokens),
+                SUM(m.cache_write_tokens), SUM(m.output_tokens), SUM(m.estimated_cost_usd)
+         FROM sessions s JOIN model_usage m ON m.session_id = s.id WHERE s.source_name = ?1",
+        [source],
+        |r| {
+            let tokens = [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?];
+            let sessions = r.get(0)?;
+            Ok((Usage { sessions, tokens }, r.get(5)?))
+        },
+    )
+    .unwrap_or_else(|e| panic!("{source}: {e}"))
+}
+
+#[test]
+fn every_agent_is_counted_once_and_priced() {
+    let home = Home::new("agents");
+    claude_code(&home);
+    codex(&home);
+    antigravity(&home);
+    opencode(&home);
+    gemini_cli(&home);
+    mistral_vibe(&home);
+    home.scan();
+
+    // Dollars per million tokens, from the built-in price list.
+    let price = |tokens: [i64; 4], rates: [f64; 4]| {
+        let total: f64 = tokens.iter().zip(rates).map(|(t, r)| *t as f64 * r).sum();
+        total / 1e6
+    };
+    let cases = [
+        // One-hour cache writes cost twice the input price.
+        (
+            "claude_code",
+            2,
+            [110, 1000, 200, 45],
+            [4.0, 0.2, 8.0, 20.0],
+        ),
+        ("antigravity", 1, [300, 5000, 0, 30], [3.0, 0.15, 0.0, 15.0]),
+        ("gemini_cli", 1, [260, 40, 0, 65], [1.25, 0.125, 0.0, 10.0]),
+        ("mistral_vibe", 1, [20, 80, 0, 7], [0.21, 0.025, 0.0, 0.6]),
+    ];
+    for (source, sessions, tokens, rates) in cases {
+        let (found, cost) = usage(&home.database(), source);
+        assert_eq!(found, Usage { sessions, tokens }, "{source}");
+        let expected = price(tokens, rates);
+        assert!(
+            (cost - expected).abs() < 1e-9,
+            "{source}: {cost} {expected}"
+        );
+    }
+    let (found, cost) = usage(&home.database(), "codex_cli");
+    let tokens = [120, 80, 0, 20];
+    assert_eq!(
+        found,
+        Usage {
+            sessions: 2,
+            tokens
+        }
+    );
+    assert!(cost > 0.0);
+    let (found, cost) = usage(&home.database(), "opencode");
+    let tokens = [100, 50, 0, 25];
+    assert_eq!(
+        found,
+        Usage {
+            sessions: 1,
+            tokens
+        }
+    );
+    assert_eq!(cost, 0.25, "the cost OpenCode recorded");
+}
+
+#[test]
+fn a_second_scan_reads_only_what_changed() {
+    let home = Home::new("rescan");
+    claude_code(&home);
+    codex(&home);
+    antigravity(&home);
+    opencode(&home);
+    gemini_cli(&home);
+    mistral_vibe(&home);
+    home.scan();
+    let before = usage(&home.database(), "claude_code");
+    let again = home.scan();
+    assert!(again.contains("0 session(s), 0 event(s)"), "{again}");
+
+    let log = home.path(".claude/projects/-work-demo/b.jsonl");
+    let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    let reply = json!({"type": "assistant", "sessionId": "b", "requestId": "req-m3",
+        "timestamp": "2026-01-05T10:05:00.000Z",
+        "message": {"id": "m3", "role": "assistant", "model": "claude-opus-5-5",
+                    "content": "More", "usage": {"input_tokens": 1, "output_tokens": 2}}});
+    writeln!(file, "{reply}").unwrap();
+    drop(file);
+    let changed = home.scan();
+    assert!(changed.contains("[claude_code] 1 sessions"), "{changed}");
+    let after = usage(&home.database(), "claude_code");
+    assert_eq!(after.0.sessions, 2);
+    assert_eq!(after.0.tokens, [111, 1000, 200, 47]);
+    assert!(after.1 > before.1);
+}
+
+#[test]
+fn the_dashboard_serves_the_scanned_data() {
+    let home = Home::new("server");
+    claude_code(&home);
+    opencode(&home);
+    home.scan();
+    let server = Server::start(&home, &["--no-scan"]);
+
+    assert!(server.get("/").contains("palinexApp()"));
+    assert!(server.get("/app.js").contains("function palinexApp()"));
+
+    let overview = server.json("/api/overview?range=all");
+    assert_eq!(overview["total_sessions"], 3);
+    let daily = overview["daily_usage"].as_array().unwrap();
+    let tokens = |source: &str| -> i64 {
+        let rows = daily.iter().filter(|row| row["source"] == source);
+        rows.map(|r| r["tokens"].as_i64().unwrap() + r["cache_tokens"].as_i64().unwrap())
+            .sum()
+    };
+    assert_eq!(tokens("claude_code"), 110 + 1000 + 200 + 45);
+    assert_eq!(tokens("opencode"), 100 + 50 + 25);
+
+    let hourly = server.json("/api/usage/hourly?range=all");
+    let hours: Vec<&str> = hourly["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["hour"].as_str().unwrap())
+        .collect();
+    assert!(hours.contains(&"2026-01-05T10:00:00Z"), "{hours:?}");
+
+    let hits = server.json("/api/search?q=zebra");
+    assert!(!hits.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn the_demo_shows_only_synthetic_data() {
+    let home = Home::new("demo");
+    claude_code(&home);
+    let server = Server::start(&home, &["--demo"]);
+    let overview = server.json("/api/overview?range=all");
+    assert_eq!(overview["total_sessions"], 42);
+    let hits = server.json("/api/search?q=zebra");
+    assert!(hits.as_array().unwrap().is_empty(), "{hits}");
+}

@@ -297,12 +297,17 @@ Requires Rust 1.85+.
 
 ```bash
 cargo fmt --check
-cargo clippy
-cargo test --release
-cargo build --release
+cargo clippy --all-targets
+cargo test                              # unit tests, and the real program against made-up logs
+node --test tests/ui/app.test.mjs       # dashboard logic (Node 22 or later)
+node --test tests/ui/browser.test.mjs   # dashboard in Chrome, after `cargo build`
 ```
 
-Python and Docker are optional and are only needed for executable benchmark modes.
+- `src/**` has the unit tests, next to the code they check.
+- `tests/end_to_end.rs` creates a home folder with the logs of six agents, scans it twice, and checks tokens, cost and the dashboard API.
+- `tests/ui/` checks the dashboard. It needs no packages.
+
+GitHub runs all of them on Linux for every pull request, and all but the browser test on Windows. Python and Docker are only needed for executable benchmark modes.
 
 ---
 

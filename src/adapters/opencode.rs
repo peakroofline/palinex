@@ -940,6 +940,72 @@ mod tests {
     }
 
     #[test]
+    fn usage_follows_the_provider_rules() {
+        let read = |provider: &str, model: &str, cost: f64| {
+            let data = json!({"providerID": provider, "modelID": model, "cost": cost,
+                "tokens": {"input": 10, "output": 4, "reasoning": 3}});
+            MessageUsage::read(&data, "assistant")
+        };
+        let paid = read("opencode-go", "glm-5.3", 0.5);
+        assert_eq!(paid.tokens, (10, 7, 0, 0), "thinking is output");
+        assert_eq!(paid.rate_model.as_deref(), Some("opencode_go/glm-5.3"));
+        assert_eq!(paid.reported_cost, Some(0.5));
+        // Zero means "unknown", except for the gateway's free models.
+        assert_eq!(read("fireworks", "auto", 0.0).reported_cost, None);
+        assert_eq!(read("opencode", "beam-free", 0.0).reported_cost, Some(0.0));
+        assert_eq!(
+            read("nvidia", "z-ai/glm-5.3", 0.0).rate_model.as_deref(),
+            Some("zai/glm-5.3")
+        );
+        let question = json!({"tokens": {"input": 10}});
+        assert_eq!(MessageUsage::read(&question, "user").tokens, (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_fork_does_not_count_the_messages_it_copied() {
+        let dir = std::env::temp_dir().join(format!("palinex_oc_fork_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Connection::open(dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE session_v2 (id TEXT, title TEXT, time_created INTEGER,
+                                        fork_session_id TEXT, fork_boundary TEXT);
+               CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                                             time_created INTEGER, data TEXT);
+               INSERT INTO session_v2 VALUES
+                 ('parent', 'P', 1767225600000, NULL, NULL),
+                 ('fork', 'F', 1767225700000, 'parent', '{"type":"through","messageID":"p1"}');"#,
+        )
+        .unwrap();
+        let reply = r#"{"role":"assistant","modelID":"auto","text":"x","tokens":{"input":100}}"#;
+        for (id, session, seq, time) in [
+            ("p1", "parent", 1, 1_767_225_601_000i64),
+            ("p2", "parent", 2, 1_767_225_602_000),
+            ("f1", "fork", 1, 1_767_225_601_000),
+            ("f2", "fork", 2, 1_767_225_701_000),
+        ] {
+            db.execute(
+                "INSERT INTO session_message VALUES (?1, ?2, 'assistant', ?3, ?4, ?5)",
+                params![id, session, seq, time, reply],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let mut conn = memory_db();
+        index_opencode_dir(&mut conn, &dir, &mut ScanSummary::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = |session: &str| -> i64 {
+            conn.query_row(
+                "SELECT input_tokens FROM sessions WHERE id = ?1",
+                [format!("opencode:{session}")],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!((tokens("parent"), tokens("fork")), (200, 100));
+    }
+
+    #[test]
     fn indexes_synthetic_opencode_v1_sqlite() {
         let dir =
             std::env::temp_dir().join(format!("palinex_opencode_test_{}", std::process::id()));
