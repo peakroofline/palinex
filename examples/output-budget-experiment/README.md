@@ -53,8 +53,8 @@ To reproduce the sweep live with your own Fireworks key:
 
 1. Set `FIREWORKS_API_KEY` and optionally `FIREWORKS_MODEL` (the experiment used `auto`).
 2. Start Palinex with `palinex` and open `127.0.0.1:8472`.
-3. In **Experiments → Benchmarks**, import `benchmark.json` using the JSON import format. The import runs the deterministic validation gate.
-4. In **Experiments → Live Runs & A/B**, run the imported benchmark with the Fireworks provider and `model: auto` at each output budget: `512`, `1024`, `2048`, and `4096`.
+3. In **Compare models → Task sets → New task set**, import `benchmark.json` using the JSON import format. The import runs the deterministic validation gate.
+4. In **Compare models → Run a test**, run the imported task set with the Fireworks provider and `model: auto` at each output budget: `512`, `1024`, `2048`, and `4096`.
 5. Keep `attempts_per_task = 1` and use the primary comparison `512` vs `2048` to verify the table above. `palinex doctor` also reports output-token truncation diagnostics and evaluation coverage from recorded Arena runs.
 
 Live re-runs consume Fireworks API credits and may vary slightly with provider-side model routing, so the frozen sanitized outcomes remain the canonical reference for this fixture.

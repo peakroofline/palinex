@@ -40,7 +40,7 @@ The first scan reads all logs and can take several minutes for a long history. L
 1. **Recover previous work** — Index local sessions from 11 coding agents into one schema, then inspect canonical project intelligence and generate an offline cross-agent handoff.
 2. **Diagnose failures** — Surface truncation, repeated reads, verification friction, recurring blockers, and workflow inefficiencies from your own history.
 3. **Extract a reproducible task** — Turn a historical session, commit, or synthetic specification into a deterministic benchmark task with an executable verification gate.
-4. **Evaluate an alternative** — Compare models, context artifacts, and execution budgets in the Live Model Arena and inspect matched outcomes on your own tasks.
+4. **Evaluate an alternative** — Compare models, context artifacts, and execution budgets in **Compare models** and inspect matched outcomes on your own tasks.
 5. **Continue development** — Copy the generated handoff brief or apply reviewed context artifacts back into the repository.
 
 ---
@@ -135,10 +135,15 @@ Everything needed to inspect and verify the result without spending API credits 
 
 - **Home** — Cost and tokens for the last 24 hours, 7, 30 or 90 days, a year, or all time. Charts show bars or lines, grouped by agent or by model.
 - **Projects** — One search box for projects, sessions, and known fixes. Each project has its last objective, verified commands, central files and blockers, a handoff generator (`compact` / `standard` / `detailed`), **Project Memory** that you confirm or reject, a Context Optimizer, and its sessions.
-- **Activity** — Workload fingerprint, bounded active-time accounting, adoption evolution, deterministic insights, and session transcript explorer (with optional `raven-1` trajectory evidence auditing).
-- **Experiments** — Commit Replay / Environments (historical Git fail-to-pass reconstruction), Executable Python Benchmarks (`python_exec`, including mutation-killing test authoring), Live Model Arena & Context A/B, and Matched Personal Leaderboard with immutable experimental identity.
-- **Doctor** — Recurring failures in your own history, each with evidence and a suggested fix.
-- **Settings** — Switch a coding agent off, remove its indexed data, remove or restore projects, Fireworks & optional OpenRouter configuration, and privacy & redaction controls.
+- **Sessions** — The transcript of every session, with filters and optional `raven-1` trajectory auditing.
+- **Compare models** — Give the same tasks to several models and see who passes, at what cost and how fast. Watch the answers arrive as a race, or replay a recorded one without a key. A quick and a hard set of Python tests are ready to run.
+  - **Run a test** also measures whether a context file, such as AGENTS.md, helps.
+  - **Results** ranks models on the same tasks and lists past runs.
+  - **Task sets** come from a description, a session, your usage, a file or a commit.
+  - **Commit replay** (replay environments) rebuilds a past commit and checks that its tests fail before the fix and pass after it.
+- **Doctor** — What keeps going wrong in your history, how to fix it, and how to check the fix. Patterns and opportunities are here too.
+- **Trends** — Usage over time, kinds of work, and how agents and models compare.
+- **Settings** — Fireworks and OpenRouter keys, agents to include, and projects to remove or restore.
 
 ---
 
@@ -192,13 +197,52 @@ The agent can then call `palinex_context` at the start of a task and `palinex_re
 
 ---
 
-## How Fireworks Nexus Was Used
+## How Fireworks Nexus Is Used
 
-Palinex v0.3 was built using parallel coding agents routed through **Fireworks Nexus (`nexus-fireworks/auto`)** across independent Rust and frontend modules.
+### To build Palinex
 
-Palinex uses Fireworks AI inference (`FIREWORKS_API_KEY` / `FIREWORKS_MODEL`) for opt-in cloud features:
+Palinex indexed its own development (December 16 to 20, 2026):
 
-- **Live Model Arena** model runs and comparisons.
+| | Sessions | Tokens | Cost |
+| --- | ---: | ---: | ---: |
+| **Nexus** (`nexus-fireworks/auto` in OpenCode) | 59 | 768 M (61%) | **$43 (23%)** |
+| All other agents | 57 | 491 M (39%) | $148 (77%) |
+
+The Nexus cost is what Fireworks reported. The other costs are estimates at public API prices. The agents did different work, so this shows where the tokens and money went, not which agent is better.
+
+### Inside Palinex: is the router worth it for your tasks?
+
+Nexus picks a model for each request. Palinex shows which one it picked, and compares the result with fixed models on tasks with real unit tests:
+
+| Model | Passed | Cost | Median time |
+| --- | ---: | ---: | ---: |
+| **Nexus `auto`** | 14 / 15 | $0.043 | **1.6 s** |
+| `glm-5p3-flash` | 15 / 15 | **$0.004** | 3.3 s |
+| `glm-5p3` | 14 / 15 | $0.057 | 3.1 s |
+| `kimi-k3` | 14 / 15 | $0.394 | 8.4 s |
+| `deepseek-v4p1-flash` | 11 / 15 (4 cut off) | $0.035 | 13.9 s |
+
+- `auto` sent 10 requests to `deepseek-v4p1-flash-1214-ultrafast` and 5 to `glm-5p3`, including all three attempts at the hardest task. It was the fastest, and 9 times cheaper than `kimi-k3` with the same score.
+- On these small tasks `glm-5p3-flash` was cheaper still. Finding that out for your own work is the purpose of this feature.
+- Limits: 5 short tasks, 3 attempts each, one day. All 75 results and the steps are in [`examples/nexus-routing/`](examples/nexus-routing/).
+
+On six hard tasks the picture changes, and the strongest model is no longer the cheapest:
+
+| Model | Passed | Cost | Median time |
+| --- | ---: | ---: | ---: |
+| `kimi-k3` | **17 / 18** | $2.37 | 89 s |
+| `qwen4-max` | 16 / 18 (1 cut off) | $0.36 | 83 s |
+| `glm-5p3` | 15 / 18 (1 cut off) | $1.11 | 47 s |
+| `glm-5p3-flash` | 14 / 18 | **$0.08** | 50 s |
+| Nexus `auto` | 12 / 18 (6 cut off) | $0.89 | **15 s** |
+
+`qwen4-max` came within one answer of the best model for 6.6 times less money. The 90 results, the tasks and the limits are in [`examples/hard-python/`](examples/hard-python/).
+
+### Features that call Fireworks
+
+They are optional. Add a Fireworks key in **Settings**, or set `FIREWORKS_API_KEY` and `FIREWORKS_MODEL`:
+
+- **Compare models** runs.
 - **Context Optimizer** cloud generation.
 - **Benchmark synthesis** from natural language and sessions.
 - **Workload refinement** for ambiguous task episodes.
@@ -261,7 +305,7 @@ Paths in `config.toml` support `~` home-directory expansion and override default
 
 | Variable | Purpose |
 | --- | --- |
-| `FIREWORKS_API_KEY` | Opt-in API key for Fireworks AI features (Live Model Arena, Context Optimizer generation, Benchmark synthesis, Workload refinement) |
+| `FIREWORKS_API_KEY` | Opt-in API key for Fireworks AI features, also configurable in Settings (Compare models, Context Optimizer generation, Benchmark synthesis, Workload refinement) |
 | `FIREWORKS_MODEL` | Fireworks model id used by semantic features (for example `accounts/fireworks/models/...` or `auto`). `PALINEX_FIREWORKS_MODEL` is accepted as a fallback |
 | `FIREWORKS_BASE_URL` | Optional override for the Fireworks AI API base URL |
 | `OPENROUTER_API_KEY` | Optional OpenRouter API key for cross-provider Arena comparisons and `langchain/raven-1:free` trajectory auditing (also configurable in Settings) |
