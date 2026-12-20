@@ -661,6 +661,7 @@ function palinexApp() {
     nextCardsOn: initialNextCards,
     // Long lists that the user opened, by name.
     openLists: {},
+    homeRace: null,
     doctorCount: null,
     doctorTop: "",
     doctorShowAll: false,
@@ -1332,7 +1333,7 @@ function palinexApp() {
 
     pageQuestion() {
       const questions = {
-        home: "What did I use, and what did it cost?",
+        home: "Your coding agents at a glance",
         projects: "Where was I, and how do I hand it over?",
         sessions: this.selectedSessionId ? "" : "What did the agent do?",
         compare: "Which model is best for my work?",
@@ -1351,8 +1352,37 @@ function palinexApp() {
       return !(this.status.sources || []).some((s) => Number(s.sessions) > 0);
     },
 
-    nextCardsVisible() {
-      return Boolean(this.nextCardsOn && this.overview && !this.isFirstRun());
+    // Home shows your largest comparison, because it says the most. The demo and
+    // a new installation show the recorded one.
+    async loadHomeRace() {
+      try {
+        if (!this.isDemoMode()) {
+          await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
+          const best = this.arenaFinishedRuns()
+            .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
+            .sort((a, b) => b.completed_requests - a.completed_requests || b.id - a.id)[0];
+          if (best && best.id !== this.homeRace?.run?.id) {
+            this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
+          }
+        }
+      } catch {}
+      if (!this.homeRace) {
+        await this.loadExampleRun();
+        this.homeRace = this.exampleRun;
+      }
+      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (this.view === "home" && this.homeRace && !calm && !this.raceAutoPlayed) {
+        this.raceAutoPlayed = true;
+        this.playRace();
+      }
+    },
+
+    homeRaceLabel() {
+      const race = this.homeRace;
+      if (!race) return "";
+      if (race.example) return "Find the best model · recorded example, December 20, 2026";
+      const name = (this.benchmarks || []).find((b) => b.id === race.run.benchmark_id)?.name;
+      return "Find the best model · your largest test" + (name ? ", " + this.headingText(name) : "");
     },
 
     setNextCards(on) {
@@ -1360,7 +1390,8 @@ function palinexApp() {
       try {
         localStorage.setItem("palinex-next-cards", on ? "shown" : "hidden");
       } catch {}
-      if (!on) this.setToast("Suggestions hidden. You can show them again in Settings.");
+      if (on) this.loadHomeRace();
+      else this.setToast("Hidden. You can show it again in Settings.");
     },
 
     // Some agents record their own notifications as the last request.
@@ -1847,14 +1878,13 @@ function palinexApp() {
 
     // One lane per model, one square per answer. In a replay, each model works
     // through its own answers one after another, at the speed that was recorded.
-    raceLanes() {
-      const detail = this.shownRun();
+    raceLanes(detail = this.shownRun()) {
       if (!detail) return [];
       const tasks = detail.tasks || [];
       const attempts = Math.max(1, Number(detail.run?.attempts_per_task) || 1);
       // Requests start in a fixed order, so the first open ones are running.
       const active = new Set();
-      if (!this.racePlaying) {
+      if (!this.racePlaying && ["queued", "running"].includes(detail.run?.status)) {
         const done = new Set((detail.results || []).map((r) => [r.task_id, r.model, r.attempt].join()));
         for (const task of tasks) {
           for (const model of detail.run?.models || []) {
@@ -2068,6 +2098,7 @@ function palinexApp() {
     },
 
     shownRun() {
+      if (this.view === "home") return this.homeRace;
       if (this.arenaDetail) return this.arenaDetail;
       return this.experimentsTab === "runs" && this.runPageReady ? this.exampleRun : null;
     },
@@ -2090,7 +2121,7 @@ function palinexApp() {
 
     // One plain sentence about who won. It claims only what the rows show.
     runVerdict(detail = this.shownRun()) {
-      const none = { headline: "", detail: "", note: "", pick: "" };
+      const none = { headline: "", detail: "", note: "", pick: "", lead: "" };
       if (!detail || ["queued", "running"].includes(detail.run?.status)) return none;
       const rows = this.arenaModelSummary(detail).filter((m) => m.runs > 0);
       if (!rows.length) return { ...none, headline: "This run has no answers." };
@@ -2147,7 +2178,7 @@ function palinexApp() {
       if (saver && saver !== pick && pick.cost / saver.cost >= 1.5) {
         details.push(name(pick) + " cost " + times(pick.cost, saver.cost) + " times as much as " + name(saver) + ", which passed " + score(saver) + ".");
       }
-      return { headline, detail: details.join(" "), note, pick: pick.model };
+      return { headline, detail: details.join(" "), note, pick: pick.model, lead: details[0] || "" };
     },
 
     fmtSmallUsd(value) {
@@ -4234,7 +4265,7 @@ function palinexApp() {
 
     async loadHomeData() {
       if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
-      if (this.nextCardsOn) this.loadResumeCard();
+      if (this.nextCardsOn) this.loadHomeRace();
     },
 
     async loadResumeCard() {

@@ -133,7 +133,7 @@ Everything needed to inspect and verify the result without spending API credits 
 
 ## Workspace Overview
 
-- **Home** — Cost and tokens for the last 24 hours, 7, 30 or 90 days, a year, or all time. Charts show bars or lines, grouped by agent or by model.
+- **Home** — Your largest model test as a race, a handoff for your latest project, and the problems that Doctor found. Below them, cost and tokens for the last 24 hours, 7, 30 or 90 days, a year, or all time. Charts show bars or lines, grouped by agent or by model.
 - **Projects** — One search box for projects, sessions, and known fixes. Each project has its last objective, verified commands, central files and blockers, a handoff generator (`compact` / `standard` / `detailed`), **Project Memory** that you confirm or reject, a Context Optimizer, and its sessions.
 - **Sessions** — The transcript of every session, with filters and optional `raven-1` trajectory auditing.
 - **Compare models** — Give the same tasks to several models and see who passes, at what cost and how fast. Watch the answers arrive as a race, or replay a recorded one without a key. A quick and a hard set of Python tests are ready to run.

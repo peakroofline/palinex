@@ -153,6 +153,7 @@ test("a long command is shortened to the part that matters", () => {
 
 test("a replay shows each answer at its recorded time", () => {
   const ui = app(null);
+  ui.view = "experiments";
   const row = (model, task_id, status, ms) => ({ model, task_id, attempt: 1, status, latency_ms: ms, cost_usd: 0.01 });
   ui.arenaDetail = {
     run: { models: ["a/slow", "a/quick"], status: "completed", attempts_per_task: 1 },
@@ -165,6 +166,13 @@ test("a replay shows each answer at its recorded time", () => {
   const states = () => Array.from(ui.raceLanes(), (l) => Array.from(l.cells, (c) => c.state).join(" "));
   assert.deepEqual(states(), ["running pending", "passed passed"]);
   assert.equal(ui.raceLanes()[1].place, 1);
+  // Home shows its own run, with nothing left open when a run has ended early.
+  ui.view = "home";
+  ui.homeRace = { run: { models: ["a/slow", "a/quick"], status: "cancelled", concurrency: 2 }, tasks: [{ id: 1 }], results: [row("a/slow", 1, "passed", 1)] };
+  ui.racePlaying = false;
+  assert.deepEqual(states(), ["passed", "pending"]);
+  ui.view = "experiments";
+  ui.racePlaying = true;
   ui.raceClock = 10;
   assert.deepEqual(states(), ["passed failed", "passed passed"]);
   assert.equal(ui.raceLanes()[0].place, 2);

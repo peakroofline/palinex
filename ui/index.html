@@ -366,32 +366,64 @@
                 </ul>
                 <div class="form-actions">
                   <button class="btn btn-primary" type="button" :disabled="scanning || backgroundScanning()" @click="rescan()" x-text="scanning || backgroundScanning() ? 'Scanning…' : 'Scan now'"></button>
-                  <a class="btn btn-secondary" href="#/experiments">See a model comparison</a>
                 </div>
                 <p class="scope-note">Want to look around first? Run <code>palinex --demo</code> for a workspace with made-up data.</p>
               </div>
             </template>
 
-            <div class="next-cards" x-show="nextCardsVisible()" x-cloak>
-              <section class="next-card" x-show="homeProject()">
-                <span class="next-label">Continue your work</span>
-                <a class="next-title" :href="'#/projects?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
-                <p x-text="lastObjective() || 'Give the next agent a summary of where you stopped.'"></p>
-                <button class="btn btn-secondary btn-sm" type="button" :disabled="homeHandoffBusy" @click="resumeHomeProject()" x-text="homeHandoffBusy ? 'Preparing…' : 'Copy handoff'"></button>
-              </section>
-              <section class="next-card">
-                <span class="next-label">Doctor</span>
-                <a class="next-title" href="#/doctor" x-text="doctorHeadline()"></a>
-                <p x-text="doctorTop || 'Finds what keeps going wrong, and how to fix it.'"></p>
-                <a class="btn btn-secondary btn-sm" href="#/doctor" x-text="doctorCount > 0 ? 'See the fixes' : 'Open Doctor'"></a>
-              </section>
-              <section class="next-card">
-                <span class="next-label">Compare models</span>
-                <a class="next-title" href="#/experiments">Find the best model for your work</a>
-                <p>Give several models the same tasks and watch them race: who passes, at what cost and how fast.</p>
-                <a class="btn btn-secondary btn-sm" href="#/experiments?tab=runs&play=1">▶ Watch a race</a>
-              </section>
-              <button class="icon-btn next-hide" type="button" @click="setNextCards(false)" aria-label="Hide these suggestions" title="Hide these suggestions"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
+            <div class="home-top" x-show="nextCardsOn && overview" x-cloak>
+              <p class="home-tagline">See what your coding agents cost, find the best model for your work, and hand work to the next agent.</p>
+              <div class="home-top-grid" :class="{ single: isFirstRun() }">
+                <section class="home-hero" aria-label="Model test">
+                  <template x-if="!homeRace">
+                    <div class="state state-sm">Loading your model tests…</div>
+                  </template>
+                  <template x-if="homeRace">
+                    <div class="home-hero-body">
+                      <div class="home-hero-head">
+                        <span class="next-label" x-text="homeRaceLabel()"></span>
+                        <span class="race-clock mono" x-show="racePlaying" x-text="raceClockLabel()"></span>
+                      </div>
+                      <h2 class="home-hero-title" x-text="racePlaying ? 'Same tasks, ' + homeRace.run.models.length + ' models. Who passes the tests?' : runVerdict(homeRace).headline"></h2>
+                      <p class="home-hero-lead" x-text="racePlaying ? raceCaption() : runVerdict(homeRace).lead"></p>
+                      <div class="home-lanes">
+                        <template x-for="lane in raceLanes(homeRace).slice(0, 5)" :key="lane.model">
+                          <div class="race-lane" :class="{ winner: !racePlaying && lane.model === runVerdict(homeRace).pick }">
+                            <span class="race-model mono" :title="lane.model" x-text="shortModel(lane.model)"></span>
+                            <span class="race-cells" aria-hidden="true">
+                              <template x-for="cell in lane.cells" :key="cell.key">
+                                <i :class="'race-' + cell.state" :title="cell.title"></i>
+                              </template>
+                            </span>
+                            <span class="race-score" x-text="lane.passed + ' passed'"></span>
+                            <span class="race-cost" x-text="lane.cost ? fmtSmallUsd(lane.cost) : ''"></span>
+                          </div>
+                        </template>
+                      </div>
+                      <div class="form-actions">
+                        <button class="btn btn-primary btn-sm" type="button" @click="racePlaying ? stopRace() : playRace()" x-text="racePlaying ? 'Skip to the result' : '▶ Replay the race'"></button>
+                        <a class="btn btn-secondary btn-sm" href="#/experiments">Test your own models</a>
+                        <a class="link-btn" :href="homeRace.example ? '#/experiments?tab=runs' : '#/experiments?tab=runs&arena_run=' + homeRace.run.id">Full result</a>
+                      </div>
+                    </div>
+                  </template>
+                </section>
+                <div class="home-side" x-show="!isFirstRun()">
+                  <section class="next-card" x-show="homeProject()">
+                    <span class="next-label">Hand over your work</span>
+                    <a class="next-title" :href="'#/projects?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
+                    <p x-text="pluralize(homeProject()?.sessions || 0, 'session') + ' · last active ' + (formatRelativeShort(homeProject()?.last_active) || 'unknown')"></p>
+                    <button class="btn btn-secondary btn-sm" type="button" :disabled="homeHandoffBusy" @click="resumeHomeProject()" x-text="homeHandoffBusy ? 'Preparing…' : 'Copy handoff'"></button>
+                  </section>
+                  <section class="next-card">
+                    <span class="next-label">Doctor</span>
+                    <a class="next-title" href="#/doctor" x-text="doctorHeadline()"></a>
+                    <p x-text="doctorTop || 'Finds what keeps going wrong, and how to fix it.'"></p>
+                    <a class="btn btn-secondary btn-sm" href="#/doctor" x-text="doctorCount > 0 ? 'See the fixes' : 'Open Doctor'"></a>
+                  </section>
+                </div>
+              </div>
+              <button class="icon-btn next-hide" type="button" @click="setNextCards(false)" aria-label="Hide this part" title="Hide this part"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
             </div>
 
             <template x-if="overview && !isFirstRun()">

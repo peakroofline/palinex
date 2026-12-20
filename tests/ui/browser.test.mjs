@@ -173,7 +173,12 @@ test("the leaderboard opens on a benchmark that it can rank", async () => {
 
 test("Home leads to the next steps", async () => {
   await open("#/home");
-  await until(`${visible(".next-card")}.length === 3`);
+  await until(`${visible(".next-card")}.length === 2 && ${visible(".home-lanes .race-lane")}.length === 5`);
+  await run(`${visible("button")}.find((b) => b.innerText.trim() === "Skip to the result")?.click()`);
+  await until(`${visible(".home-hero-title")}[0].innerText.includes("did best")`);
+  await click("▶ Replay the race");
+  await until(`${visible(".home-hero .race-clock")}.length === 1`);
+  await click("Skip to the result");
   await until(`${visible(".nav-count")}.length === 1`);
   await click("See the fixes");
   await until(`location.hash === "#/doctor" && ${visible(".doctor-card")}.length > 0`);
