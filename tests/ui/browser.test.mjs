@@ -209,6 +209,18 @@ test("Compare models opens ready to run, with an example result", async () => {
   await until(`${visible(".drawer-title")}.length > 0`);
 });
 
+test("the period comparison is in Trends, not on Home", async () => {
+  await open("#/home?range=30d");
+  await until(`${visible(".usage-figure")}.length`);
+  assert.equal(await run(`${visible(".comparison-panel, .analytics-toolbar select")}.length`), 0);
+  await open("#/activity?range=30d");
+  await until(`${visible(".trend-compare .comparison-item")}.length >= 6`);
+  await click("All");
+  await until(`${visible(".trend-compare .comparison-item")}.length === 0 && ${visible(".compare-period")}.length === 3`);
+  await click("7 days");
+  await until(`${visible(".trend-compare .comparison-item")}.length >= 6`);
+});
+
 test("every page opens without an error", async () => {
   for (const page of ["home", "projects", "sessions", "activity", "insights", "experiments", "doctor", "settings"]) {
     await open(`#/${page}`);

@@ -552,6 +552,15 @@ function familyLabel(family) {
   return FAMILY_LABELS[family] || FAMILY_LABELS.other;
 }
 
+const HARNESS_NAMES = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  opencode: "OpenCode",
+  vibe: "Vibe",
+  "gemini-cli": "Gemini CLI",
+};
+
 // How long a replay of a run takes on screen.
 const RACE_SECONDS = 9;
 
@@ -587,13 +596,14 @@ function palinexApp() {
   let handoffCopiedTimer = null;
   let toastTimer = null;
   let raceTimer = null;
+  let trendCompareReq = 0;
   let hashHandler = null;
   let nowTimer = null;
 
   let initialTheme = "dark";
   let initialCollapsed = false;
   let initialDateRange = { kind: "all", from: "", to: "" };
-  let initialCompareMode = "none";
+  let initialCompareMode = "previous";
   let initialNextCards = true;
   let initialLocalExec = false;
   try {
@@ -662,6 +672,12 @@ function palinexApp() {
     // Long lists that the user opened, by name.
     openLists: {},
     homeRace: null,
+    harnesses: [],
+    harnessesLoading: false,
+    harnessesLoaded: false,
+    modelsTouched: false,
+    trendComparison: null,
+    trendComparisonNote: "",
     doctorCount: null,
     doctorTop: "",
     doctorShowAll: false,
@@ -945,7 +961,7 @@ function palinexApp() {
     runMode: "models",
     runPick: "python",
     runPresets: {
-      python: { title: "Quick Python tests", note: "5 small tasks, often done in under a minute", tasks: 5 },
+      python: { title: "Quick Python tests", note: "5 small tasks, done in a minute or two", tasks: 5 },
       hard: { title: "Hard Python tests", note: "6 demanding tasks that separate models. Takes minutes", tasks: 6 },
     },
     racePlaying: false,
@@ -1352,15 +1368,16 @@ function palinexApp() {
       return !(this.status.sources || []).some((s) => Number(s.sessions) > 0);
     },
 
-    // Home shows your largest comparison, because it says the most. The demo and
-    // a new installation show the recorded one.
+    // Home shows your largest comparison of coding agents, or else of plain
+    // models. The demo and a new installation show the recorded one.
     async loadHomeRace() {
       try {
         if (!this.isDemoMode()) {
           await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
           const best = this.arenaFinishedRuns()
             .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
-            .sort((a, b) => b.completed_requests - a.completed_requests || b.id - a.id)[0];
+            .map((r) => ({ ...r, agents: r.models.filter((m) => this.harnessOf(m)).length > 1 }))
+            .sort((a, b) => Number(b.agents) - Number(a.agents) || b.completed_requests - a.completed_requests || b.id - a.id)[0];
           if (best && best.id !== this.homeRace?.run?.id) {
             this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
           }
@@ -1749,7 +1766,7 @@ function palinexApp() {
     },
 
     needsLocalExec() {
-      if (this.runPick in this.runPresets) return true;
+      if (this.runPick in this.runPresets || this.usesHarness()) return true;
       if (this.benchDetail) return this.benchmarkHasExecutableTasks();
       return Boolean((this.benchmarks || []).find((b) => b.id === this.runPick)?.has_executable_tasks);
     },
@@ -1761,8 +1778,72 @@ function palinexApp() {
       } catch {}
     },
 
+    // "claude-code:claude-opus-5-5" is a model inside a coding agent.
+    harnessOf(model) {
+      const id = /^(claude-code|codex|antigravity|opencode|vibe|gemini-cli):/.exec(String(model || ""))?.[1];
+      return id ? { id, name: HARNESS_NAMES[id] } : null;
+    },
+
+    usesHarness() {
+      return this.selectedArenaModels().some((m) => this.harnessOf(m));
+    },
+
+    bareModel(model) {
+      const text = String(model || "");
+      return (this.harnessOf(text) ? text.slice(text.indexOf(":") + 1) : text).split("/").pop();
+    },
+
     shortModel(model) {
-      return String(model || "").split("/").pop();
+      const harness = this.harnessOf(model);
+      if (!harness) return this.bareModel(model);
+      const name = this.bareModel(model);
+      return harness.name + " " + (harness.id === "claude-code" ? name.replace(/^claude-/, "") : name);
+    },
+
+    async loadHarnesses() {
+      if (this.harnessesLoading || this.harnessesLoaded) return;
+      this.harnessesLoading = true;
+      try {
+        this.harnesses = await fetchJson("/api/arena/harnesses");
+        this.harnessesLoaded = true;
+      } catch {
+        this.harnesses = [];
+      } finally {
+        this.harnessesLoading = false;
+      }
+      // Start with the model you use most in each agent, at most three.
+      const order = ["claude-code", "antigravity", "opencode", "codex", "vibe", "gemini-cli"];
+      const first = order
+        .map((id) => this.harnesses.find((h) => h.id === id)?.models[0]?.id)
+        .filter(Boolean)
+        .slice(0, 3);
+      if (first.length && !this.modelsTouched) {
+        const selected = {};
+        for (const id of first) selected[id] = true;
+        if (first.length === 1) for (const id of this.harnesses[0].models.slice(1, 3)) selected[id.id] = true;
+        this.arenaSelectedModels = selected;
+      }
+      await this.loadArenaModelsPool();
+    },
+
+    modelHint(model) {
+      const sessions = this.harnesses.flatMap((h) => h.models).find((m) => m.id === model)?.sessions;
+      if (sessions) return pluralize(sessions, "session") + " in 90 days";
+      return this.harnessOf(model) ? "" : this.arenaModelLabel(model);
+    },
+
+    // Agents first: that is how models are used. Plain API models come after.
+    modelGroups() {
+      const query = this.arenaCustomModel.trim();
+      const pool = this.filteredModelPool();
+      const groups = this.harnesses.map((h) => ({ id: h.id, name: h.name, hint: "", all: pool.filter((m) => this.harnessOf(m)?.id === h.id) }));
+      groups.push({ id: "api", name: "Models without an agent", hint: "One answer from the API, no tools", all: pool.filter((m) => !this.harnessOf(m)) });
+      return groups
+        .filter((g) => g.all.length)
+        .map((g) => {
+          const models = query ? g.all.slice(0, 40) : g.all.filter((m, i) => i < 5 || this.arenaSelectedModels[m]);
+          return { ...g, models, more: g.all.length - models.length };
+        });
     },
 
     filteredModelPool() {
@@ -1801,9 +1882,10 @@ function palinexApp() {
     runSummary() {
       if (!this.arenaProviders) return "";
       if (this.runBlockedByScan()) return "Palinex is reading your history. You can run a test when it is done.";
-      if (!this.arenaAnyProviderConfigured()) return "Connect a provider in step 2 first.";
+      if (this.harnessesLoading && !this.arenaAnyProviderConfigured()) return "Looking for coding agents…";
+      if (!this.arenaAnyProviderConfigured()) return "Choose an agent or connect a provider in step 2 first.";
       const models = this.selectedArenaModels().length;
-      if (!models) return "Choose at least one model.";
+      if (!models) return "Choose at least one agent or model.";
       const tasks = this.runPresets[this.runPick]?.tasks || Number(this.benchmarks.find((b) => b.id === this.runPick)?.task_count || 0);
       const attempts = Math.max(1, Number(this.arenaAttempts) || 1);
       const requests = tasks * models * attempts * (this.runMode === "context" ? 2 : 1);
@@ -2018,6 +2100,7 @@ function palinexApp() {
           const boxes = {
             top: [m.x - half, m.y - 27, m.x + half, m.y - 10],
             bottom: [m.x - half, m.y + 10, m.x + half, m.y + 27],
+            lower: [m.x - half, m.y + 27, m.x + half, m.y + 44],
             right: [m.x + 10, m.y - 8, m.x + 12 + 2 * half, m.y + 8],
             left: [m.x - 12 - 2 * half, m.y - 8, m.x - 10, m.y + 8],
           };
@@ -2070,7 +2153,7 @@ function palinexApp() {
                   note: m.passed + " of " + m.runs + " passed · " + this.fmtSmallUsd(m.cost) + " · " + (m.seconds === null ? "—" : m.seconds.toFixed(1) + " s"),
                   value: [m.cost, (100 * m.passed) / m.runs],
                   itemStyle: { color: m.model === pick ? cssVar("--success") : muted, borderColor: cssVar("--background"), borderWidth: 2 },
-                  label: { position: m.side, color: m.model === pick ? text : muted, fontWeight: m.model === pick ? 600 : 400, textBorderColor: "transparent", textBorderWidth: 0 },
+                  label: { position: m.side === "lower" ? "bottom" : m.side, distance: m.side === "lower" ? 23 : 6, color: m.model === pick ? text : muted, fontWeight: m.model === pick ? 600 : 400, textBorderColor: "transparent", textBorderWidth: 0 },
                 })),
                 label: { show: true, formatter: "{b}", fontSize: 11.5, distance: 6, textBorderWidth: 0 },
                 emphasis: { scale: 1.4 },
@@ -2123,7 +2206,15 @@ function palinexApp() {
     runVerdict(detail = this.shownRun()) {
       const none = { headline: "", detail: "", note: "", pick: "", lead: "" };
       if (!detail || ["queued", "running"].includes(detail.run?.status)) return none;
-      const rows = this.arenaModelSummary(detail).filter((m) => m.runs > 0);
+      const all = this.arenaModelSummary(detail).filter((m) => m.runs > 0);
+      // A model that never answered is not a bad model. Say why, and compare the others.
+      const silent = all.filter((m) => m.errors === m.runs);
+      const rows = silent.length < all.length ? all.filter((m) => !silent.includes(m)) : all;
+      const reasons = silent.map((m) => {
+        const error = (detail.results || []).find((r) => r.model === m.model && r.error_message)?.error_message || "";
+        const reason = /finish_reason=length/.test(error) ? "Every answer was cut off." : error.replace(/^[\w ]+: (?=[A-Z])/, "");
+        return this.shortModel(m.model) + " gave no answer" + (reason ? ": " + reason : ".");
+      });
       if (!rows.length) return { ...none, headline: "This run has no answers." };
       if (rows.every((m) => m.errors === m.runs)) {
         const error = (detail.results || []).find((r) => r.error_message)?.error_message || "";
@@ -2132,11 +2223,12 @@ function palinexApp() {
       const name = (m) => this.shortModel(m.model);
       const score = (m) => m.passed + " of " + m.runs;
       const rate = (m) => m.passed / m.runs;
-      const uneven = new Set(rows.map((m) => m.runs)).size > 1 || rows.length < (detail.run.models || []).length;
+      const uneven = new Set(rows.map((m) => m.runs)).size > 1 || all.length < (detail.run.models || []).length;
       const attempts = Number(detail.run.attempts_per_task) || 1;
-      const notes = [];
+      const notes = rows === all ? [] : [...reasons];
       if (detail.run.status === "failed") notes.push("This test broke off because of an error. Run it again.");
       else if (uneven || detail.run.status === "budget_exhausted") notes.push("The test stopped early, so the models did not all do the same tasks.");
+      if (rows.some((m) => this.harnessOf(m.model))) notes.push("The cost of an agent is the list price of the API. With a subscription you do not pay it.");
       if (rows[0].runs < 30) notes.push("Small test: " + pluralize((detail.tasks || []).length, "task") + ", " + pluralize(attempts, "attempt") + " each. A gap of one or two answers can be chance.");
       const note = notes.join(" ");
       if (rows.length === 1) {
@@ -2152,7 +2244,7 @@ function palinexApp() {
       if (leaders.length === 1) {
         headline = name(pick) + " did best: " + score(pick) + " passed" + (cheapest ? ", at the lowest cost." : ".");
       } else {
-        const who = leaders.length === rows.length ? "All models scored the same" : leaders.map(name).join(" and ") + " share the top score";
+        const who = leaders.length === rows.length ? "All models scored the same" : (leaders.length > 2 ? leaders.length + " of " + rows.length : leaders.map(name).join(" and ")) + " share the top score";
         headline = who + " (" + score(pick) + "). " + name(pick) + (priced ? " cost the least" : " was the fastest") + (leaders.length === rows.length || !priced ? "." : " of them.");
       }
       const times = (a, b) => (a / b >= 10 ? Math.round(a / b) : (a / b).toFixed(1));
@@ -2362,7 +2454,56 @@ function palinexApp() {
     },
 
     currentOverviewKey() {
-      return dateRangeParamsFromState(this.dateRange).toString() + "|" + (this.compareMode || "none");
+      return dateRangeParamsFromState(this.dateRange).toString();
+    },
+
+    setCompareMode() {
+      try {
+        localStorage.setItem("palinex-compare", this.compareMode);
+      } catch {}
+      this.loadTrendComparison();
+    },
+
+    // Trends: this period next to an earlier one.
+    async loadTrendComparison() {
+      const token = ++trendCompareReq;
+      this.trendComparisonNote = "";
+      if (this.compareMode === "none" || this.dateRangeResolved().kind === "all") {
+        this.trendComparison = null;
+        return;
+      }
+      const params = dateRangeParamsFromState(this.dateRange);
+      params.set("compare", this.compareMode);
+      try {
+        const data = await this.cachedApiJson("/api/overview", params);
+        if (token !== trendCompareReq) return;
+        this.trendComparison = data.comparison || null;
+        if (!this.trendComparison) this.trendComparisonNote = "There is no earlier period to compare with.";
+      } catch (err) {
+        if (token !== trendCompareReq) return;
+        this.trendComparison = null;
+        this.trendComparisonNote = "Could not load the comparison: " + err.message;
+      }
+    },
+
+    trendValue(value, unit) {
+      return Math.abs(Number(value)) >= 1e6 ? this.fmtCompact(value) : this.fmtMetricValue(value, unit);
+    },
+
+    comparisonDirection(change) {
+      const diff = Number(change.current) - Number(change.previous);
+      return diff > 0 ? "up" : diff < 0 ? "down" : "same";
+    },
+
+    // "▲ 34%", or words when a percentage says nothing.
+    comparisonChange(change) {
+      const now = Number(change.current);
+      const before = Number(change.previous);
+      if (now === before) return "no change";
+      if (!before) return "new";
+      const percent = Math.abs((now - before) / before) * 100;
+      const sign = now > before ? "▲ " : "▼ ";
+      return percent >= 1000 ? sign + (now / before).toFixed(0) + " times" : sign + percent.toFixed(percent < 10 ? 1 : 0) + "%";
     },
 
     async loadOverview() {
@@ -2371,10 +2512,6 @@ function palinexApp() {
       this.overviewLoading = true;
       this.overviewError = "";
       const params = dateRangeParamsFromState(this.dateRange);
-      if (this.compareMode && this.compareMode !== "none") params.set("compare", this.compareMode);
-      try {
-        localStorage.setItem("palinex-compare", this.compareMode || "none");
-      } catch {}
       try {
         const data = await this.cachedApiJson("/api/overview", params);
         if (token !== overviewReq) return;
@@ -2401,9 +2538,7 @@ function palinexApp() {
     // this state, so navigating back with a different range must reload it,
     // not redraw old numbers under the new label.
     currentOverviewParams() {
-      const params = dateRangeParamsFromState(this.dateRange);
-      if (this.compareMode && this.compareMode !== "none") params.set("compare", this.compareMode);
-      return params;
+      return dateRangeParamsFromState(this.dateRange);
     },
 
     dateRangeResolved() {
@@ -2496,7 +2631,7 @@ function palinexApp() {
     },
 
     comparisonRangeLabel() {
-      const c = this.overview?.comparison;
+      const c = this.trendComparison;
       if (!c) return "";
       return `Baseline: ${c.from || "…"} → ${c.to || "…"} (UTC)`;
     },
@@ -2526,12 +2661,10 @@ function palinexApp() {
         resolved.kind === "all"
           ? "All time"
           : `${this.dateRangeLabel()} (${resolved.from || "…"} to ${resolved.to || "…"})`;
-      const compare = this.compareMode && this.compareMode !== "none" ? " · comparison enabled" : "";
       const scope =
         "Scope: " +
         period +
-        " · sessions, tool calls, corrections and errors = sessions started in period · tokens/cost = recorded usage in period · models, projects and tools = period" +
-        compare;
+        " · sessions, tool calls, corrections and errors = sessions started in period · tokens/cost = recorded usage in period · models, projects and tools = period";
       return this.overviewLoading && this.overview ? scope + " · updating…" : scope;
     },
 
@@ -3555,6 +3688,7 @@ function palinexApp() {
           if (benchParam && /^\d+$/.test(benchParam)) this.benchSelectedId = Number(benchParam);
           await Promise.all([this.loadBenchmarks(), this.loadArenaProviders()]);
           this.syncRunPick();
+          this.loadHarnesses();
           const tasks = [this.loadArenaRuns(), this.loadAbRuns(), this.loadArenaModelsPool(), this.loadAbArtifacts(), this.loadExampleRun()];
           if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
           const arenaRunParam = params.get("arena_run");
@@ -3984,8 +4118,7 @@ function palinexApp() {
         resolved.kind === "all"
           ? "All time"
           : `${this.dateRangeLabel()} (${resolved.from || "…"} → ${resolved.to || "…"} UTC)`;
-      const compare = this.compareMode && this.compareMode !== "none" ? " · comparison enabled" : "";
-      return "Scope: " + period + compare;
+      return "Scope: " + period;
     },
 
     homeDetailBillableTokens() {
@@ -5725,6 +5858,7 @@ function palinexApp() {
     },
 
     async loadEvolution() {
+      this.loadTrendComparison();
       const token = ++evolutionReq;
       this.evolutionLoading = true;
       this.evolutionError = "";
@@ -7798,6 +7932,7 @@ function palinexApp() {
     isValidArenaModelSlug(model) {
       const raw = String(model || "").trim();
       if (raw === "auto") return this.arenaFireworksConfigured();
+      if (this.harnessOf(raw)) return /^[\w-]+:[\w./:@#[\]-]+$/.test(raw);
       if (!raw || this.isBlockedArenaModelToken(raw)) return false;
       if (this.isRunnableFireworksModel(raw)) return true;
       return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(raw);
@@ -7824,7 +7959,7 @@ function palinexApp() {
     },
 
     arenaAnyProviderConfigured() {
-      return this.arenaOpenRouterConfigured() || this.arenaFireworksConfigured();
+      return this.harnesses.length > 0 || this.arenaOpenRouterConfigured() || this.arenaFireworksConfigured();
     },
 
     arenaListedModels() {
@@ -7912,6 +8047,7 @@ function palinexApp() {
 
     arenaModelProvider(model) {
       const raw = String(model || "").trim();
+      if (this.harnessOf(raw)) return "harness";
       const lower = raw.toLowerCase();
       const curated = this.arenaCuratedOpenRouterModels().find(
         (m) => String(m.id || "").toLowerCase() === lower
@@ -7923,7 +8059,7 @@ function palinexApp() {
     },
 
     arenaModelProviderLabel(model) {
-      return this.arenaModelProvider(model) === "openrouter" ? "OpenRouter" : "Fireworks";
+      return this.harnessOf(model)?.name || (this.arenaModelProvider(model) === "openrouter" ? "OpenRouter" : "Fireworks");
     },
 
     arenaOpenRouterModels() {
@@ -7944,7 +8080,7 @@ function palinexApp() {
       if (!this.arenaProviders && !this.arenaProvidersLoading) {
         await this.loadArenaProviders();
       }
-      const pool = new Set();
+      const pool = new Set(this.harnesses.flatMap((h) => h.models.map((m) => m.id)));
       const fireworks = this.arenaListedModels().filter((m) => m.provider === "fireworks");
       for (const m of [...fireworks, ...this.arenaCuratedOpenRouterModels()]) {
         const raw = String(m?.id || "").trim();
@@ -7991,12 +8127,14 @@ function palinexApp() {
       }
       this.arenaStartError = "";
       this.arenaAddedModels = Array.from(new Set([...(this.arenaAddedModels || []), ...ids]));
+      this.modelsTouched = true;
       for (const id of ids) this.arenaSelectedModels[id] = true;
       this.arenaCustomModel = "";
       this.loadArenaModelsPool();
     },
 
     toggleArenaModel(model) {
+      this.modelsTouched = true;
       this.arenaSelectedModels = { ...this.arenaSelectedModels, [model]: !this.arenaSelectedModels[model] };
     },
 

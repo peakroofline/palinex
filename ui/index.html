@@ -275,15 +275,6 @@
           <span class="date-dates" x-text="dateRangeDatesLabel()"></span>
         </div>
         <div class="analytics-toolbar-right">
-          <label class="inline-field" x-show="view === 'home' && dateRangeResolved().kind !== 'all'">
-            <span>Compare</span>
-            <select class="select-input select-compact" x-model="compareMode" @change="loadOverview()">
-              <option value="none">None</option>
-              <option value="previous">Previous period</option>
-              <option value="previous_month">Previous month</option>
-              <option value="previous_year">Previous year</option>
-            </select>
-          </label>
         </div>
       </div>
 
@@ -479,25 +470,6 @@
                       </template>
                     </div>
                     <div class="scope-note" x-show="hourlyNote()" x-text="hourlyNote()"></div>
-                  </div>
-                </section>
-
-                <section class="comparison-panel" x-show="overview.comparison">
-                  <div class="comparison-header">
-                    <span class="comparison-title">Compared with <span x-text="overview.comparison?.label"></span></span>
-                    <span class="comparison-range" x-text="comparisonRangeLabel()"></span>
-                  </div>
-                  <div class="comparison-grid">
-                    <template x-for="change in (overview.comparison?.changes || [])" :key="change.key">
-                      <div class="comparison-item">
-                        <div class="comparison-label" x-text="change.label"></div>
-                        <div class="comparison-values">
-                          <span class="comparison-current" x-text="fmtMetricValue(change.current, change.unit)"></span>
-                          <span class="comparison-vs">vs <span x-text="fmtMetricValue(change.previous, change.unit)"></span></span>
-                          <span class="comparison-delta" :class="{ muted: change.relative_change_percent === null }" x-text="fmtMetricDelta(change)"></span>
-                        </div>
-                      </div>
-                    </template>
                   </div>
                 </section>
 
@@ -1583,6 +1555,32 @@
                 <button class="btn btn-secondary btn-sm" type="button" @click="loadEvolution()">Retry</button>
               </div>
             </template>
+            <section class="comparison-panel trend-compare" aria-label="Compare with an earlier period">
+              <div class="comparison-header">
+                <label class="inline-field">
+                  <span class="comparison-title">Compare with</span>
+                  <select class="select-input" x-model="compareMode" @change="setCompareMode()" aria-label="Period to compare with">
+                    <option value="previous">The period before</option>
+                    <option value="previous_month">One month earlier</option>
+                    <option value="previous_year">One year earlier</option>
+                    <option value="none">Nothing</option>
+                  </select>
+                </label>
+                <span class="comparison-range" x-show="trendComparison" x-text="comparisonRangeLabel()"></span>
+              </div>
+              <p class="scope-note" x-show="dateRangeResolved().kind === 'all' && compareMode !== 'none'">All time has nothing before it. Choose a period: <template x-for="k in ['7d', '30d', '90d']" :key="k"><button class="link-btn compare-period" type="button" @click="setDateRange(k)" x-text="{ '7d': '7 days', '30d': '30 days', '90d': '90 days' }[k]"></button></template></p>
+              <p class="scope-note" x-show="trendComparisonNote" x-text="trendComparisonNote"></p>
+              <div class="comparison-grid" x-show="trendComparison">
+                <template x-for="change in (trendComparison?.changes || [])" :key="change.key">
+                  <div class="comparison-item">
+                    <div class="comparison-label" x-text="change.label"></div>
+                    <div class="comparison-current" x-text="trendValue(change.current, change.unit)"></div>
+                    <div class="comparison-delta" :class="comparisonDirection(change)" x-text="comparisonChange(change)"></div>
+                    <div class="comparison-vs">before: <span x-text="trendValue(change.previous, change.unit)"></span></div>
+                  </div>
+                </template>
+              </div>
+            </section>
             <template x-if="evolutionLoading && !evolution">
               <div class="state">Loading historical activity…</div>
             </template>
@@ -3147,9 +3145,11 @@
                 <section class="run-step" aria-label="Step 2: models">
                   <span class="run-step-num" aria-hidden="true">2</span>
                   <div class="run-step-main">
-                    <div class="run-step-head"><h2 class="section-title">Choose models</h2><span class="scope-note" x-show="arenaAnyProviderConfigured()">Two or more make a comparison.</span></div>
-                    <div class="connect-card" x-show="arenaProviders && !arenaAnyProviderConfigured()" x-cloak>
-                      <p><strong>Connect a model provider to run your own test.</strong> Paste a Fireworks API key. It stays on this computer, in the Palinex config file.</p>
+                    <div class="run-step-head"><h2 class="section-title">Choose agents and models</h2></div>
+                    <p class="scope-note" x-show="harnessesLoading">Looking for coding agents on this computer…</p>
+                    <p class="scope-note" x-show="harnesses.length > 0" x-text="'Found ' + harnesses.map((h) => h.name).join(', ') + '. They run as you use them, with your own login.'"></p>
+                    <div class="connect-card" x-show="arenaProviders && !harnessesLoading && !arenaAnyProviderConfigured()" x-cloak>
+                      <p><strong>No coding agent was found.</strong> Install one, such as Claude Code or OpenCode, or paste a Fireworks API key to test models directly. It stays on this computer, in the Palinex config file.</p>
                       <form class="inline-add-row" @submit.prevent="saveFireworksSettings()">
                         <input class="input mono" type="password" autocomplete="off" spellcheck="false" x-model="fireworksApiKey" placeholder="fw_…" aria-label="Fireworks API key" />
                         <button class="btn btn-primary btn-sm" type="submit" :disabled="fireworksBusy || !fireworksApiKey.trim()" x-text="fireworksBusy ? 'Checking…' : 'Connect'"></button>
@@ -3161,23 +3161,29 @@
                       <template x-for="model in selectedArenaModels()" :key="'chip-' + model">
                         <span class="model-chip" :title="model">
                           <span class="mono" x-text="shortModel(model)"></span>
-                          <small x-show="model === 'auto'">Nexus router</small>
+                          <small x-show="!harnessOf(model)" x-text="model === 'auto' ? 'Nexus router, API' : 'API'"></small>
                           <button type="button" @click="toggleArenaModel(model)" :aria-label="'Remove ' + shortModel(model)"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
                         </span>
                       </template>
-                      <button class="btn btn-secondary btn-sm" type="button" :aria-expanded="modelPickerOpen ? 'true' : 'false'" @click="toggleModelPicker()" x-text="modelPickerOpen ? 'Done' : '+ Add model'"></button>
+                      <button class="btn btn-secondary btn-sm" type="button" :aria-expanded="modelPickerOpen ? 'true' : 'false'" @click="toggleModelPicker()" x-text="modelPickerOpen ? 'Done' : '+ Add agent or model'"></button>
                     </div>
                     <div class="model-picker" x-show="modelPickerOpen && arenaAnyProviderConfigured()" x-cloak>
                       <input class="input" id="model-picker-search" type="search" x-model="arenaCustomModel" placeholder="Search, or paste a model id" aria-label="Search models" @keydown.enter.prevent="addArenaCustomModel()" @keydown.escape="modelPickerOpen = false" />
                       <div class="model-check-list">
-                        <template x-for="model in filteredModelPool()" :key="'pool-' + model">
-                          <label class="semantic-check arena-model-option" :title="model">
-                            <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
-                            <span class="mono" x-text="shortModel(model)"></span>
-                            <span class="arena-model-label" x-text="arenaModelLabel(model) || arenaModelProviderLabel(model)"></span>
-                          </label>
+                        <template x-for="group in modelGroups()" :key="group.id">
+                          <div class="model-group">
+                            <div class="model-group-head"><strong x-text="group.name"></strong><span class="scope-note" x-text="group.hint"></span></div>
+                            <template x-for="model in group.models" :key="'pool-' + model">
+                              <label class="semantic-check arena-model-option" :title="model">
+                                <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
+                                <span class="mono" x-text="bareModel(model)"></span>
+                                <span class="arena-model-label" x-text="modelHint(model)"></span>
+                              </label>
+                            </template>
+                            <span class="scope-note" x-show="group.more > 0" x-text="group.more + ' more. Type to find them.'"></span>
+                          </div>
                         </template>
-                        <div class="scope-note" x-show="filteredModelPool().length === 0">No listed model matches. Press Enter to add this exact id: <code>accounts/fireworks/models/…</code> for Fireworks or <code>provider/model</code> for OpenRouter.</div>
+                        <div class="scope-note" x-show="filteredModelPool().length === 0">Nothing matches. Press Enter to add this exact id: <code>claude-code:model</code> or <code>codex:model</code> for an agent, <code>accounts/fireworks/models/…</code> for Fireworks, or <code>provider/model</code> for OpenRouter.</div>
                       </div>
                     </div>
                   </div>
@@ -5788,10 +5794,12 @@
 
   <div class="confirm-backdrop" x-show="execConfirmOpen" x-cloak @click.self="execConfirmOpen = false" @keydown.escape.window="execConfirmOpen = false">
     <div class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="exec-title" aria-describedby="exec-desc">
-      <h2 class="confirm-title" id="exec-title">Run model-written code on this computer?</h2>
-      <p class="confirm-text" id="exec-desc">To check the answers, Palinex runs the code that the models write against unit tests.</p>
+      <h2 class="confirm-title" id="exec-title" x-text="usesHarness() ? 'Let coding agents work on this computer?' : 'Run model-written code on this computer?'"></h2>
+      <p class="confirm-text" id="exec-desc" x-text="usesHarness() ? 'Palinex starts your coding agents without asking about each step. Then it runs their code against unit tests.' : 'To check the answers, Palinex runs the code that the models write against unit tests.'"></p>
       <ul class="confirm-list">
-        <li>It runs in a temporary folder, with a time limit and a reduced set of environment variables.</li>
+        <li x-show="usesHarness()">Each agent starts in a temporary folder. It can write files and run the test program there, but your other files are not locked away from it.</li>
+        <li x-show="usesHarness()">Agents use your own login. A test counts toward your subscription limits or your API bill.</li>
+        <li>Tests run in a temporary folder, with a time limit and a reduced set of environment variables.</li>
         <li>It is <strong>not</strong> a security sandbox. The code has the same rights as you.</li>
         <li>Palinex remembers your choice. You can change it in Advanced settings.</li>
       </ul>

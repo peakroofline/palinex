@@ -7943,3 +7943,56 @@ button.home-detail-row:hover {
     display: none;
   }
 }
+
+/* ===== Agents in the model picker, and periods in Trends ===== */
+
+.run-step-main > p {
+  margin: 0;
+}
+
+.run-result .race-lane {
+  grid-template-columns: minmax(110px, 220px) minmax(0, 1fr) 66px 52px 92px;
+}
+
+.home-lanes .race-lane {
+  grid-template-columns: minmax(90px, 210px) minmax(0, 1fr) 66px 52px;
+}
+
+.trend-compare .comparison-current {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.model-group + .model-group {
+  margin-top: var(--space-3);
+}
+
+.model-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0 4px;
+  font-size: 12.5px;
+}
+
+.model-picker .model-check-list {
+  max-height: 340px;
+}
+
+.trend-compare {
+  margin: 0 0 var(--space-5);
+}
+
+.trend-compare .comparison-delta {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.trend-compare .comparison-vs {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.compare-period {
+  margin-right: 10px;
+}

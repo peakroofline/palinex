@@ -178,6 +178,54 @@ test("a replay shows each answer at its recorded time", () => {
   assert.equal(ui.raceLanes()[0].place, 2);
 });
 
+test("an agent that cannot start does not spoil the comparison", () => {
+  const ui = app(null);
+  const row = (model, status, cost, error) => ({ model, status, cost_usd: cost, latency_ms: 1000, error_message: error });
+  const verdict = ui.runVerdict({
+    run: { models: ["claude-code:claude-opus-5-5", "vibe:small", "codex:gpt"], status: "partially_completed", attempts_per_task: 1 },
+    tasks: [{ id: 1 }],
+    results: [row("claude-code:claude-opus-5-5", "passed", 0.5), row("vibe:small", "passed", 0.01), row("codex:gpt", "error", 0, "Codex: Your API key has reached its spend limit.")],
+  });
+  assert.equal(verdict.headline, "All models scored the same (1 of 1). Vibe small cost the least.");
+  assert.match(verdict.note, /Codex gpt gave no answer: Your API key has reached its spend limit\./);
+});
+
+test("agents come first in the picker, and need permission", async () => {
+  const ui = app(null);
+  ui.arenaProviders = { fireworks_configured: true, curated_models: [{ id: "auto", provider: "fireworks" }] };
+  ui.harnesses = [{ id: "opencode", name: "OpenCode", models: [{ id: "opencode:x/y/glm", sessions: 3 }] }];
+  await ui.loadArenaModelsPool();
+  assert.deepEqual(Array.from(ui.modelGroups(), (g) => g.name), ["OpenCode", "Models without an agent"]);
+  assert.equal(ui.shortModel("opencode:x/y/glm"), "OpenCode glm");
+  assert.equal(ui.shortModel("claude-code:claude-opus-5-5"), "Claude Code opus-5-5");
+  assert.equal(ui.modelHint("opencode:x/y/glm"), "3 sessions in 90 days");
+  assert.equal(ui.isValidArenaModelSlug("codex:gpt-6"), true);
+  assert.equal(ui.isValidArenaModelSlug("codex:gpt 6; rm"), false);
+  ui.runPick = 5;
+  ui.arenaSelectedModels = { auto: true };
+  assert.equal(ui.needsLocalExec(), false);
+  ui.arenaSelectedModels = { "opencode:x/y/glm": true };
+  assert.equal(ui.needsLocalExec(), true);
+});
+
+test("Trends compares a period with an earlier one", async () => {
+  const ui = app(null);
+  const asked = [];
+  ui.cachedApiJson = async (path, params) => {
+    asked.push(params.toString());
+    return { comparison: { changes: [{ key: "s", current: 30, previous: 20 }] } };
+  };
+  await ui.loadTrendComparison();
+  assert.equal(ui.trendComparison, null); // All time has nothing before it.
+  ui.dateRange = { kind: "30d", from: "", to: "" };
+  await ui.loadTrendComparison();
+  assert.match(asked[0], /compare=previous/);
+  assert.equal(ui.comparisonChange(ui.trendComparison.changes[0]), "▲ 50%");
+  assert.equal(ui.comparisonChange({ current: 5, previous: 0 }), "new");
+  assert.equal(ui.comparisonChange({ current: 90, previous: 100 }), "▼ 10%");
+  assert.doesNotMatch(ui.currentOverviewParams().toString(), /compare/);
+});
+
 test("the recorded example matches the published results", () => {
   const ui = app(null);
   const published = JSON.parse(fs.readFileSync(new URL("../../examples/hard-python/results.json", import.meta.url), "utf8"));
