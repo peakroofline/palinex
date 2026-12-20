@@ -136,13 +136,13 @@ Everything needed to inspect and verify the result without spending API credits 
 - **Home** — Your largest model test as a race, a handoff for your latest project, and the problems that Doctor found. Below them, cost and tokens for the last 24 hours, 7, 30 or 90 days, a year, or all time. Charts show bars or lines, grouped by agent or by model.
 - **Projects** — One search box for projects, sessions, and known fixes. Each project has its last objective, verified commands, central files and blockers, a handoff generator (`compact` / `standard` / `detailed`), **Project Memory** that you confirm or reject, a Context Optimizer, and its sessions.
 - **Sessions** — The transcript of every session, with filters and optional `raven-1` trajectory auditing.
-- **Compare models** — Give the same tasks to several models and see who passes, at what cost and how fast. Watch the answers arrive as a race, or replay a recorded one without a key. A quick and a hard set of Python tests are ready to run.
+- **Compare models** — Give the same tasks to your coding agents, or to plain API models, and see who passes, at what cost and how fast. Watch the answers arrive as a race, or replay a recorded one without a key. A quick and a hard set of Python tests are ready to run.
   - **Run a test** also measures whether a context file, such as AGENTS.md, helps.
   - **Results** ranks models on the same tasks and lists past runs.
   - **Task sets** come from a description, a session, your usage, a file or a commit.
   - **Commit replay** (replay environments) rebuilds a past commit and checks that its tests fail before the fix and pass after it.
 - **Doctor** — What keeps going wrong in your history, how to fix it, and how to check the fix. Patterns and opportunities are here too.
-- **Trends** — Usage over time, kinds of work, and how agents and models compare.
+- **Trends** — Usage over time, a comparison with an earlier period, kinds of work, and how agents and models compare.
 - **Settings** — Fireworks and OpenRouter keys, agents to include, and projects to remove or restore.
 
 ---
@@ -238,6 +238,20 @@ On six hard tasks the picture changes, and the strongest model is no longer the 
 
 `qwen4-max` came within one answer of the best model for 6.6 times less money. The 90 results, the tasks and the limits are in [`examples/hard-python/`](examples/hard-python/).
 
+### Inside coding agents
+
+People use a model inside an agent, not as a plain API. Palinex can give the same tasks to the agents on your computer: Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe and Gemini CLI. They use your own login.
+
+| Agent and model | Passed | Cost | Typical time |
+| --- | ---: | ---: | ---: |
+| Claude Code, `claude-sonnet-5-5` | **12 / 12** | $1.20 | **39 s** |
+| Antigravity, `gemini-4-hydrogen-high` | **12 / 12** | $3.67 | 134 s |
+| Mistral Vibe, `mistral-5-0-flash` | **12 / 12** | $0.70 | 446 s |
+| Claude Code, `claude-opus-5-5` | 11 / 12 | $2.21 | 53 s |
+| OpenCode, `glm-5p3-flash` | 11 / 12 | **$0.17** | 96 s |
+
+The six hard tasks, 2 attempts each. The 60 results and the limits are in [`examples/agents/`](examples/agents/). Codex and Gemini CLI could not take part, because the accounts on this PC did not allow it.
+
 ### Features that call Fireworks
 
 They are optional. Add a Fireworks key in **Settings**, or set `FIREWORKS_API_KEY` and `FIREWORKS_MODEL`:
@@ -258,6 +272,7 @@ All core local features work **100% offline with zero API keys**: discovery, ind
 | Execution Mode | Where Code Runs | Default | Safety Boundary |
 | --- | --- | --- | --- |
 | **Structured Verifiers** (`exact_match`, `json_schema`, `json_compare`, `numeric_tolerance`, `text_transform`, `regex_match`) | Pure Rust in-process | Enabled | Zero generated-code execution |
+| **Coding agents** (Compare models) | Host, as your own user | **Disabled** (explicit opt-in `allow_local_exec`) | Starts in a temporary folder, 15-minute limit; **not** an OS security sandbox, and the agent works without asking about each step |
 | **Local Python Executable** (`python_exec`) | Host (`python -I -B -m unittest`) | **Disabled** (explicit opt-in `allow_local_exec`) | Temp dir, stripped env, timeout + process-tree kill; **not** an OS security sandbox |
 | **Git Worktree Replay** (`git_patch_test`) | Temporary local Git worktree | **Disabled** (explicit opt-in) | Isolated worktree + scope check; runs project `verify_cmd` locally |
 | **Docker Execution** | Ephemeral Docker container (`--network=none` by default) | Optional (when Docker configured) | Container boundary |
