@@ -1269,7 +1269,11 @@ pub struct WorkFilters {
     pub models: Vec<WorkFilterOption>,
 }
 
-fn work_filter_options(conn: &Connection, column: &str, limit: i64) -> Result<Vec<WorkFilterOption>> {
+fn work_filter_options(
+    conn: &Connection,
+    column: &str,
+    limit: i64,
+) -> Result<Vec<WorkFilterOption>> {
     let sql = format!(
         "SELECT COALESCE(NULLIF({column}, ''), 'unknown') AS name, COUNT(*) AS sessions
          FROM sessions GROUP BY 1 ORDER BY sessions DESC, name ASC LIMIT ?1"
@@ -1349,7 +1353,12 @@ pub fn search_work_sessions(
     let mut index: HashMap<String, usize> = HashMap::new();
 
     if query.is_empty() {
-        if source.is_none() && model.is_none() && project_id.is_none() && from_day.is_none() && to_day.is_none() {
+        if source.is_none()
+            && model.is_none()
+            && project_id.is_none()
+            && from_day.is_none()
+            && to_day.is_none()
+        {
             return Ok(out);
         }
         let sql = format!(
@@ -1359,7 +1368,8 @@ pub fn search_work_sessions(
              WHERE {base}
              ORDER BY COALESCE(s.started_at, '') DESC, s.id ASC LIMIT ?6"
         );
-        let values: Vec<&dyn ToSql> = vec![&source, &model, &project_id, &from_day, &to_day, &limit];
+        let values: Vec<&dyn ToSql> =
+            vec![&source, &model, &project_id, &from_day, &to_day, &limit];
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(&values[..])?;
         while let Some(r) = rows.next()? {
@@ -1886,37 +1896,129 @@ mod tests {
         .unwrap();
 
         // Words match in any order, and a session appears once.
-        let hits = search_work_sessions(&conn, "harness benchmark", None, None, None, None, None, 20).unwrap();
+        let hits =
+            search_work_sessions(&conn, "harness benchmark", None, None, None, None, None, 20)
+                .unwrap();
         assert_eq!(hits.len(), 3);
         let first = hits.iter().find(|h| h.session_id == "s1").unwrap();
         assert_eq!(first.matches, 2);
         assert_eq!(first.project_name.as_deref(), Some("parser"));
         assert!(first.snippet.to_lowercase().contains("benchmark"));
-        assert_eq!(hits.iter().find(|h| h.session_id == "s2").unwrap().matches, 1);
-        assert_eq!(hits.iter().find(|h| h.session_id == "s3").unwrap().matches, 0);
+        assert_eq!(
+            hits.iter().find(|h| h.session_id == "s2").unwrap().matches,
+            1
+        );
+        assert_eq!(
+            hits.iter().find(|h| h.session_id == "s3").unwrap().matches,
+            0
+        );
 
         // Title matches appear when no message has both words.
-        let title = search_work_sessions(&conn, "benchmark notes", None, None, None, None, None, 20).unwrap();
+        let title =
+            search_work_sessions(&conn, "benchmark notes", None, None, None, None, None, 20)
+                .unwrap();
         assert_eq!(title.len(), 1);
         assert_eq!(title[0].session_id, "s3");
         assert_eq!(title[0].matches, 0);
 
         // Filters: agent, model, project, dates.
-        assert_eq!(search_work_sessions(&conn, "benchmark harness", Some("opencode"), None, None, None, None, 20).unwrap().len(), 1);
-        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, Some("gemini-4"), None, None, None, 20).unwrap().len(), 1);
-        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, None, Some(1), None, None, 20).unwrap().len(), 1);
-        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, None, None, Some("2026-12-02"), None, 20).unwrap().len(), 2);
-        assert_eq!(search_work_sessions(&conn, "benchmark harness", None, None, None, None, Some("2026-12-01"), 20).unwrap().len(), 1);
+        assert_eq!(
+            search_work_sessions(
+                &conn,
+                "benchmark harness",
+                Some("opencode"),
+                None,
+                None,
+                None,
+                None,
+                20
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            search_work_sessions(
+                &conn,
+                "benchmark harness",
+                None,
+                Some("gemini-4"),
+                None,
+                None,
+                None,
+                20
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            search_work_sessions(
+                &conn,
+                "benchmark harness",
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+                20
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            search_work_sessions(
+                &conn,
+                "benchmark harness",
+                None,
+                None,
+                None,
+                Some("2026-12-02"),
+                None,
+                20
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(
+            search_work_sessions(
+                &conn,
+                "benchmark harness",
+                None,
+                None,
+                None,
+                None,
+                Some("2026-12-01"),
+                20
+            )
+            .unwrap()
+            .len(),
+            1
+        );
         // An empty query with a filter lists sessions.
-        assert_eq!(search_work_sessions(&conn, "", Some("claude_code"), None, None, None, None, 20).unwrap().len(), 2);
+        assert_eq!(
+            search_work_sessions(&conn, "", Some("claude_code"), None, None, None, None, 20)
+                .unwrap()
+                .len(),
+            2
+        );
         // Punctuation-only queries return nothing instead of failing.
-        assert!(search_work_sessions(&conn, "\"", None, None, None, None, None, 20).unwrap().is_empty());
+        assert!(
+            search_work_sessions(&conn, "\"", None, None, None, None, None, 20)
+                .unwrap()
+                .is_empty()
+        );
 
         let projects = search_work_projects(&conn, "pars").unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "parser");
         let filters = work_filters(&conn).unwrap();
-        assert!(filters.sources.iter().any(|s| s.name == "claude_code" && s.sessions == 2));
+        assert!(filters
+            .sources
+            .iter()
+            .any(|s| s.name == "claude_code" && s.sessions == 2));
         assert!(filters.models.iter().any(|m| m.name == "claude-opus-5-5"));
     }
 }

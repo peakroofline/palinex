@@ -587,34 +587,35 @@ async fn api_work_search(
     match run_concurrent_rw(
         state.db.clone(),
         move |conn| -> anyhow::Result<serde_json::Value> {
-        let sessions = analytics::search_work_sessions(
-            conn,
-            &query,
-            q.agent.as_deref(),
-            q.model.as_deref(),
-            q.project,
-            q.from.as_deref(),
-            q.to.as_deref(),
-            limit,
-        )?;
-        let projects = if query.is_empty() {
-            Vec::new()
-        } else {
-            analytics::search_work_projects(conn, &query)?
-        };
-        let fixes = if query.is_empty() {
-            Vec::new()
-        } else {
-            run_recall(conn, q.project, &query, 5)
-                .map(|r| r.items)
-                .unwrap_or_default()
-        };
-        Ok(serde_json::json!({
-            "sessions": sessions,
-            "projects": projects,
-            "fixes": fixes,
-        }))
-    })
+            let sessions = analytics::search_work_sessions(
+                conn,
+                &query,
+                q.agent.as_deref(),
+                q.model.as_deref(),
+                q.project,
+                q.from.as_deref(),
+                q.to.as_deref(),
+                limit,
+            )?;
+            let projects = if query.is_empty() {
+                Vec::new()
+            } else {
+                analytics::search_work_projects(conn, &query)?
+            };
+            let fixes = if query.is_empty() {
+                Vec::new()
+            } else {
+                run_recall(conn, q.project, &query, 5)
+                    .map(|r| r.items)
+                    .unwrap_or_default()
+            };
+            Ok(serde_json::json!({
+                "sessions": sessions,
+                "projects": projects,
+                "fixes": fixes,
+            }))
+        },
+    )
     .await
     {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -623,7 +624,7 @@ async fn api_work_search(
 }
 
 async fn api_work_filters(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match run_read_only(state.db.clone(), |conn| analytics::work_filters(conn)).await {
+    match run_read_only(state.db.clone(), analytics::work_filters).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }

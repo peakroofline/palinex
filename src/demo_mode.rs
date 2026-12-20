@@ -2176,7 +2176,11 @@ fn seed_demo_trend_repos(
                 let hash = format!("{:07x}", (seed >> 24) & 0x0fff_ffff);
                 let days_ago = 1 + i * gap;
                 let at = crate::activity::parse_timestamp_secs(&ts_at(
-                    today, days_ago, 14, (i * 7) as u32, 0,
+                    today,
+                    days_ago,
+                    14,
+                    (i * 7) as u32,
+                    0,
                 ))
                 .unwrap_or(0);
                 (hash, at)

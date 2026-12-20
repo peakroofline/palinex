@@ -113,11 +113,7 @@ fn is_edit_tool(tool: &str) -> bool {
 
 /// The files that an edit call names.
 fn edited_files(content: &str) -> Vec<String> {
-    const PATCH: [&str; 3] = [
-        "*** Update File: ",
-        "*** Add File: ",
-        "*** Delete File: ",
-    ];
+    const PATCH: [&str; 3] = ["*** Update File: ", "*** Add File: ", "*** Delete File: "];
     let patched: Vec<String> = content
         .split(['\n'])
         .flat_map(|line| line.split("\\n"))
@@ -160,10 +156,7 @@ fn edited_files(content: &str) -> Vec<String> {
 
 /// What kind of file this is, from its path only.
 fn file_kind(path: &str) -> &'static str {
-    let path = path
-        .replace("\\\\", "/")
-        .replace('\\', "/")
-        .to_lowercase();
+    let path = path.replace("\\\\", "/").replace('\\', "/").to_lowercase();
     let path = path.trim_matches(|c: char| c == '"' || c == '/' || c.is_whitespace());
     let mut folders: Vec<&str> = path.split('/').collect();
     let name = folders.pop().unwrap_or(path);
@@ -293,7 +286,9 @@ fn session_facts(events: &[Event], main_model: &str) -> SessionFacts {
             if let Some(at) = event.at {
                 if is_edit_tool(tool) {
                     for file in edited_files(&event.content) {
-                        *edits.entry((at.div_euclid(DAY), file_kind(&file))).or_default() += 1;
+                        *edits
+                            .entry((at.div_euclid(DAY), file_kind(&file)))
+                            .or_default() += 1;
                     }
                 } else if event.content.contains("git") && event.content.contains("commit") {
                     facts.commit_commands.push((at, model.clone()));
@@ -437,7 +432,10 @@ fn refresh_sessions(conn: &Connection) -> Result<()> {
 /// The shared git folder of the repository that contains `root`, so that the
 /// worktrees of one repository are read once.
 fn git_folder(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.ancestors().map(|a| a.join(".git")).find(|p| p.exists())?;
+    let dot_git = root
+        .ancestors()
+        .map(|a| a.join(".git"))
+        .find(|p| p.exists())?;
     if dot_git.is_dir() {
         return std::fs::canonicalize(dot_git).ok();
     }
@@ -460,7 +458,12 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
     // Git does not accept the long-path form that Windows returns.
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
     let output = Command::new("git")
-        .args(["-c", "log.showSignature=false", "-c", "core.fsmonitor=false"])
+        .args([
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         .arg(format!("--git-dir={path}"))
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -850,7 +853,10 @@ mod tests {
     fn files_are_found_and_sorted_by_kind() {
         let files = |text: &str| edited_files(text);
         assert_eq!(files(r#"{"file_path":"C:\\a\\b.rs"}"#), ["C:\\a\\b.rs"]);
-        assert_eq!(files(r#"{"filePath": "x/y.md","content":"cut of"#), ["x/y.md"]);
+        assert_eq!(
+            files(r#"{"filePath": "x/y.md","content":"cut of"#),
+            ["x/y.md"]
+        );
         assert_eq!(
             files("*** Begin Patch\n*** Update File: a.py\n@@\n*** Add File: b.css"),
             ["a.py", "b.css"]
@@ -883,8 +889,14 @@ mod tests {
     #[test]
     fn parallel_agents_count_once() {
         let work = hours_at_work(vec![(3500, 3700), (3550, 3650), (7300, 7310)]);
-        assert_eq!(work.into_iter().collect::<Vec<_>>(), [(0, 100), (1, 100), (2, 10)]);
-        assert_eq!(spans([0, 60, 50, 400, 410].into_iter()), [(0, 180), (400, 410)]);
+        assert_eq!(
+            work.into_iter().collect::<Vec<_>>(),
+            [(0, 100), (1, 100), (2, 10)]
+        );
+        assert_eq!(
+            spans([0, 60, 50, 400, 410].into_iter()),
+            [(0, 180), (400, 410)]
+        );
     }
 
     #[test]
@@ -968,7 +980,10 @@ mod tests {
         )
         .unwrap();
         refresh(&conn, false).unwrap();
-        assert_eq!(facts(&conn).unwrap()["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            facts(&conn).unwrap()["requests"].as_array().unwrap().len(),
+            1
+        );
 
         // No change: the stored stamp lets the next call skip the event scan.
         let stamp: String = conn
@@ -980,7 +995,10 @@ mod tests {
             .unwrap();
         assert_eq!(stamp, source_stamp(&conn).unwrap());
         refresh(&conn, false).unwrap();
-        assert_eq!(facts(&conn).unwrap()["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            facts(&conn).unwrap()["requests"].as_array().unwrap().len(),
+            1
+        );
 
         conn.execute_batch(
             "UPDATE sessions SET message_count = 4 WHERE id = 's';
@@ -991,7 +1009,10 @@ mod tests {
         .unwrap();
         assert_ne!(stamp, source_stamp(&conn).unwrap());
         refresh(&conn, false).unwrap();
-        assert_eq!(facts(&conn).unwrap()["requests"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            facts(&conn).unwrap()["requests"].as_array().unwrap().len(),
+            2
+        );
 
         drop(conn);
         drop(db);
