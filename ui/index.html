@@ -150,25 +150,30 @@
       </div>
 
       <nav class="sidebar-nav" aria-label="Primary">
-        <a class="nav-item" href="#/home" :class="{ active: view === 'home' }" :aria-current="view === 'home' ? 'page' : null" @click="closeMobileSidebar()">
+        <a class="nav-item" href="#/home" :class="{ active: navSection() === 'home' }" :aria-current="navSection() === 'home' ? 'page' : null" title="Home" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-overview"></use></svg>
           <span class="sidebar-label">Home</span>
         </a>
-        <a class="nav-item" href="#/projects" :class="{ active: view === 'projects' }" :aria-current="view === 'projects' ? 'page' : null" @click="closeMobileSidebar()">
+        <a class="nav-item" href="#/projects" :class="{ active: navSection() === 'projects' }" :aria-current="navSection() === 'projects' ? 'page' : null" title="Projects" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-projects"></use></svg>
           <span class="sidebar-label">Projects</span>
         </a>
-        <a class="nav-item" href="#/activity" :class="{ active: view === 'activity' }" :aria-current="view === 'activity' ? 'page' : null" @click="closeMobileSidebar()">
-          <svg class="icon"><use href="#i-evolution"></use></svg>
-          <span class="sidebar-label">Activity</span>
+        <a class="nav-item" href="#/sessions" :class="{ active: navSection() === 'sessions' }" :aria-current="navSection() === 'sessions' ? 'page' : null" title="Sessions" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-sessions"></use></svg>
+          <span class="sidebar-label">Sessions</span>
         </a>
-        <a class="nav-item" href="#/experiments" :class="{ active: view === 'experiments' }" :aria-current="view === 'experiments' ? 'page' : null" @click="closeMobileSidebar()">
+        <a class="nav-item" href="#/experiments" :class="{ active: navSection() === 'compare' }" :aria-current="navSection() === 'compare' ? 'page' : null" title="Compare models" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-benchmarks"></use></svg>
-          <span class="sidebar-label">Experiments</span>
+          <span class="sidebar-label">Compare models</span>
         </a>
-        <a class="nav-item" href="#/doctor" :class="{ active: view === 'doctor' }" :aria-current="view === 'doctor' ? 'page' : null" @click="closeMobileSidebar()">
+        <a class="nav-item" href="#/doctor" :class="{ active: navSection() === 'doctor' }" :aria-current="navSection() === 'doctor' ? 'page' : null" title="Doctor" @click="closeMobileSidebar()">
           <svg class="icon"><use href="#i-doctor"></use></svg>
           <span class="sidebar-label">Doctor</span>
+          <span class="nav-count" x-show="doctorCount > 0" x-cloak :title="doctorHeadline()" x-text="doctorCount > 9 ? '9+' : doctorCount"></span>
+        </a>
+        <a class="nav-item" href="#/activity" :class="{ active: navSection() === 'trends' }" :aria-current="navSection() === 'trends' ? 'page' : null" title="Trends" @click="closeMobileSidebar()">
+          <svg class="icon"><use href="#i-evolution"></use></svg>
+          <span class="sidebar-label">Trends</span>
         </a>
       </nav>
 
@@ -241,6 +246,7 @@
               <h1 class="page-title" x-text="pageTitle()"></h1>
             </template>
           </div>
+          <span class="page-question" x-show="pageQuestion()" x-text="pageQuestion()"></span>
         </div>
         <div class="topbar-right">
           <span class="scan-status" x-show="scanning" role="status">Scanning local data…</span>
@@ -249,7 +255,7 @@
             <span>Indexing in background…</span>
           </span>
           <span class="indexed-time" x-show="status && !scanning && !backgroundScanning()" x-text="lastIndexedLabel()"></span>
-          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : null" aria-label="Rescan local data">
+          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode() || arenaIsRunning()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : arenaIsRunning() ? 'Wait until the test is done' : null" aria-label="Rescan local data">
             <svg class="icon"><use href="#i-refresh"></use></svg>
             <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
           </button>
@@ -281,7 +287,7 @@
         </div>
       </div>
 
-      <div class="workspace-tabs" x-show="view === 'activity' || view === 'experiments' || (view === 'projects' && selectedProjectId)" x-cloak>
+      <div class="workspace-tabs" x-show="['trends', 'doctor', 'compare'].includes(navSection()) || (view === 'projects' && selectedProjectId)" x-cloak>
         <div class="project-header-bar" x-show="view === 'projects' && selectedProjectId">
             <div class="project-header-row">
               <div class="project-header-main">
@@ -322,32 +328,26 @@
             </div>
         </div>
 
-        <div class="workspace-tabs-row" x-show="view === 'activity'">
-          <div class="category-tabs" role="tablist" aria-label="Activity sections">
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'timeline' }" :aria-selected="activityTab === 'timeline' ? 'true' : 'false'" @click="setActivityTab('timeline')">Timeline</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'workload' }" :aria-selected="activityTab === 'workload' ? 'true' : 'false'" @click="setActivityTab('workload')">Workload</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'sessions' }" :aria-selected="activityTab === 'sessions' ? 'true' : 'false'" @click="setActivityTab('sessions')">Sessions</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'attribution' }" :aria-selected="activityTab === 'attribution' ? 'true' : 'false'" @click="setActivityTab('attribution')">Attribution</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'insights' }" :aria-selected="activityTab === 'insights' ? 'true' : 'false'" @click="setActivityTab('insights')">Insights</button>
-          </div>
-          <div class="category-tabs workspace-tabs-right" role="tablist" aria-label="Insights sections" x-show="activityTab === 'insights'">
-            <button class="category-tab" type="button" role="tab" :class="{ active: insightsSection === 'insights' }" :aria-selected="insightsSection === 'insights' ? 'true' : 'false'" @click="setInsightsSection('insights')">Insights</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: insightsSection === 'opportunities' }" :aria-selected="insightsSection === 'opportunities' ? 'true' : 'false'" @click="setInsightsSection('opportunities')">Opportunities</button>
+        <div class="workspace-tabs-row" x-show="navSection() === 'trends'">
+          <div class="category-tabs" role="tablist" aria-label="Trends sections">
+            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'timeline' }" :aria-selected="activityTab === 'timeline' ? 'true' : 'false'" @click="setActivityTab('timeline')">Over time</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'workload' }" :aria-selected="activityTab === 'workload' ? 'true' : 'false'" @click="setActivityTab('workload')">Kinds of work</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: activityTab === 'attribution' }" :aria-selected="activityTab === 'attribution' ? 'true' : 'false'" @click="setActivityTab('attribution')">Agents and models</button>
           </div>
         </div>
-
-        <div class="workspace-tabs-row" x-show="view === 'experiments'">
-          <div class="category-tabs" role="tablist" aria-label="Experiments sections">
-            <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'benchmarks' }" :aria-selected="experimentsTab === 'benchmarks' ? 'true' : 'false'" @click="setExperimentsTab('benchmarks')">Benchmarks</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'runs' }" :aria-selected="experimentsTab === 'runs' ? 'true' : 'false'" @click="setExperimentsTab('runs')">Live Runs &amp; A/B</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'leaderboard' }" :aria-selected="experimentsTab === 'leaderboard' ? 'true' : 'false'" @click="setExperimentsTab('leaderboard')">Leaderboard</button>
-            <button class="category-tab" type="button" role="tab" :class="{ active: experimentsTab === 'environments' }" :aria-selected="experimentsTab === 'environments' ? 'true' : 'false'" @click="setExperimentsTab('environments')">Environments (Commit Replay)</button>
+        <div class="workspace-tabs-row" x-show="navSection() === 'doctor'">
+          <div class="category-tabs" role="tablist" aria-label="Doctor sections">
+            <button class="category-tab" type="button" role="tab" :class="{ active: view === 'doctor' }" :aria-selected="view === 'doctor' ? 'true' : 'false'" @click="navigate('#/doctor')">Fixes</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: view === 'activity' && insightsSection === 'insights' }" :aria-selected="view === 'activity' && insightsSection === 'insights' ? 'true' : 'false'" @click="setInsightsSection('insights')">Patterns</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: view === 'activity' && insightsSection === 'opportunities' }" :aria-selected="view === 'activity' && insightsSection === 'opportunities' ? 'true' : 'false'" @click="setInsightsSection('opportunities')">Opportunities</button>
           </div>
         </div>
-
-        <div class="workspace-tabs-row" x-show="view === 'settings'">
-          <div class="category-tabs" role="tablist" aria-label="Settings sections">
-            <button class="category-tab active" type="button" role="tab" aria-selected="true" @click="setSettingsTab('sources')">Sources &amp; Data Quality</button>
+        <div class="workspace-tabs-row" x-show="navSection() === 'compare'">
+          <div class="category-tabs" role="tablist" aria-label="Compare models sections">
+            <button class="category-tab" type="button" role="tab" :class="{ active: compareTab() === 'run' }" :aria-selected="compareTab() === 'run' ? 'true' : 'false'" @click="setExperimentsTab('runs')">Run a test</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: compareTab() === 'results' }" :aria-selected="compareTab() === 'results' ? 'true' : 'false'" @click="setExperimentsTab('leaderboard')">Results</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: compareTab() === 'sets' }" :aria-selected="compareTab() === 'sets' ? 'true' : 'false'" @click="setBenchTab('library')">Task sets</button>
+            <button class="category-tab" type="button" role="tab" :class="{ active: compareTab() === 'replay' }" :aria-selected="compareTab() === 'replay' ? 'true' : 'false'" @click="setExperimentsTab('environments')">Commit replay</button>
           </div>
         </div>
       </div>
@@ -366,7 +366,46 @@
               <div class="state">Loading usage…</div>
             </template>
 
-            <template x-if="overview">
+            <template x-if="isFirstRun()">
+              <div class="first-run">
+                <h2 class="section-title" x-text="scanning || backgroundScanning() ? 'Reading your agent history…' : 'No agent history found yet'"></h2>
+                <p x-text="scanning || backgroundScanning() ? 'The first scan can take several minutes. Results appear here when it is done.' : 'Palinex reads the logs that coding agents already keep on this computer. Scanning sends nothing to the internet.'"></p>
+                <ul class="first-run-sources">
+                  <template x-for="src in (status?.sources || [])" :key="'fr-' + src.name">
+                    <li :class="{ found: src.detected }"><span x-text="src.display_name || src.name"></span><small x-text="src.detected ? 'found' : 'not found'"></small></li>
+                  </template>
+                </ul>
+                <div class="form-actions">
+                  <button class="btn btn-primary" type="button" :disabled="scanning || backgroundScanning()" @click="rescan()" x-text="scanning || backgroundScanning() ? 'Scanning…' : 'Scan now'"></button>
+                  <a class="btn btn-secondary" href="#/experiments">See a model comparison</a>
+                </div>
+                <p class="scope-note">Want to look around first? Run <code>palinex --demo</code> for a workspace with made-up data.</p>
+              </div>
+            </template>
+
+            <div class="next-cards" x-show="nextCardsVisible()" x-cloak>
+              <section class="next-card" x-show="homeProject()">
+                <span class="next-label">Continue your work</span>
+                <a class="next-title" :href="'#/projects?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
+                <p x-text="lastObjective() || 'Give the next agent a summary of where you stopped.'"></p>
+                <button class="btn btn-secondary btn-sm" type="button" :disabled="homeHandoffBusy" @click="resumeHomeProject()" x-text="homeHandoffBusy ? 'Preparing…' : 'Copy handoff'"></button>
+              </section>
+              <section class="next-card">
+                <span class="next-label">Doctor</span>
+                <a class="next-title" href="#/doctor" x-text="doctorHeadline()"></a>
+                <p x-text="doctorTop || 'Finds what keeps going wrong, and how to fix it.'"></p>
+                <a class="btn btn-secondary btn-sm" href="#/doctor" x-text="doctorCount > 0 ? 'See the fixes' : 'Open Doctor'"></a>
+              </section>
+              <section class="next-card">
+                <span class="next-label">Compare models</span>
+                <a class="next-title" href="#/experiments">Find the best model for your work</a>
+                <p>Give several models the same tasks and watch them race: who passes, at what cost and how fast.</p>
+                <a class="btn btn-secondary btn-sm" href="#/experiments?tab=runs&play=1">▶ Watch a race</a>
+              </section>
+              <button class="icon-btn next-hide" type="button" @click="setNextCards(false)" aria-label="Hide these suggestions" title="Hide these suggestions"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
+            </div>
+
+            <template x-if="overview && !isFirstRun()">
               <div class="usage-page" :class="{ 'is-updating': overviewLoading }" :aria-busy="overviewLoading ? 'true' : 'false'">
                 <section class="usage-top">
                   <div class="usage-summary">
@@ -729,45 +768,9 @@
               </div>
             </template>
 
-            <!-- 1-click personal benchmark builder -->
-            <div class="personal-builder">
-              <div class="personal-builder-head">
-                <h3 class="subsection-title">Personal Benchmark Builder</h3>
-                <span class="scope-note">Deterministic templates with oracle and mutant checks. Weights follow your workload fingerprint when available.</span>
-              </div>
-              <div class="suite-pill-row" role="group" aria-label="Suite type">
-                <template x-for="s in workloadSuiteTypeOptions" :key="s.key">
-                  <button class="seg-btn" type="button" :class="{ active: personalSuiteType === s.key }" :aria-pressed="personalSuiteType === s.key ? 'true' : 'false'" @click="setPersonalSuiteType(s.key)" x-text="s.label"></button>
-                </template>
-              </div>
-              <div class="personal-controls">
-                <label class="stack-field">
-                  <span>Tasks</span>
-                  <select class="select-input" x-model.number="personalTaskCount" @change="setPersonalTaskCount($event.target.value)" aria-label="Task count">
-                    <option value="4">4</option>
-                    <option value="8">8</option>
-                    <option value="12">12</option>
-                    <option value="16">16</option>
-                  </select>
-                </label>
-                <label class="stack-field">
-                  <span>Seed (optional)</span>
-                  <input class="input" type="number" min="0" step="1" placeholder="deterministic if empty" x-model="personalSeed" aria-label="Seed" />
-                </label>
-                <label class="semantic-check">
-                  <input type="checkbox" x-model="personalUseFireworksParams" />
-                  <span>Use Fireworks parameter tuning</span>
-                </label>
-                <div class="form-actions">
-                  <button class="btn btn-primary btn-sm" type="button" :disabled="personalBusy" @click="generatePersonalSuite()" x-text="personalBusy ? 'Generating…' : 'Generate Verified Suite'"></button>
-                </div>
-              </div>
-              <template x-if="personalNotice">
-                <div class="state state-sm" role="status" x-text="personalNotice"></div>
-              </template>
-              <template x-if="personalError">
-                <div class="state state-error" role="alert" x-text="personalError"></div>
-              </template>
+            <div class="form-actions">
+              <button class="btn btn-secondary btn-sm" type="button" @click="setBenchTab('create', 'personal')">Make a task set from this work</button>
+              <span class="scope-note">Then compare models on it.</span>
             </div>
           </div>
         </section>
@@ -817,9 +820,9 @@
                           <span aria-hidden="true">·</span>
                           <span x-text="(homeIntel?.active_sources || []).slice(0, 2).join(', ') || 'no sources'"></span>
                         </div>
-                        <div class="decision-objective" x-show="homeIntel?.last_objective">
+                        <div class="decision-objective" x-show="lastObjective()">
                           <span class="metric-label">Last objective</span>
-                          <span x-text="homeIntel?.last_objective || ''"></span>
+                          <span x-text="lastObjective()"></span>
                         </div>
                         <div class="scope-note" x-show="!homeIntel?.last_objective">No last objective recorded for this project yet.</div>
                       </div>
@@ -1346,7 +1349,7 @@
                             <button class="btn btn-secondary btn-sm raven-eval-btn" type="button" :disabled="sessionRavenBusy" :title="isOpenRouterConfigured() ? 'Run raven-1 trajectory evaluation on a redacted trace' : 'Configure OpenRouter in Settings to evaluate with raven-1'" @click="onEvaluateTrajectoryClick()" x-text="ravenEvaluateButtonLabel()"></button>
                             <button class="link-btn raven-config-link" type="button" x-show="!isOpenRouterConfigured()" @click="navigate('#/settings')">Configure OpenRouter</button>
                             <button class="btn btn-secondary btn-sm" type="button" x-show="sessionProjectId()" @click="openOptimizerForProject(sessionProjectId(), 'agents_md')">Generate context</button>
-                            <button class="btn btn-secondary btn-sm" type="button" @click="openBenchmarkFromSession(selectedSession.session.id)">Build benchmark</button>
+                            <button class="btn btn-secondary btn-sm" type="button" @click="openBenchmarkFromSession(selectedSession.session.id)">Make a task</button>
                             <button class="btn btn-secondary btn-sm" type="button" x-show="sessionProjectId()" @click="openEnvironmentLab(sessionProjectId())">Inspect environment</button>
                           </div>
                         </div>
@@ -1560,14 +1563,11 @@
                   <option value="project">Project</option>
                 </select>
               </label>
-              <label class="inline-field">
-                <span>Display</span>
-                <select class="select-input select-compact" x-model="evolutionMode" @change="renderEvolutionChart()">
-                  <option value="total">Total</option>
-                  <option value="stacked">By group</option>
-                  <option value="percentage">Percentage share</option>
-                </select>
-              </label>
+              <div class="segmented" role="group" aria-label="Display">
+                <button class="seg-btn" type="button" :class="{ active: evolutionMode === 'total' }" :aria-pressed="evolutionMode === 'total' ? 'true' : 'false'" @click="evolutionMode = 'total'; renderEvolutionChart()">Total</button>
+                <button class="seg-btn" type="button" :class="{ active: evolutionMode === 'stacked' }" :aria-pressed="evolutionMode === 'stacked' ? 'true' : 'false'" @click="evolutionMode = 'stacked'; renderEvolutionChart()">By group</button>
+                <button class="seg-btn" type="button" :class="{ active: evolutionMode === 'percentage' }" :aria-pressed="evolutionMode === 'percentage' ? 'true' : 'false'" @click="evolutionMode = 'percentage'; renderEvolutionChart()">Share</button>
+              </div>
               <div class="segmented" role="group" aria-label="Chart style">
                 <button class="seg-btn" type="button" :class="{ active: chartStyle === 'bars' }" :aria-pressed="chartStyle === 'bars' ? 'true' : 'false'" @click="setChartStyle('bars')">Bars</button>
                 <button class="seg-btn" type="button" :class="{ active: chartStyle === 'lines' }" :aria-pressed="chartStyle === 'lines' ? 'true' : 'false'" @click="setChartStyle('lines')">Lines</button>
@@ -2010,7 +2010,7 @@
                 </label>
               </div>
             </div>
-            <div class="scope-note insights-scope">Filters constrain the underlying session population before calculation. Evidence is classified as Observed, Inferred or Verified. No automatic causal claims.</div>
+            <div class="scope-note insights-scope">Changes and outliers in your history. They show what happened, not why.</div>
 
             <template x-if="insightsError">
               <div class="state state-error" role="alert">
@@ -2042,7 +2042,7 @@
                   <div class="insight-actions">
                     <button class="btn btn-secondary btn-sm" type="button" @click="inspectInsight(finding)">Inspect evidence</button>
                     <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionProjectId(finding)" @click="openOptimizerForProject(insightActionProjectId(finding), 'agents_md')">Generate context</button>
-                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionSessionId(finding)" @click="openBenchmarkFromSession(insightActionSessionId(finding))">Build benchmark</button>
+                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionSessionId(finding)" @click="openBenchmarkFromSession(insightActionSessionId(finding))">Make a task</button>
                     <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionProjectId(finding)" @click="openEnvironmentLab(insightActionProjectId(finding))">Inspect environment</button>
                     <button class="link-btn" type="button" @click="toggleInsight(finding.id)" x-text="isInsightExpanded(finding.id) ? 'Hide details' : 'View details'"></button>
                   </div>
@@ -2144,7 +2144,7 @@
                   <p class="insight-summary" x-text="insightDetail.summary"></p>
                   <div class="workbench-actions" role="group" aria-label="Workbench actions for this insight">
                     <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionProjectId(insightDetail)" @click="openOptimizerForProject(insightActionProjectId(insightDetail), 'agents_md')">Generate context</button>
-                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionSessionId(insightDetail) || insightWorkbenchSessions().length" @click="openBenchmarkFromSession(insightActionSessionId(insightDetail) || insightWorkbenchSessions()[0])">Build benchmark</button>
+                    <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionSessionId(insightDetail) || insightWorkbenchSessions().length" @click="openBenchmarkFromSession(insightActionSessionId(insightDetail) || insightWorkbenchSessions()[0])">Make a task</button>
                     <button class="btn btn-secondary btn-sm" type="button" x-show="insightActionProjectId(insightDetail)" @click="openEnvironmentLab(insightActionProjectId(insightDetail))">Inspect environment</button>
                   </div>
                 </div>
@@ -2413,7 +2413,7 @@
                     <div class="scope-note" x-show="(opportunities?.scope_projects || 0) > 0" x-text="'Scope contains ' + pluralize(opportunities?.scope_projects || 0, 'project') + '. Repeated activity is a candidate, not an automatic waste finding.'"></div>
                     <div class="workbench-actions" role="group" aria-label="Workbench actions for this opportunity">
                       <button class="btn btn-secondary btn-sm" type="button" x-show="selectedOpportunity().project_id" @click="openOptimizerForProject(selectedOpportunity().project_id, 'agents_md')">Generate context</button>
-                      <button class="btn btn-secondary btn-sm" type="button" x-show="(selectedOpportunity().evidence || []).some(e => e.session_id)" @click="openBenchmarkFromSession((selectedOpportunity().evidence || []).find(e => e.session_id).session_id)">Build benchmark</button>
+                      <button class="btn btn-secondary btn-sm" type="button" x-show="(selectedOpportunity().evidence || []).some(e => e.session_id)" @click="openBenchmarkFromSession((selectedOpportunity().evidence || []).find(e => e.session_id).session_id)">Make a task</button>
                       <button class="btn btn-secondary btn-sm" type="button" x-show="selectedOpportunity().project_id" @click="openEnvironmentLab(selectedOpportunity().project_id)">Inspect environment</button>
                     </div>
                   </div>
@@ -2475,14 +2475,6 @@
             <div class="view-toolbar">
               <div class="toolbar-group">
                 <span class="scope-note" x-text="'Optimizer scoped to ' + (selectedProject()?.name || ('Project #' + selectedProjectId))"></span>
-                <label class="inline-field" x-show="optimizerTab !== 'history'">
-                  <span>Artifact</span>
-                  <select class="select-input" x-model="optimizerArtifactType" @change="setOptimizerArtifactType(optimizerArtifactType)" aria-label="Artifact type">
-                    <template x-for="a in optimizerArtifactOptions" :key="a.key">
-                      <option :value="a.key" x-text="a.label"></option>
-                    </template>
-                  </select>
-                </label>
               </div>
             </div>
             <div class="optimizer-artifact-links" role="group" aria-label="Optimizer artifacts">
@@ -2500,7 +2492,7 @@
               <div class="state state-sm" :class="optimizerNoticeError ? 'state-error' : ''" role="status" x-text="optimizerNotice"></div>
             </template>
             <template x-if="semanticStatus && !fireworksModelReady()">
-              <div class="state state-sm" role="status">Fireworks model is unconfigured (set FIREWORKS_MODEL alongside FIREWORKS_API_KEY for model-backed generation; deterministic local fallback remains available).</div>
+              <div class="state state-sm" role="status">Fireworks model is unconfigured (add a key in Settings for model-backed generation; deterministic local fallback remains available).</div>
             </template>
             <template x-if="projectsLoaded && projects.length === 0">
               <div class="state">No projects indexed yet. Optimizer needs a local project with indexed sessions.</div>
@@ -2766,198 +2758,16 @@
 
         <!-- Benchmarks / Live Arena -->
         <section class="view view-benchmarks" x-show="view === 'experiments' && (experimentsTab === 'benchmarks' || experimentsTab === 'runs')" x-cloak>
-          <div class="view-inner">
-            <div class="experiments-intro" x-show="experimentsTab === 'benchmarks'">
-              <h2 class="subsection-title">What is a benchmark?</h2>
-              <p>A benchmark is a set of small tasks with a way to check the answer. Palinex uses it to measure whether extra context helps a coding agent on real work.</p>
-              <p class="scope-note">Start in <strong>Library</strong> to open a benchmark and read its tasks. Use <strong>Create</strong> to build one from a description, a past session, or a replay environment. Nothing runs and nothing is charged until you start a run.</p>
+          <div class="view-inner" :class="{ 'run-split': experimentsTab === 'runs' && runMode === 'models' }">
+            <div class="view-toolbar" x-show="compareTab() === 'sets'">
+              <p class="scope-note" x-text="benchTab === 'create' ? 'Choose where the tasks come from.' : 'A task set is a list of small tasks with an automatic check. Open one to read it.'"></p>
+              <button class="btn btn-primary btn-sm" type="button" x-show="benchTab === 'library'" @click="setBenchTab('create')">New task set</button>
+              <button class="btn btn-secondary btn-sm" type="button" x-show="benchTab === 'create'" @click="setBenchTab('library')">Back to task sets</button>
             </div>
-            <div class="experiments-intro" x-show="experimentsTab === 'runs'">
-              <h2 class="subsection-title">What is a live run?</h2>
-              <p>A run sends a benchmark's tasks to a model and records the score, cost and time. An A/B run does the same tasks twice with two setups, so you can see which one does better.</p>
-              <p class="scope-note">Pick a benchmark, choose the model and settings, then start the run. Results appear here and in the Leaderboard. Runs can call paid model APIs.</p>
+            <div class="segmented" role="group" aria-label="Results view" x-show="compareTab() === 'results'">
+              <button class="seg-btn" type="button" aria-pressed="false" @click="setExperimentsTab('leaderboard')">Ranking</button>
+              <button class="seg-btn active" type="button" aria-pressed="true">Past runs</button>
             </div>
-            <div class="category-tabs" role="tablist" aria-label="Benchmark sections" x-show="experimentsTab === 'benchmarks'">
-              <template x-for="t in benchmarksStudioTabs()" :key="t.key">
-                <button class="category-tab" type="button" role="tab" :class="{ active: benchTab === t.key }" :aria-selected="benchTab === t.key ? 'true' : 'false'" @click="setBenchTab(t.key)" x-text="t.label"></button>
-              </template>
-            </div>
-
-            <details class="legacy-synthetic-details" x-show="experimentsTab === 'benchmarks'">
-              <summary class="legacy-synthetic-summary">Synthetic &amp; Legacy Builders (Optional — Real Commit Replay in Environments is recommended)</summary>
-              <div class="legacy-synthetic-body">
-                <div class="bench-generator-grid">
-              <section class="section bench-generator-card">
-                <div class="section-header">
-                  <h2 class="section-title">Executable Python Suite</h2>
-                  <span class="family-tag capability-badge capability-executable">capability_executable</span>
-                </div>
-                <div class="scope-note">Creates 5 executable Python capability tasks with verification. Separate from structured JSON suites.</div>
-                <div class="personal-controls">
-                  <label class="stack-field">
-                    <span>Suite name (optional)</span>
-                    <input class="input" type="text" x-model="pythonExecName" placeholder="Executable Python capability suite" aria-label="Executable Python suite name" />
-                  </label>
-                  <div class="form-actions">
-                    <button class="btn btn-primary btn-sm" type="button" :disabled="pythonExecBusy" @click="generatePythonExecSuite()" x-text="pythonExecBusy ? 'Generating…' : 'Generate Executable Python Suite (5 tasks)'"></button>
-                  </div>
-                </div>
-                <template x-if="pythonExecNotice">
-                  <div class="state state-sm" role="status" x-text="pythonExecNotice"></div>
-                </template>
-                <template x-if="pythonExecError">
-                  <div class="state state-error" role="alert" x-text="pythonExecError"></div>
-                </template>
-              </section>
-
-              <section class="section bench-generator-card">
-                <div class="personal-builder-head">
-                  <h2 class="section-title">Personalized Suite Builder</h2>
-                  <span class="family-tag capability-badge capability-structured">capability_structured</span>
-                </div>
-                <div class="scope-note">Deterministic templates with oracle and mutant checks. Weights follow your workload fingerprint when available.</div>
-                <div class="suite-pill-row" role="group" aria-label="Suite type">
-                  <template x-for="s in workloadSuiteTypeOptions" :key="'bench-suite-' + s.key">
-                    <button class="seg-btn" type="button" :class="{ active: personalSuiteType === s.key }" :aria-pressed="personalSuiteType === s.key ? 'true' : 'false'" @click="setPersonalSuiteType(s.key)" x-text="s.label"></button>
-                  </template>
-                </div>
-                <div class="personal-controls">
-                  <label class="stack-field">
-                    <span>Tasks</span>
-                    <select class="select-input" x-model.number="personalTaskCount" @change="setPersonalTaskCount($event.target.value)" aria-label="Benchmark task count">
-                      <option value="4">4</option>
-                      <option value="8">8</option>
-                      <option value="12">12</option>
-                      <option value="16">16</option>
-                    </select>
-                  </label>
-                  <label class="stack-field">
-                    <span>Seed (optional)</span>
-                    <input class="input" type="number" min="0" step="1" placeholder="deterministic if empty" x-model="personalSeed" aria-label="Benchmark seed" />
-                  </label>
-                  <label class="semantic-check">
-                    <input type="checkbox" x-model="personalUseFireworksParams" />
-                    <span>Use Fireworks parameter tuning</span>
-                  </label>
-                  <div class="form-actions">
-                    <button class="btn btn-secondary btn-sm" type="button" :disabled="personalBusy" @click="generatePersonalSuite()" x-text="personalBusy ? 'Generating…' : 'Generate Verified Suite'"></button>
-                  </div>
-                </div>
-              </section>
-                </div>
-                <section class="section advisor-panel" x-show="benchTab === 'library' && (benchAdvisor || benchAdvisorError || benchAdvisorLoading)">
-                  <div class="section-header">
-                    <h2 class="section-title">Cost &amp; AA Model Advisor</h2>
-                    <span class="scope-note" x-show="benchAdvisor" x-text="'Catalog ' + (benchAdvisor?.catalog_version || '') + ' · model catalog'"></span>
-                  </div>
-                  <div class="advisor-controls">
-                    <label class="inline-field">
-                      <span>Tasks</span>
-                      <select class="select-input select-compact" x-model.number="advisorTasks" @change="loadModelAdvisor()" aria-label="Advisor task count">
-                        <option :value="10">10</option>
-                        <option :value="25">25</option>
-                        <option :value="50">50</option>
-                        <option :value="100">100</option>
-                      </select>
-                    </label>
-                    <div class="segmented" role="group" aria-label="Advisor eval mode">
-                      <button class="seg-btn" type="button" :class="{ active: advisorEvalMode === 'patch' }" :aria-pressed="advisorEvalMode === 'patch' ? 'true' : 'false'" @click="setAdvisorEvalMode('patch')">Patch</button>
-                      <button class="seg-btn" type="button" :class="{ active: advisorEvalMode === 'agentic' }" :aria-pressed="advisorEvalMode === 'agentic' ? 'true' : 'false'" @click="setAdvisorEvalMode('agentic')">Agentic</button>
-                    </div>
-                    <label class="inline-field">
-                      <span>Objective</span>
-                      <select class="select-input select-compact" x-model="advisorObjective" @change="setAdvisorObjective(advisorObjective)" aria-label="Advisor objective">
-                        <option value="authoring">Authoring</option>
-                        <option value="triage">Triage</option>
-                        <option value="daily_driver">Daily driver</option>
-                      </select>
-                    </label>
-                    <button class="btn btn-secondary btn-sm" type="button" :disabled="advisorSyncBusy" @click="syncAaCatalog()" x-text="advisorSyncBusy ? 'Syncing.' : 'Sync AA API'"></button>
-                  </div>
-                  <template x-if="advisorSyncNotice">
-                    <div class="state state-sm" role="status" x-text="advisorSyncNotice"></div>
-                  </template>
-                  <template x-if="advisorSyncError">
-                    <div class="state state-error" role="alert" x-text="advisorSyncError"></div>
-                  </template>
-                  <template x-if="benchAdvisorError">
-                    <div class="state state-error" role="alert">
-                      <span x-text="benchAdvisorError"></span>
-                      <button class="btn btn-secondary btn-sm" type="button" @click="loadModelAdvisor()">Retry</button>
-                    </div>
-                  </template>
-                  <template x-if="benchAdvisorLoading && !benchAdvisor">
-                    <div class="state state-sm">Loading model advisor.</div>
-                  </template>
-                  <template x-if="benchAdvisor">
-                    <div>
-                      <div class="advisor-grid">
-                        <div class="advisor-card">
-                          <div class="accounting-label">Deterministic funnel (stages 0–2)</div>
-                          <div class="advisor-value">0 tokens · $0.00</div>
-                          <div class="scope-note" x-text="'Naive full-transcript reading: ' + fmtCompact(benchAdvisor.cost_estimate.naive_bruteforce_tokens) + ' tokens · ' + pluralize(benchAdvisor.corpus.sessions, 'session') + ' · ' + pluralize(benchAdvisor.corpus.events, 'event')"></div>
-                          <div class="scope-note" x-text="'Recommended funnel total: ' + fmtCompact(benchAdvisor.cost_estimate.total_recommended_tokens) + ' tokens · ' + fmtUsd(benchAdvisor.cost_estimate.total_recommended_cost_usd) + ' · ' + (benchAdvisor.cost_estimate.funnel_savings_ratio_vs_naive ? benchAdvisor.cost_estimate.funnel_savings_ratio_vs_naive.toFixed(1) + '× vs naive' : 'savings n/a')"></div>
-                        </div>
-                        <div class="advisor-card">
-                          <div class="accounting-label">Grounded authoring + audit</div>
-                          <div class="advisor-value" x-text="fmtUsd(benchAdvisor.cost_estimate.grounded_authoring_audit.estimated_cost_usd)"></div>
-                          <div class="scope-note" x-text="fmtCompact(benchAdvisor.cost_estimate.grounded_authoring_audit.input_tokens) + ' in / ' + fmtCompact(benchAdvisor.cost_estimate.grounded_authoring_audit.output_tokens) + ' out · ' + (benchAdvisor.cost_estimate.grounded_authoring_audit.model || 'n/a')"></div>
-                        </div>
-                        <div class="advisor-card">
-                          <div class="accounting-label" x-text="'Per-model evaluation (' + benchAdvisor.eval_mode + ')'"></div>
-                          <div class="advisor-value" x-text="fmtUsd(benchAdvisor.cost_estimate.per_model_eval.estimated_cost_usd)"></div>
-                          <div class="scope-note" x-text="fmtCompact(benchAdvisor.cost_estimate.per_model_eval.input_tokens) + ' in / ' + fmtCompact(benchAdvisor.cost_estimate.per_model_eval.output_tokens) + ' out for ' + pluralize(benchAdvisor.tasks, 'task')"></div>
-                        </div>
-                        <div class="advisor-card">
-                          <div class="accounting-label">Verified / candidate environments</div>
-                          <div class="advisor-value" x-text="fmtNum(benchAdvisor.corpus.verified_environments) + ' / ' + fmtNum(benchAdvisor.corpus.candidate_environments)"></div>
-                          <div class="scope-note" x-text="'AA authoring top: ' + ((benchAdvisor.authoring_recommendations || [])[0]?.display_name || 'n/a')"></div>
-                        </div>
-                      </div>
-                      <template x-if="advisorRows().length === 0">
-                        <div class="state state-sm">No recommendations match this objective and budget.</div>
-                      </template>
-                      <div class="table-scroll" x-show="advisorRows().length > 0">
-                        <table class="data-table compact">
-                          <thead>
-                            <tr>
-                              <th scope="col">Model</th>
-                              <th scope="col" x-text="advisorObjective === 'daily_driver' ? 'Role' : 'Family'"></th>
-                              <th scope="col" class="num">AA coding</th>
-                              <th scope="col" class="num">AA intelligence</th>
-                              <th scope="col" class="num">Blended $/M</th>
-                              <th scope="col" class="num">Est. corpus eval cost</th>
-                              <th scope="col">Fireworks</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            <template x-for="rec in advisorRows()" :key="rec.model_id + '|' + (rec.slot || '')">
-                              <tr>
-                                <td class="cell-main">
-                                  <span class="mono" x-text="rec.model_id"></span>
-                                  <div class="cell-sub" x-text="rec.display_name"></div>
-                                </td>
-                                <td x-text="rec.slot || rec.provider_family"></td>
-                                <td class="num" x-text="Number(rec.aa_coding_index).toFixed(1)"></td>
-                                <td class="num" x-text="Number(rec.aa_intelligence_index).toFixed(1)"></td>
-                                <td class="num" x-text="'$' + Number(rec.blended_cost_usd_per_m).toFixed(2)"></td>
-                                <td class="num" x-text="fmtUsd(rec.estimated_corpus_cost_usd)"></td>
-                                <td x-text="rec.fireworks_available ? 'available' : 'reference'"></td>
-                              </tr>
-                            </template>
-                          </tbody>
-                        </table>
-                      </div>
-                      <div class="advisor-recs-strip">
-                        <span class="advisor-rec-pill" x-show="(benchAdvisor.triage_recommendations || []).length > 0" x-text="'Triage: ' + benchAdvisor.triage_recommendations[0].model_id + ' ($' + Number(benchAdvisor.triage_recommendations[0].blended_cost_usd_per_m).toFixed(2) + '/M)'"></span>
-                        <span class="advisor-rec-pill" x-show="(benchAdvisor.cross_family_audit_pair || []).length >= 2" x-text="'Audit pair: ' + benchAdvisor.cross_family_audit_pair.map(r => r.model_id).join(' + ')"></span>
-                        <span class="advisor-rec-pill" x-show="benchAdvisor.daily_driver?.best_value" x-text="'Daily value: ' + benchAdvisor.daily_driver.best_value.model_id"></span>
-                      </div>
-                    </div>
-                  </template>
-                </section>
-              </div>
-            </details>
 
             <!-- Library -->
             <template x-if="experimentsTab === 'benchmarks' && benchTab === 'library'">
@@ -2972,19 +2782,19 @@
                   <div class="state">Loading benchmarks…</div>
                 </template>
                 <template x-if="!benchmarksLoading && !benchmarksError && benchmarks.length === 0">
-                  <div class="state">No benchmarks yet. Use the Create tab to build one from a description, a session, or an import.</div>
+                  <div class="state">No task sets yet. Choose New task set to make one, or run a test: the Python tests are added for you.</div>
                 </template>
                 <div class="segmented bench-filter-pills" role="group" aria-label="Benchmark library filter" x-show="benchmarks.length > 0">
                   <button class="seg-btn" type="button" :class="{ active: benchLibraryFilter === 'all' }" :aria-pressed="benchLibraryFilter === 'all' ? 'true' : 'false'" @click="setBenchLibraryFilter('all')">All</button>
-                  <button class="seg-btn" type="button" :class="{ active: benchLibraryFilter === 'executable' }" :aria-pressed="benchLibraryFilter === 'executable' ? 'true' : 'false'" @click="setBenchLibraryFilter('executable')">Executable (git_patch_test)</button>
-                  <button class="seg-btn" type="button" :class="{ active: benchLibraryFilter === 'synthetic' }" :aria-pressed="benchLibraryFilter === 'synthetic' ? 'true' : 'false'" @click="setBenchLibraryFilter('synthetic')">Synthetic</button>
+                  <button class="seg-btn" type="button" :class="{ active: benchLibraryFilter === 'executable' }" :aria-pressed="benchLibraryFilter === 'executable' ? 'true' : 'false'" @click="setBenchLibraryFilter('executable')">Runs real tests</button>
+                  <button class="seg-btn" type="button" :class="{ active: benchLibraryFilter === 'synthetic' }" :aria-pressed="benchLibraryFilter === 'synthetic' ? 'true' : 'false'" @click="setBenchLibraryFilter('synthetic')">General</button>
                 </div>
                 <div class="bench-layout" x-show="benchmarks.length > 0">
                   <div class="table-scroll bench-list-pane">
                     <table class="data-table compact">
                       <thead>
                         <tr>
-                          <th scope="col">Benchmark</th>
+                          <th scope="col">Task set</th>
                           <th scope="col" class="num">Tasks</th>
                         </tr>
                       </thead>
@@ -2993,9 +2803,9 @@
                           <tr class="clickable" :class="{ selected: benchSelectedId === b.id }" @click="selectBenchmark(b.id, 'library')">
                             <td class="cell-main">
                               <span x-text="headingText(b.name)"></span>
-                              <div class="cell-sub" x-text="cleanBenchmarkDescription(b.description)"></div>
+                              <div class="cell-sub clamp-2" x-text="cleanBenchmarkDescription(b.description)"></div>
                               <div class="cell-sub">
-                                <span class="family-tag" x-text="b.origin"></span>
+                                <span class="family-tag" x-text="originLabel(b.origin)"></span>
                                 <span class="family-tag capability-badge" :class="benchmarkCapabilityInfo(b).cls" x-text="benchmarkCapabilityInfo(b).label"></span>
                                 <span x-show="b.language" x-text="' ' + (b.language || '')"></span>
                               </div>
@@ -3008,7 +2818,7 @@
                   </div>
                   <div class="bench-detail-pane">
                     <template x-if="!benchSelectedId">
-                      <div class="empty-detail">Select a benchmark to inspect its tasks and validation status.</div>
+                      <div class="empty-detail">Choose a task set to read its tasks.</div>
                     </template>
                     <template x-if="benchDetailLoading">
                       <div class="state state-sm">Loading benchmark…</div>
@@ -3022,7 +2832,7 @@
                           <div class="detail-header-main">
                             <h2 class="detail-title" x-text="headingText(benchDetail.benchmark.name)"></h2>
                             <div class="detail-meta">
-                              <span class="family-tag" x-text="benchDetail.benchmark.origin"></span>
+                              <span class="family-tag" x-text="originLabel(benchDetail.benchmark.origin)"></span>
                               <span class="family-tag capability-badge" :class="benchmarkCapabilityInfo(benchDetail).cls" x-text="benchmarkCapabilityInfo(benchDetail).label"></span>
                               <span aria-hidden="true">·</span>
                               <span x-text="benchDetail.benchmark.language || 'language not set'"></span>
@@ -3040,7 +2850,7 @@
                             <button class="btn btn-secondary btn-sm" type="button" x-show="benchEditingTasks" :disabled="benchSaveBusy" @click="saveBenchTaskEdits()" x-text="benchSaveBusy ? 'Saving…' : 'Save as new benchmark'"></button>
                             <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=json'" target="_blank" rel="noopener"><svg class="icon icon-sm"><use href="#i-external-link"></use></svg>Export JSON</a>
                             <a class="btn btn-secondary btn-sm" :href="'/api/benchmarks/' + benchDetail.benchmark.id + '/export?format=jsonl'" target="_blank" rel="noopener"><svg class="icon icon-sm"><use href="#i-external-link"></use></svg>Export JSONL</a>
-                            <button class="btn btn-secondary btn-sm" type="button" @click="setBenchTab('runs')">Run in arena</button>
+                            <button class="btn btn-secondary btn-sm" type="button" @click="setBenchTab('runs')">Run a test with it</button>
                           </div>
                         </div>
                         <template x-if="benchValidateNotice">
@@ -3182,16 +2992,70 @@
             <!-- Create -->
             <template x-if="experimentsTab === 'benchmarks' && benchTab === 'create'">
               <div class="workspace-stack">
-                <div class="category-tabs" role="tablist" aria-label="Benchmark creation flows">
+                <div class="pick-grid" role="group" aria-label="Where the tasks come from">
                   <template x-for="m in benchCreateModeOptions" :key="m.key">
-                    <button class="category-tab" type="button" role="tab" :class="{ active: benchCreateMode === m.key }" :aria-selected="benchCreateMode === m.key ? 'true' : 'false'" @click="setBenchCreateMode(m.key)" x-text="m.label"></button>
+                    <button class="pick-card" type="button" :class="{ active: benchCreateMode === m.key }" :aria-pressed="benchCreateMode === m.key ? 'true' : 'false'" @click="setBenchCreateMode(m.key)">
+                      <span class="pick-title" x-text="m.label"></span>
+                      <span class="pick-note" x-text="m.note"></span>
+                    </button>
                   </template>
+                  <button class="pick-card pick-card-link" type="button" @click="setExperimentsTab('environments')">
+                    <span class="pick-title">A past commit →</span>
+                    <span class="pick-note">The most realistic: your code and your tests</span>
+                  </button>
                 </div>
                 <template x-if="benchCreateError">
                   <div class="state state-error" role="alert" x-text="benchCreateError"></div>
                 </template>
                 <template x-if="benchCreateNotice">
                   <div class="state state-sm" role="status" x-text="benchCreateNotice"></div>
+                </template>
+
+                <template x-if="benchCreateMode === 'python'">
+                  <div class="create-form">
+                    <p>Five small Python tasks: write a function, repair a bug, keep old behavior, transform data and write tests. Unit tests check every answer. Python 3 is required.</p>
+                    <label class="stack-field">
+                      <span>Name (optional)</span>
+                      <input class="input" type="text" x-model="pythonExecName" placeholder="Python coding tests" aria-label="Name of the Python task set" />
+                    </label>
+                    <div class="form-actions">
+                      <button class="btn btn-primary btn-sm" type="button" :disabled="pythonExecBusy" @click="generatePythonExecSuite()" x-text="pythonExecBusy ? 'Creating…' : 'Create task set'"></button>
+                    </div>
+                    <div class="state state-error state-sm" role="alert" x-show="pythonExecError" x-text="pythonExecError"></div>
+                  </div>
+                </template>
+
+                <template x-if="benchCreateMode === 'personal'">
+                  <div class="create-form">
+                    <p>General tasks, mixed to match the kinds of work in your history. They do not contain your own code.</p>
+                <div class="suite-pill-row" role="group" aria-label="Suite type">
+                  <template x-for="s in workloadSuiteTypeOptions" :key="'bench-suite-' + s.key">
+                    <button class="seg-btn" type="button" :class="{ active: personalSuiteType === s.key }" :aria-pressed="personalSuiteType === s.key ? 'true' : 'false'" @click="setPersonalSuiteType(s.key)" x-text="s.label"></button>
+                  </template>
+                </div>
+                <div class="personal-controls">
+                  <div class="stack-field">
+                    <span>Tasks</span>
+                    <div class="segmented" role="group" aria-label="Number of tasks">
+                      <template x-for="n in workloadTaskCountOptions" :key="'ptc-' + n">
+                        <button class="seg-btn" type="button" :class="{ active: personalTaskCount === n }" :aria-pressed="personalTaskCount === n ? 'true' : 'false'" @click="setPersonalTaskCount(n)" x-text="n"></button>
+                      </template>
+                    </div>
+                  </div>
+                  <label class="stack-field">
+                    <span>Seed (optional)</span>
+                    <input class="input" type="number" min="0" step="1" placeholder="For repeatable tasks" x-model="personalSeed" aria-label="Benchmark seed" />
+                  </label>
+                  <label class="semantic-check">
+                    <input type="checkbox" x-model="personalUseFireworksParams" />
+                    <span>Let Fireworks vary the details</span>
+                  </label>
+                  <div class="form-actions">
+                    <button class="btn btn-secondary btn-sm" type="button" :disabled="personalBusy" @click="generatePersonalSuite()" x-text="personalBusy ? 'Generating…' : 'Create task set'"></button>
+                  </div>
+                </div>
+                    <div class="state state-error state-sm" role="alert" x-show="personalError" x-text="personalError"></div>
+                  </div>
                 </template>
 
                 <template x-if="benchCreateMode === 'description'">
@@ -3227,7 +3091,7 @@
                       <span class="scope-note">Natural-language generation calls the configured Fireworks model and stores validated task drafts.</span>
                     </div>
                     <template x-if="semanticStatus && !fireworksModelReady()">
-                      <div class="state state-sm" role="status">Fireworks model is unconfigured. Set FIREWORKS_API_KEY and FIREWORKS_MODEL (for example, auto) to enable natural-language generation.</div>
+                      <div class="state state-sm" role="status">This needs a Fireworks key. Add one in Settings.</div>
                     </template>
                   </div>
                 </template>
@@ -3265,14 +3129,14 @@
 
                 <template x-if="benchCreateMode === 'import'">
                   <div class="create-form">
-                    <label class="stack-field">
+                    <div class="stack-field">
                       <span>Format</span>
-                      <select class="select-input" x-model="benchImportFormat" aria-label="Import format">
-                        <option value="auto">Auto detect</option>
-                        <option value="json">JSON</option>
-                        <option value="jsonl">JSONL</option>
-                      </select>
-                    </label>
+              <div class="segmented" role="group" aria-label="Import format">
+                <button class="seg-btn" type="button" :class="{ active: benchImportFormat === 'auto' }" :aria-pressed="benchImportFormat === 'auto' ? 'true' : 'false'" @click="benchImportFormat = 'auto'">Detect</button>
+                <button class="seg-btn" type="button" :class="{ active: benchImportFormat === 'json' }" :aria-pressed="benchImportFormat === 'json' ? 'true' : 'false'" @click="benchImportFormat = 'json'">JSON</button>
+                <button class="seg-btn" type="button" :class="{ active: benchImportFormat === 'jsonl' }" :aria-pressed="benchImportFormat === 'jsonl' ? 'true' : 'false'" @click="benchImportFormat = 'jsonl'">JSONL</button>
+              </div>
+                    </div>
                     <label class="stack-field">
                       <span>Benchmark JSON or JSONL</span>
                       <textarea class="input textarea mono" rows="10" x-model="benchImportText" placeholder='{"format":"palinex-benchmark-v1","benchmark":{"name":"…"},"tasks":[…],"hidden_tests":[…]}'></textarea>
@@ -3286,153 +3150,156 @@
               </div>
             </template>
 
-            <!-- Live runs + Results share the run detail panel -->
+            <!-- Run a test: tasks, models, run, result -->
             <template x-if="experimentsTab === 'runs'">
-              <div class="workspace-stack">
-                <template x-if="benchmarks.length === 0">
-                  <div class="state">Create a benchmark first to start a live arena run.</div>
-                </template>
-                <div class="arena-controls" x-show="benchmarks.length > 0">
-                  <div class="arena-control-grid">
-                    <label class="stack-field">
-                      <span>Benchmark</span>
-                      <select class="select-input" x-model.number="benchSelectedId" @change="loadBenchmarkDetail(benchSelectedId)" aria-label="Arena benchmark">
-                        <option :value="null" disabled>Select a benchmark</option>
-                        <template x-for="b in benchmarks" :key="b.id">
-                          <option :value="b.id" x-text="b.name + ' (' + b.task_count + ' tasks)'"></option>
-                        </template>
-                      </select>
-                    </label>
-                    <label class="stack-field">
-                      <span>Attempts per task</span>
-                      <input class="input" type="number" min="1" max="5" x-model.number="arenaAttempts" />
-                    </label>
-                    <label class="stack-field">
-                      <span>Concurrency</span>
-                      <input class="input" type="number" min="1" max="8" x-model.number="arenaConcurrency" />
-                    </label>
-                    <label class="stack-field">
-                      <span>Max output tokens</span>
-                      <input class="input" type="number" min="64" max="8192" x-model.number="arenaMaxTokens" />
-                    </label>
-                    <label class="stack-field">
-                      <span>Estimated spend limit ($)</span>
-                      <input class="input" type="number" min="0" step="0.25" x-model.number="arenaSpendCap" />
-                      <span class="scope-note">Atomic pre-flight reservation using token estimates; actual provider cost reconciled post-call</span>
-                    </label>
-                    <label class="stack-field">
-                      <span>Execution mode</span>
-                      <select class="select-input" x-model="arenaExecutionMode" aria-label="Arena execution mode">
-                        <option value="patch">Patch (single-shot diff)</option>
-                        <option value="agentic">Agentic (bounded multi-turn)</option>
-                      </select>
-                    </label>
-                    <label class="stack-field" x-show="arenaExecutionMode === 'agentic'">
-                      <span>Max turns</span>
-                      <input class="input" type="number" min="1" max="20" x-model.number="arenaMaxTurns" />
-                    </label>
+              <div class="run-page">
+                <div class="run-mode-row">
+                  <div class="segmented" role="group" aria-label="What to compare">
+                    <button class="seg-btn" type="button" :class="{ active: runMode === 'models' }" :aria-pressed="runMode === 'models' ? 'true' : 'false'" @click="runMode = 'models'">Compare models</button>
+                    <button class="seg-btn" type="button" :class="{ active: runMode === 'context' }" :aria-pressed="runMode === 'context' ? 'true' : 'false'" @click="runMode = 'context'">Test a context file</button>
                   </div>
-                  <div class="arena-models">
-                    <span class="inline-label">Models</span>
-                    <div class="scope-note">Live runs support OpenRouter (Claude, GPT, Gemini, DeepSeek) and Fireworks.</div>
-                    <template x-if="arenaModelsPool.length === 0">
-                      <span class="scope-note">No selectable models available yet. Configure OpenRouter or Fireworks, or add a custom slug below.</span>
-                    </template>
-                    <div class="arena-model-groups">
-                      <div class="arena-model-group" x-show="arenaOpenRouterConfigured() || arenaOpenRouterModels().length > 0">
-                        <div class="arena-model-group-head">
-                          <span class="inline-label">OpenRouter flagship models</span>
-                          <span class="provider-badge provider-badge-openrouter">OpenRouter</span>
-                        </div>
-                        <div class="model-check-list" x-show="arenaOpenRouterModels().length > 0">
-                          <template x-for="model in arenaOpenRouterModels()" :key="'openrouter-' + model">
-                            <label class="semantic-check arena-model-option">
-                              <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
-                              <span class="mono" x-text="model"></span>
-                              <span class="provider-badge provider-badge-openrouter">OpenRouter</span>
-                              <span class="arena-model-label" x-show="arenaModelLabel(model)" x-text="arenaModelLabel(model)"></span>
-                            </label>
-                          </template>
-                        </div>
-                        <span class="scope-note" x-show="arenaOpenRouterModels().length === 0">No OpenRouter models available. Add an OpenRouter <code>provider/model</code> slug below.</span>
-                      </div>
-                      <div class="arena-model-group" x-show="arenaFireworksConfigured() || arenaFireworksModels().length > 0">
-                        <div class="arena-model-group-head">
-                          <span class="inline-label">Fireworks models</span>
-                          <span class="provider-badge provider-badge-fireworks">Fireworks</span>
-                        </div>
-                        <div class="model-check-list" x-show="arenaFireworksModels().length > 0">
-                          <template x-for="model in arenaFireworksModels()" :key="'fireworks-' + model">
-                            <label class="semantic-check arena-model-option">
-                              <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
-                              <span class="mono" x-text="model"></span>
-                              <span class="provider-badge provider-badge-fireworks">Fireworks</span>
-                            </label>
-                          </template>
-                        </div>
-                        <span class="scope-note" x-show="arenaFireworksModels().length === 0">No verified Fireworks models configured. Add a Fireworks slug below (for example <code>accounts/fireworks/models/...</code>).</span>
-                      </div>
-                    </div>
-                    <div class="inline-add-row">
-                      <input class="input" type="text" x-model="arenaCustomModel" placeholder="OpenRouter provider/model or Fireworks accounts/fireworks/models/... slug" aria-label="Add custom OpenRouter or Fireworks model slug" @keydown.enter.prevent="addArenaCustomModel()" />
-                      <button class="btn btn-secondary btn-sm" type="button" @click="addArenaCustomModel()">Add</button>
-                    </div>
-                    <div class="scope-note">Custom slugs work for OpenRouter (<code>provider/model</code>) and Fireworks (<code>accounts/fireworks/models/...</code>). Only verified models are listed; unverified local history names are not shown.</div>
-                    <div class="scope-note" x-show="!arenaOpenRouterConfigured()">OpenRouter is not configured. Add an OpenRouter API key in Settings to enable Claude, GPT, Gemini, and DeepSeek models.</div>
-                  </div>
-                  <label class="semantic-check exec-opt-in" :class="{ 'exec-opt-in-needed': benchmarkHasExecutableTasks() }">
-                    <input type="checkbox" x-model="benchAllowLocalExec" />
-                    <span>Allow isolated local worktree execution (<code>git_patch_test</code> / <code>python_exec</code>)</span>
-                  </label>
-                  <label class="semantic-check">
-                    <input type="checkbox" x-model="arenaAllowDraftExperimental" />
-                    <span>Allow draft/experimental tasks</span>
-                  </label>
-                  <div class="scope-note" x-show="arenaAllowDraftExperimental">Draft and failed-validation tasks will be scheduled too. Leave unchecked to keep the validated-only task gate.</div>
-                  <div class="scope-note" x-show="benchmarkHasExecutableTasks()">This benchmark contains executable tasks. Leave unchecked to refuse local subprocess execution safely.</div>
-                  <div class="form-actions">
-                    <button class="btn btn-primary btn-sm" type="button" :disabled="arenaStartBusy" @click="startArenaRun()" x-text="arenaStartBusy ? 'Starting…' : 'Run benchmark'"></button>
-                    <button class="btn btn-secondary btn-sm" type="button" x-show="arenaDetail && ['queued', 'running'].includes(arenaDetail.run?.status)" :disabled="arenaCancelBusy" @click="cancelArenaRun()" x-text="arenaCancelBusy ? 'Cancelling…' : 'Cancel'"></button>
-                    <span class="scope-note">Live runs support OpenRouter (Claude, GPT, Gemini, DeepSeek) and Fireworks and apply the estimated spend limit. Results persist per task and model.</span>
-                  </div>
-                  <template x-if="arenaStartError">
-                    <div class="state state-error" role="alert" x-text="arenaStartError"></div>
-                  </template>
-                  <template x-if="semanticStatus && !arenaAnyProviderConfigured()">
-                    <div class="state state-sm" role="status">No arena provider is configured. Set OPENROUTER_API_KEY for OpenRouter models, or FIREWORKS_API_KEY and FIREWORKS_MODEL for Fireworks, before starting live arena runs.</div>
-                  </template>
+                  <span class="scope-note" x-text="runMode === 'models' ? 'Give the same tasks to several models and see which one wins.' : 'Run the same tasks with and without a file such as AGENTS.md, to see if it helps.'"></span>
                 </div>
 
-                <!-- Context A/B Comparison -->
-                <div class="ab-panel" x-show="benchmarks.length > 0">
-                  <div class="ab-header">
-                    <div>
-                      <h3 class="subsection-title">Context A/B Experiment</h3>
-                      <div class="scope-note">Compare baseline vs. an Optimizer artifact across the selected benchmark and models.</div>
+                <section class="run-step" aria-label="Step 1: tasks">
+                  <span class="run-step-num" aria-hidden="true">1</span>
+                  <div class="run-step-main">
+                    <div class="run-step-head"><h2 class="section-title">Choose tasks</h2><span class="scope-note">Every answer is checked automatically.</span></div>
+                    <div class="pick-grid" role="group" aria-label="Task sets">
+                      <template x-for="card in runTaskCards()" :key="card.key">
+                        <button class="pick-card" type="button" :class="{ active: runPick === card.key }" :aria-pressed="runPick === card.key ? 'true' : 'false'" @click="pickRunTasks(card.key)">
+                          <span class="pick-title" x-text="card.title"></span>
+                          <span class="pick-note" x-text="card.note"></span>
+                        </button>
+                      </template>
+                      <button class="pick-card pick-card-link" type="button" @click="setExperimentsTab('environments')">
+                        <span class="pick-title">From my commits →</span>
+                        <span class="pick-note">Turn a past fix of yours into a task</span>
+                      </button>
+                      <button class="pick-card pick-card-link" type="button" @click="setBenchTab('create')">
+                        <span class="pick-title">New task set →</span>
+                        <span class="pick-note">From a description, a session or a file</span>
+                      </button>
+                    </div>
+                    <button class="link-btn" type="button" x-show="runHiddenTaskSets() > 0" @click="runShowAllSets = true" x-text="'Show ' + runHiddenTaskSets() + ' more'"></button>
+                  </div>
+                </section>
+
+                <section class="run-step" aria-label="Step 2: models">
+                  <span class="run-step-num" aria-hidden="true">2</span>
+                  <div class="run-step-main">
+                    <div class="run-step-head"><h2 class="section-title">Choose models</h2><span class="scope-note" x-show="arenaAnyProviderConfigured()">Two or more make a comparison.</span></div>
+                    <div class="connect-card" x-show="arenaProviders && !arenaAnyProviderConfigured()" x-cloak>
+                      <p><strong>Connect a model provider to run your own test.</strong> Paste a Fireworks API key. It stays on this computer, in the Palinex config file.</p>
+                      <form class="inline-add-row" @submit.prevent="saveFireworksSettings()">
+                        <input class="input mono" type="password" autocomplete="off" spellcheck="false" x-model="fireworksApiKey" placeholder="fw_…" aria-label="Fireworks API key" />
+                        <button class="btn btn-primary btn-sm" type="submit" :disabled="fireworksBusy || !fireworksApiKey.trim()" x-text="fireworksBusy ? 'Checking…' : 'Connect'"></button>
+                      </form>
+                      <div class="state state-error state-sm" role="alert" x-show="fireworksError" x-text="fireworksError"></div>
+                      <span class="scope-note">For Claude, GPT and Gemini, <a class="link-btn" href="#/settings?section=openrouter">add an OpenRouter key</a> instead. Below is a recorded example of a result.</span>
+                    </div>
+                    <div class="model-chips" x-show="arenaAnyProviderConfigured()">
+                      <template x-for="model in selectedArenaModels()" :key="'chip-' + model">
+                        <span class="model-chip" :title="model">
+                          <span class="mono" x-text="shortModel(model)"></span>
+                          <small x-show="model === 'auto'">Nexus router</small>
+                          <button type="button" @click="toggleArenaModel(model)" :aria-label="'Remove ' + shortModel(model)"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
+                        </span>
+                      </template>
+                      <button class="btn btn-secondary btn-sm" type="button" :aria-expanded="modelPickerOpen ? 'true' : 'false'" @click="toggleModelPicker()" x-text="modelPickerOpen ? 'Done' : '+ Add model'"></button>
+                    </div>
+                    <div class="model-picker" x-show="modelPickerOpen && arenaAnyProviderConfigured()" x-cloak>
+                      <input class="input" id="model-picker-search" type="search" x-model="arenaCustomModel" placeholder="Search, or paste a model id" aria-label="Search models" @keydown.enter.prevent="addArenaCustomModel()" @keydown.escape="modelPickerOpen = false" />
+                      <div class="model-check-list">
+                        <template x-for="model in filteredModelPool()" :key="'pool-' + model">
+                          <label class="semantic-check arena-model-option" :title="model">
+                            <input type="checkbox" :checked="!!arenaSelectedModels[model]" @change="toggleArenaModel(model)" />
+                            <span class="mono" x-text="shortModel(model)"></span>
+                            <span class="arena-model-label" x-text="arenaModelLabel(model) || arenaModelProviderLabel(model)"></span>
+                          </label>
+                        </template>
+                        <div class="scope-note" x-show="filteredModelPool().length === 0">No listed model matches. Press Enter to add this exact id: <code>accounts/fireworks/models/…</code> for Fireworks or <code>provider/model</code> for OpenRouter.</div>
+                      </div>
                     </div>
                   </div>
-                  <div class="ab-controls">
-                    <label class="stack-field ab-artifact-select">
-                      <span>Optimizer artifact</span>
-                      <select class="select-input" x-model.number="abArtifactId" aria-label="Optimizer artifact for Context A/B">
-                        <option :value="null" disabled>Select generated artifact</option>
-                        <template x-for="art in abArtifacts" :key="art.id">
-                          <option :value="art.id" x-text="art.title + ' (' + art.artifact_type + ', ~' + fmtNum(art.token_estimate) + ' tok)'"></option>
-                        </template>
-                      </select>
-                    </label>
-                    <button class="btn btn-secondary btn-sm" type="button" :disabled="abStartBusy || !abArtifactId" @click="startContextAbRun()" x-text="abStartBusy ? 'Starting A/B…' : 'Run Context A/B'"></button>
+                </section>
+
+                <section class="run-step" x-show="runMode === 'context'" aria-label="Context file">
+                  <span class="run-step-num" aria-hidden="true">3</span>
+                  <div class="run-step-main">
+                    <div class="run-step-head"><h2 class="section-title">Choose the context file</h2></div>
+                    <select class="select-input" x-show="abArtifacts.length > 0" x-model.number="abArtifactId" aria-label="Context file to test">
+                      <option :value="null" disabled>Choose a file</option>
+                      <template x-for="art in abArtifacts" :key="art.id">
+                        <option :value="art.id" x-text="art.title + ' (~' + fmtNum(art.token_estimate) + ' tokens)'"></option>
+                      </template>
+                    </select>
+                    <p class="scope-note" x-show="abArtifacts.length === 0">There is no context file yet. Open a project, then <strong>Context Optimizer</strong>, to create one.</p>
                   </div>
-                  <template x-if="abArtifacts.length === 0">
-                    <div class="scope-note">No Optimizer artifacts generated yet. Generate one in Improve → Optimizer first.</div>
-                  </template>
-                  <template x-if="abStartError">
-                    <div class="state state-error" role="alert" x-text="abStartError"></div>
-                  </template>
+                </section>
+
+                <section class="run-step" aria-label="Run">
+                  <span class="run-step-num" aria-hidden="true" x-text="runMode === 'context' ? 4 : 3"></span>
+                  <div class="run-step-main">
+                    <div class="run-go">
+                      <button class="btn btn-primary" type="button" :disabled="runBusy() || runBlockedByScan() || !arenaAnyProviderConfigured() || selectedArenaModels().length === 0 || (runMode === 'context' && !abArtifactId)" @click="startTest()" x-text="runButtonLabel()"></button>
+                      <button class="btn btn-secondary" type="button" x-show="arenaIsRunning()" :disabled="arenaCancelBusy" @click="cancelArenaRun()" x-text="arenaCancelBusy ? 'Stopping…' : 'Stop'"></button>
+                      <span class="run-summary" x-text="runSummary()"></span>
+                    </div>
+                    <template x-if="arenaStartError || abStartError">
+                      <div class="state state-error state-sm" role="alert" x-text="arenaStartError || abStartError"></div>
+                    </template>
+                    <details class="advanced">
+                      <summary>Advanced settings</summary>
+                      <div class="arena-control-grid">
+                        <label class="stack-field">
+                          <span>Attempts per task</span>
+                          <input class="input" type="number" min="1" max="5" x-model.number="arenaAttempts" />
+                          <span class="scope-note">More attempts give a more reliable result.</span>
+                        </label>
+                        <label class="stack-field">
+                          <span>Stop at this cost ($)</span>
+                          <input class="input" type="number" min="0" step="0.25" x-model.number="arenaSpendCap" />
+                          <span class="scope-note">Estimated before each request.</span>
+                        </label>
+                        <label class="stack-field">
+                          <span>Longest answer (tokens)</span>
+                          <input class="input" type="number" min="64" max="32768" x-model.number="arenaMaxTokens" />
+                          <span class="scope-note">Longer answers are cut off.</span>
+                        </label>
+                        <label class="stack-field">
+                          <span>Requests at once</span>
+                          <input class="input" type="number" min="1" max="8" x-model.number="arenaConcurrency" />
+                        </label>
+                        <div class="stack-field" x-show="runMode === 'models'">
+                          <span>How the model works</span>
+                          <div class="segmented" role="group" aria-label="How the model works">
+                            <button class="seg-btn" type="button" :class="{ active: arenaExecutionMode === 'patch' }" :aria-pressed="arenaExecutionMode === 'patch' ? 'true' : 'false'" @click="arenaExecutionMode = 'patch'">One answer</button>
+                            <button class="seg-btn" type="button" :class="{ active: arenaExecutionMode === 'agentic' }" :aria-pressed="arenaExecutionMode === 'agentic' ? 'true' : 'false'" @click="arenaExecutionMode = 'agentic'">As an agent</button>
+                          </div>
+                        </div>
+                        <label class="stack-field" x-show="runMode === 'models' && arenaExecutionMode === 'agentic'">
+                          <span>Max turns</span>
+                          <input class="input" type="number" min="1" max="20" x-model.number="arenaMaxTurns" />
+                        </label>
+                      </div>
+                      <label class="semantic-check">
+                        <input type="checkbox" :checked="benchAllowLocalExec" @change="setAllowLocalExec($event.target.checked)" />
+                        <span>Allow tests to run model-written code on this computer</span>
+                      </label>
+                      <label class="semantic-check" x-show="runMode === 'models'">
+                        <input type="checkbox" x-model="arenaAllowDraftExperimental" />
+                        <span>Also run tasks that did not pass their own check</span>
+                      </label>
+                    </details>
+                  </div>
+                </section>
+
+                <div class="run-context-result" x-show="runMode === 'context'">
                   <template x-if="abRuns.length > 0">
                     <div class="ab-history">
                       <label class="inline-field">
-                        <span>Saved A/B run</span>
+                        <span>Earlier tests</span>
                         <select class="select-input" x-model.number="abActiveRunId" @change="loadAbRun(abActiveRunId, true)" aria-label="Saved Context A/B run">
                           <template x-for="r in abRuns" :key="r.id">
                             <option :value="r.id" x-text="'#' + r.id + ' · ' + (r.artifact_title || 'Context') + ' (' + r.status + ')'"></option>
@@ -3522,10 +3389,10 @@
                   </div>
                 </template>
                 <template x-if="arenaRunsLoading && arenaRuns.length === 0">
-                  <div class="state state-sm">Loading arena runs…</div>
+                  <div class="state state-sm">Loading past runs…</div>
                 </template>
                 <template x-if="!arenaRunsLoading && arenaFinishedRuns().length === 0">
-                  <div class="state state-sm">No finished arena runs yet.</div>
+                  <div class="state state-sm">No finished runs yet. Use Run a test to start one.</div>
                 </template>
                 <div class="table-scroll" x-show="arenaFinishedRuns().length > 0">
                   <table class="data-table compact">
@@ -3544,7 +3411,7 @@
                         <tr class="clickable" :class="{ selected: arenaActiveRunId === run.id }" @click="loadArenaRun(run.id, false)">
                           <td class="cell-main" x-text="'Run #' + run.id"></td>
                           <td><span class="status-pill" :class="'status-' + run.status" x-text="arenaRunStatusLabel(run.status)"></span></td>
-                          <td class="mono" x-text="(run.models || []).join(', ')"></td>
+                          <td class="mono" x-text="(run.models || []).map(shortModel).join(', ')"></td>
                           <td class="num" x-text="fmtNum(run.completed_requests) + ' / ' + fmtNum(run.total_requests)"></td>
                           <td class="num" x-text="fmtUsd(run.estimated_cost_usd)"></td>
                           <td class="mono" x-text="formatShortDate(run.created_at)"></td>
@@ -3556,60 +3423,104 @@
               </div>
             </template>
 
-            <template x-if="(experimentsTab === 'runs' || (experimentsTab === 'benchmarks' && benchTab === 'results')) && arenaDetail">
-              <div class="workspace-stack arena-detail">
+            <template x-if="((experimentsTab === 'runs' && runMode === 'models') || (experimentsTab === 'benchmarks' && benchTab === 'results')) && shownRun()">
+              <section class="run-result" id="run-result" aria-label="Result">
                 <template x-if="arenaDetailError">
                   <div class="state state-error" role="alert" x-text="arenaDetailError"></div>
                 </template>
-                <div class="arena-run-header">
-                  <div>
-                    <h3 class="subsection-title" x-text="'Run #' + arenaDetail.run.id + ' · ' + headingText(arenaRunBenchmark?.benchmark?.name || ('benchmark #' + (arenaDetail.run.benchmark_id ?? '—')))"></h3>
-                    <div class="detail-meta">
-                      <span class="status-pill" :class="'status-' + arenaDetail.run.status" x-text="arenaRunStatusLabel(arenaDetail.run.status)"></span>
-                      <span aria-hidden="true">·</span>
-                      <span x-text="fmtNum(arenaDetail.run.completed_requests) + ' / ' + fmtNum(arenaDetail.run.total_requests) + ' requests'"></span>
-                      <span aria-hidden="true">·</span>
-                      <span x-text="fmtUsd(arenaDetail.run.estimated_cost_usd)"></span>
-                      <span aria-hidden="true">·</span>
-                      <span x-text="pluralize(arenaDetail.run.attempts_per_task || 1, 'attempt') + ' · concurrency ' + arenaDetail.run.concurrency + ' · max ' + fmtNum(arenaDetail.run.max_output_tokens) + ' tokens'"></span>
+                <div class="run-result-head">
+                  <h2 class="section-title" x-text="shownRunTitle()"></h2>
+                  <span class="status-pill" x-show="!shownRun()?.example" :class="'status-' + shownRun()?.run?.status" x-text="arenaRunStatusLabel(shownRun()?.run?.status)"></span>
+                  <span class="scope-note" x-text="shownRunMeta()"></span>
+                  <button class="btn btn-secondary btn-sm race-replay" type="button" x-show="!raceVisible() && raceLength() > 0" @click="playRace()">▶ Replay the race</button>
+                </div>
+                <p class="example-note" x-show="shownRun()?.example">These are real results that we recorded on December 20, 2026. They are not from your computer. Run a test to replace them with your own.</p>
+                <div class="progress-row" x-show="arenaIsRunning() && !shownRun()?.example">
+                  <div class="progress" role="progressbar" :aria-valuenow="shownRun()?.run?.completed_requests" :aria-valuemax="shownRun()?.run?.total_requests" aria-label="Test progress">
+                    <span class="progress-fill" :style="'width:' + Math.min(100, Math.max(0, Number(shownRun()?.progress_percent || 0))) + '%'"></span>
+                  </div>
+                  <span class="scope-note" x-text="fmtNum(shownRun()?.run?.completed_requests) + ' of ' + fmtNum(shownRun()?.run?.total_requests) + ' done'"></span>
+                </div>
+                <template x-if="raceVisible()">
+                  <div class="race">
+                    <div class="race-head">
+                      <span class="race-clock mono" x-show="racePlaying" x-text="raceClockLabel()"></span>
+                      <span class="scope-note" x-text="raceCaption()"></span>
+                      <button class="link-btn" type="button" x-show="racePlaying" @click="stopRace()">Skip to the result</button>
                     </div>
-                  </div>
-                </div>
-                <div class="progress-row">
-                  <div class="progress" role="progressbar" :aria-valuenow="arenaDetail.run.completed_requests" :aria-valuemax="arenaDetail.run.total_requests" aria-label="Arena run progress">
-                    <span class="progress-fill" :style="'width:' + Math.min(100, Math.max(0, Number(arenaDetail.progress_percent || 0))) + '%'"></span>
-                  </div>
-                  <span class="scope-note" x-text="fmtNum(arenaDetail.run.completed_requests) + ' / ' + fmtNum(arenaDetail.run.total_requests) + ' completed'"></span>
-                </div>
-                <div class="table-scroll">
-                  <table class="data-table compact matrix-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Task</th>
-                        <template x-for="model in (arenaDetail.run.models || [])" :key="model">
-                          <th scope="col" class="matrix-model" x-text="model"></th>
-                        </template>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <template x-for="task in (arenaDetail.tasks || [])" :key="task.id">
-                        <tr>
-                          <td class="cell-main">
-                            <span x-text="task.title"></span>
-                            <div class="cell-sub" x-text="[task.category, task.difficulty].filter(Boolean).join(' · ')"></div>
-                          </td>
-                          <template x-for="model in (arenaDetail.run.models || [])" :key="model">
-                            <td class="matrix-cell-cell">
-                              <button class="matrix-cell" type="button" :class="'cell-' + arenaCellState(arenaMatrixCell(task.id, model))" :title="arenaCellTitle(task, model)" @click="inspectArenaCell(task, model)" x-text="arenaCellSymbol(arenaMatrixCell(task.id, model))"></button>
-                            </td>
+                    <template x-for="lane in raceLanes()" :key="lane.model">
+                      <div class="race-lane" :class="{ finished: lane.finished }">
+                        <span class="race-model mono" :title="lane.model" x-text="shortModel(lane.model)"></span>
+                        <span class="race-cells" aria-hidden="true">
+                          <template x-for="cell in lane.cells" :key="cell.key">
+                            <i :class="'race-' + cell.state" :title="cell.title"></i>
                           </template>
+                        </span>
+                        <span class="race-score" x-text="lane.passed + ' passed'"></span>
+                        <span class="race-cost" x-text="lane.cost ? fmtSmallUsd(lane.cost) : ''"></span>
+                        <span class="race-place" x-text="racePlaying && lane.place === 1 ? 'first to finish' : ''"></span>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+                <div class="verdict" role="status" x-show="!raceVisible() && runVerdict().headline">
+                  <p class="verdict-headline" x-text="runVerdict().headline"></p>
+                  <p class="verdict-detail" x-show="runVerdict().detail" x-text="runVerdict().detail"></p>
+                  <p class="scope-note" x-show="runVerdict().note" x-text="runVerdict().note"></p>
+                </div>
+                <template x-if="!raceVisible() && arenaModelSummary(shownRun()).filter(m => m.runs > 0 && m.cost > 0).length > 2">
+                  <figure class="value-chart">
+                    <figcaption>Cost against quality. <span class="scope-note">Up and to the left is better.</span></figcaption>
+                    <div class="value-chart-plot" x-effect="renderValueChart($el, shownRun(), theme)" role="img" aria-label="Scatter chart of cost and share of passed tasks for each model. The table below has the same numbers."></div>
+                  </figure>
+                </template>
+                <div class="table-scroll" x-show="!raceVisible()">
+                  <table class="data-table result-table">
+                    <thead><tr><th scope="col">Model</th><th scope="col">Passed</th><th scope="col">Cost</th><th scope="col">Typical time</th><th scope="col">Answered by</th></tr></thead>
+                    <tbody>
+                      <template x-for="m in arenaModelSummary(shownRun())" :key="m.model">
+                        <tr>
+                          <td class="cell-main mono" :title="m.model"><span x-text="shortModel(m.model)"></span></td>
+                          <td><div class="meter" :class="{ best: m.best.passed }"><span class="meter-text" x-text="m.runs ? m.passed + ' / ' + m.runs : '—'"></span><span class="meter-bar"><i :style="'width:' + m.share.passed + '%'"></i></span><small x-show="m.errors" x-text="m.errors + ' missing or cut off'"></small></div></td>
+                          <td><div class="meter" :class="{ best: m.best.cost }"><span class="meter-text" x-text="m.runs ? fmtSmallUsd(m.cost) : '—'"></span><span class="meter-bar"><i :style="'width:' + m.share.cost + '%'"></i></span></div></td>
+                          <td><div class="meter" :class="{ best: m.best.seconds }"><span class="meter-text" x-text="m.seconds === null ? '—' : m.seconds.toFixed(1) + ' s'"></span><span class="meter-bar"><i :style="'width:' + m.share.seconds + '%'"></i></span></div></td>
+                          <td class="served" x-text="m.served || (m.runs ? 'itself' : '—')"></td>
                         </tr>
                       </template>
                     </tbody>
                   </table>
                 </div>
-                <div class="state state-sm" x-show="(arenaDetail.tasks || []).length === 0">This run has no tasks.</div>
-              </div>
+                <details class="advanced" x-show="(shownRun()?.tasks || []).length > 0">
+                  <summary x-text="'Result of each task' + (shownRun()?.example ? '' : ' (select a cell to read the answer)')"></summary>
+                  <div class="table-scroll">
+                    <table class="data-table compact matrix-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Task</th>
+                          <template x-for="model in (shownRun()?.run?.models || [])" :key="model">
+                            <th scope="col" class="matrix-model" :title="model" x-text="shortModel(model)"></th>
+                          </template>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <template x-for="task in (shownRun()?.tasks || [])" :key="task.id">
+                          <tr>
+                            <td class="cell-main">
+                              <span x-text="task.title"></span>
+                              <div class="cell-sub" x-text="[task.category, task.difficulty].filter(Boolean).join(' · ').replace(/_/g, ' ')"></div>
+                            </td>
+                            <template x-for="model in (shownRun()?.run?.models || [])" :key="model">
+                              <td class="matrix-cell-cell">
+                                <button class="matrix-cell" type="button" :disabled="shownRun()?.example" :class="'cell-' + arenaCellState(arenaMatrixCell(task.id, model))" :title="arenaCellTitle(task, model)" @click="inspectArenaCell(task, model)" x-text="arenaCellSymbol(arenaMatrixCell(task.id, model))"></button>
+                              </td>
+                            </template>
+                          </tr>
+                        </template>
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              </section>
             </template>
           </div>
         </section>
@@ -3617,19 +3528,18 @@
         <!-- Leaderboard -->
         <section class="view view-leaderboard" x-show="view === 'experiments' && experimentsTab === 'leaderboard'" x-cloak>
           <div class="view-inner">
-            <div class="experiments-intro">
-              <h2 class="subsection-title">What is the leaderboard?</h2>
-              <p>It ranks models and prompt setups on the same benchmark. Pick a benchmark, an objective (for example best quality or lowest cost) and a mode.</p>
-              <p class="scope-note"><strong>Matched</strong> compares only runs that used identical tasks, so the comparison is fair. <strong>Exploratory</strong> includes every run and is a rough guide.</p>
+            <div class="segmented" role="group" aria-label="Results view">
+              <button class="seg-btn active" type="button" aria-pressed="true">Ranking</button>
+              <button class="seg-btn" type="button" aria-pressed="false" @click="setBenchTab('results')">Past runs</button>
             </div>
             <div class="view-toolbar">
               <div class="toolbar-group">
                 <label class="inline-field">
-                  <span>Benchmark</span>
+                  <span>Task set</span>
                   <select class="select-input" x-model="leaderboardBenchmarkId" @change="setLeaderboardBenchmark()" aria-label="Leaderboard benchmark">
-                    <option value="">All benchmarks</option>
+                    <option value="">All task sets</option>
                     <template x-for="b in benchmarks" :key="b.id">
-                      <option :value="String(b.id)" x-text="b.name"></option>
+                      <option :value="String(b.id)" :selected="String(b.id) === String(leaderboardBenchmarkId)" x-text="b.name"></option>
                     </template>
                   </select>
                 </label>
@@ -3675,58 +3585,33 @@
                 </template>
                 <template x-if="leaderboard.matched_caveat">
                   <div class="caveat-banner" role="status">
-                    <span class="status-pill status-draft">matched caveat</span>
-                    <span x-text="leaderboard.matched_caveat"></span>
-                  </div>
-                </template>
-                <template x-if="leaderboard.escalation_simulation">
-                  <div class="escalation-card" role="status">
-                    <div class="daily-driver-head">
-                      <span class="daily-driver-label">Escalation Policy Simulator</span>
-                      <span class="scope-badge" x-text="pluralize((leaderboard.escalation_simulation.matched_tasks || []).length, 'matched task')"></span>
-                    </div>
-                    <div class="escalation-grid">
-                      <div class="escalation-col">
-                        <span class="metric-label">Always frontier</span>
-                        <span class="mono" x-text="leaderboard.escalation_simulation.always_frontier_model"></span>
-                        <span class="scope-note" x-text="'Pass rate ' + fmtPercent(leaderboard.escalation_simulation.always_frontier_pass_rate) + ' · cost ' + fmtUsd(leaderboard.escalation_simulation.always_frontier_cost_usd)"></span>
-                      </div>
-                      <div class="escalation-col">
-                        <span class="metric-label">Daily driver + escalate failures</span>
-                        <span class="mono" x-text="leaderboard.escalation_simulation.daily_driver_model + ' → ' + leaderboard.escalation_simulation.escalation_model"></span>
-                        <span class="scope-note" x-text="'Pass rate ' + fmtPercent(leaderboard.escalation_simulation.simulated_pass_rate) + ' · cost ' + fmtUsd(leaderboard.escalation_simulation.simulated_cost_usd)"></span>
-                      </div>
-                      <div class="escalation-col">
-                        <span class="metric-label">Simulated cost reduction</span>
-                        <div class="escalation-savings-row">
-                          <span class="metric-value" x-text="Number(leaderboard.escalation_simulation.estimated_cost_reduction_pct || 0).toFixed(1) + '%'"></span>
-                          <span class="family-tag escalation-demo-badge" x-show="isEscalationDemo()">Seeded demo simulation — not live inference</span>
-                          <span class="family-tag escalation-sim-badge">Retrospective hypothetical simulation</span>
-                        </div>
-                      </div>
-                    </div>
+                    <span>These models did not run the same tasks with the same settings, so some results are left out of the ranking.</span>
+                    <details class="data-details">
+                      <summary>Show details</summary>
+                      <span x-text="leaderboard.matched_caveat"></span>
+                    </details>
                   </div>
                 </template>
                 <template x-if="leaderboardDailyDriver()">
                   <div class="daily-driver" role="status">
                     <div class="daily-driver-head">
-                      <span class="daily-driver-label">Daily Driver</span>
+                      <span class="daily-driver-label">Best pick</span>
                       <span class="scope-badge" x-text="leaderboardObjectiveOptions.find(o => o.key === leaderboardObjective)?.label || leaderboardObjective"></span>
                     </div>
-                    <div class="daily-driver-model" x-text="leaderboardDailyDriver().model"></div>
-                    <p class="scope-note" x-text="leaderboardDailyDriver().reason"></p>
+                    <div class="daily-driver-model" x-text="shortModel(leaderboardDailyDriver().model)"></div>
+                    <p class="scope-note" x-text="plainText(leaderboardDailyDriver().reason)"></p>
+                    <p class="pick-warning" x-show="leaderboardPickWarning()" x-text="leaderboardPickWarning()"></p>
                     <div class="daily-driver-metrics">
                       <span x-text="'Pass rate ' + fmtPercent(leaderboardDailyDriver().pass_rate)"></span>
                       <span aria-hidden="true">·</span>
                       <span x-text="leaderboardDailyDriver().cost_per_pass !== null && leaderboardDailyDriver().cost_per_pass !== undefined ? 'Cost per pass ' + fmtCostPerPass(leaderboardDailyDriver().cost_per_pass) : 'Cost per pass unavailable'"></span>
                       <span aria-hidden="true">·</span>
-                      <span x-text="leaderboardDailyDriver().median_latency_ms !== null && leaderboardDailyDriver().median_latency_ms !== undefined ? 'Median latency ' + Math.round(leaderboardDailyDriver().median_latency_ms) + ' ms' : 'Latency unavailable'"></span>
+                      <span x-text="leaderboardDailyDriver().median_latency_ms !== null && leaderboardDailyDriver().median_latency_ms !== undefined ? 'Typical time ' + (leaderboardDailyDriver().median_latency_ms / 1000).toFixed(1) + ' s' : 'Latency unavailable'"></span>
                     </div>
                   </div>
                 </template>
-                <div class="scope-note" x-text="'Workload weights: ' + leaderboardWeightLabel() + ' · ' + pluralize(leaderboard.workload_total_tasks, 'observed task')"></div>
                 <template x-if="(leaderboard.models || []).length === 0">
-                  <div class="state">No arena results yet for this selection. Run a benchmark in Live runs to populate the leaderboard.</div>
+                  <div class="state">No results for this choice yet. Run a test with two or more models, or choose All runs.</div>
                 </template>
                 <div class="table-scroll leaderboard-table-wrap" x-show="(leaderboard.models || []).length > 0">
                   <table class="data-table compact">
@@ -3735,9 +3620,9 @@
                         <th scope="col" class="num">#</th>
                         <th scope="col">Model</th>
                         <th scope="col" class="num">Pass rate</th>
-                        <th scope="col" class="num">Provider error rate</th>
-                        <th scope="col" class="num">Weighted pass rate</th>
-                        <th scope="col" class="num">Median latency</th>
+                        <th scope="col" class="num">Errors</th>
+                        <th scope="col" class="num" x-show="leaderboardModels().some(m => m.weighted_pass_rate != null)">Weighted pass rate</th>
+                        <th scope="col" class="num">Typical time</th>
                         <th scope="col" class="num">Cost per pass</th>
                         <th scope="col" class="num">Tasks</th>
                       </tr>
@@ -3749,12 +3634,12 @@
                           <td class="cell-main">
                             <span class="mono" :title="row.model" x-text="displayModel(row.model)"></span>
                             <span class="family-tag" x-show="row.open_weight">open-weight</span>
-                            <div class="cell-sub" x-text="row.weighted_coverage !== null && row.weighted_coverage !== undefined ? ('workload coverage ' + Math.round(row.weighted_coverage * 100) + '%' + ((row.missing_categories || []).length ? ' · missing: ' + row.missing_categories.join(', ') : '')) : 'no category coverage data'"></div>
+                            <div class="cell-sub" x-text="row.weighted_coverage !== null && row.weighted_coverage !== undefined ? ('workload coverage ' + Math.round(row.weighted_coverage * 100) + '%' + ((row.missing_categories || []).length ? ' · missing: ' + row.missing_categories.join(', ') : '')) : ''"></div>
                           </td>
                           <td class="num" x-text="fmtPercent(row.pass_rate)"></td>
                           <td class="num" x-text="fmtPercent(row.provider_error_rate)"></td>
-                          <td class="num" x-text="row.weighted_pass_rate !== null && row.weighted_pass_rate !== undefined ? fmtPercent(row.weighted_pass_rate) : '—'"></td>
-                          <td class="num" x-text="row.median_latency_ms !== null && row.median_latency_ms !== undefined ? Math.round(row.median_latency_ms) + ' ms' : '—'"></td>
+                          <td class="num" x-show="leaderboardModels().some(m => m.weighted_pass_rate != null)" x-text="row.weighted_pass_rate !== null && row.weighted_pass_rate !== undefined ? fmtPercent(row.weighted_pass_rate) : '—'"></td>
+                          <td class="num" x-text="row.median_latency_ms !== null && row.median_latency_ms !== undefined ? (row.median_latency_ms / 1000).toFixed(1) + ' s' : '—'"></td>
                           <td class="num" x-text="fmtCostPerPass(row.cost_per_pass)"></td>
                           <td class="num" x-text="fmtNum(row.tasks_evaluated)"></td>
                         </tr>
@@ -3762,13 +3647,156 @@
                     </tbody>
                   </table>
                 </div>
-                <template x-if="(leaderboard.notes || []).length > 0">
-                  <ul class="limitations-list">
-                    <template x-for="(note, ni) in leaderboard.notes" :key="ni">
-                      <li x-text="note"></li>
-                    </template>
-                  </ul>
+                <template x-if="leaderboard.escalation_simulation?.estimated_cost_reduction_pct > 0">
+                  <div class="escalation-card" role="status">
+                    <div class="daily-driver-head">
+                      <span class="daily-driver-label">What if you try the cheap model first?</span>
+                      <span class="scope-badge" x-text="pluralize((leaderboard.escalation_simulation.matched_tasks || []).length, 'matched task')"></span>
+                    </div>
+                    <div class="escalation-grid">
+                      <div class="escalation-col">
+                        <span class="metric-label">Always the strongest model</span>
+                        <span class="mono" x-text="shortModel(leaderboard.escalation_simulation.always_frontier_model)"></span>
+                        <span class="scope-note" x-text="'Pass rate ' + fmtPercent(leaderboard.escalation_simulation.always_frontier_pass_rate) + ' · cost ' + fmtSmallUsd(leaderboard.escalation_simulation.always_frontier_cost_usd)"></span>
+                      </div>
+                      <div class="escalation-col">
+                        <span class="metric-label">Cheap model, then the strong one if it fails</span>
+                        <span class="mono" x-text="shortModel(leaderboard.escalation_simulation.daily_driver_model) + ' → ' + shortModel(leaderboard.escalation_simulation.escalation_model)"></span>
+                        <span class="scope-note" x-text="'Pass rate ' + fmtPercent(leaderboard.escalation_simulation.simulated_pass_rate) + ' · cost ' + fmtSmallUsd(leaderboard.escalation_simulation.simulated_cost_usd)"></span>
+                      </div>
+                      <div class="escalation-col">
+                        <span class="metric-label">Estimated saving</span>
+                        <div class="escalation-savings-row">
+                          <span class="metric-value" x-text="Number(leaderboard.escalation_simulation.estimated_cost_reduction_pct || 0).toFixed(1) + '%'"></span>
+                          <span class="family-tag escalation-demo-badge" x-show="isEscalationDemo()">Seeded demo simulation, not live inference</span>
+                          <span class="family-tag escalation-sim-badge">Calculated from past runs</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </template>
+                <details class="advanced">
+                  <summary>How this ranking is calculated</summary>
+                <div class="scope-note" x-text="'Workload weights: ' + leaderboardWeightLabel() + ' · ' + pluralize(leaderboard.workload_total_tasks, 'observed task')"></div>
+                <template x-if="(leaderboard.notes || []).length > 0">
+                  <details class="data-details">
+                    <summary>How this ranking works</summary>
+                    <ul class="limitations-list">
+                      <template x-for="(note, ni) in leaderboard.notes" :key="ni">
+                        <li x-text="note"></li>
+                      </template>
+                    </ul>
+                  </details>
+                </template>
+                </details>
+                <details class="advanced" @toggle="$el.open && !benchAdvisor && loadModelAdvisor()">
+                  <summary>Published scores and prices (other people's tests, not yours)</summary>
+                <section class="section advisor-panel" x-show="benchAdvisor || benchAdvisorError || benchAdvisorLoading">
+                  <div class="section-header">
+                    <h2 class="section-title">Cost &amp; AA Model Advisor</h2>
+                    <span class="scope-note" x-show="benchAdvisor" x-text="'Catalog ' + (benchAdvisor?.catalog_version || '') + ' · model catalog'"></span>
+                  </div>
+                  <div class="advisor-controls">
+              <div class="segmented" role="group" aria-label="Advisor task count">
+                <button class="seg-btn" type="button" :class="{ active: advisorTasks === 10 }" :aria-pressed="advisorTasks === 10 ? 'true' : 'false'" @click="advisorTasks = 10; loadModelAdvisor()">10 tasks</button>
+                <button class="seg-btn" type="button" :class="{ active: advisorTasks === 25 }" :aria-pressed="advisorTasks === 25 ? 'true' : 'false'" @click="advisorTasks = 25; loadModelAdvisor()">25</button>
+                <button class="seg-btn" type="button" :class="{ active: advisorTasks === 50 }" :aria-pressed="advisorTasks === 50 ? 'true' : 'false'" @click="advisorTasks = 50; loadModelAdvisor()">50</button>
+                <button class="seg-btn" type="button" :class="{ active: advisorTasks === 100 }" :aria-pressed="advisorTasks === 100 ? 'true' : 'false'" @click="advisorTasks = 100; loadModelAdvisor()">100</button>
+              </div>
+                    <div class="segmented" role="group" aria-label="Advisor eval mode">
+                      <button class="seg-btn" type="button" :class="{ active: advisorEvalMode === 'patch' }" :aria-pressed="advisorEvalMode === 'patch' ? 'true' : 'false'" @click="setAdvisorEvalMode('patch')">Patch</button>
+                      <button class="seg-btn" type="button" :class="{ active: advisorEvalMode === 'agentic' }" :aria-pressed="advisorEvalMode === 'agentic' ? 'true' : 'false'" @click="setAdvisorEvalMode('agentic')">Agentic</button>
+                    </div>
+              <div class="segmented" role="group" aria-label="Advisor objective">
+                <button class="seg-btn" type="button" :class="{ active: advisorObjective === 'authoring' }" :aria-pressed="advisorObjective === 'authoring' ? 'true' : 'false'" @click="setAdvisorObjective('authoring')">Writing code</button>
+                <button class="seg-btn" type="button" :class="{ active: advisorObjective === 'triage' }" :aria-pressed="advisorObjective === 'triage' ? 'true' : 'false'" @click="setAdvisorObjective('triage')">Triage</button>
+                <button class="seg-btn" type="button" :class="{ active: advisorObjective === 'daily_driver' }" :aria-pressed="advisorObjective === 'daily_driver' ? 'true' : 'false'" @click="setAdvisorObjective('daily_driver')">Daily use</button>
+              </div>
+                    <button class="btn btn-secondary btn-sm" type="button" :disabled="advisorSyncBusy" @click="syncAaCatalog()" x-text="advisorSyncBusy ? 'Syncing.' : 'Sync AA API'"></button>
+                  </div>
+                  <template x-if="advisorSyncNotice">
+                    <div class="state state-sm" role="status" x-text="advisorSyncNotice"></div>
+                  </template>
+                  <template x-if="advisorSyncError">
+                    <div class="state state-error" role="alert" x-text="advisorSyncError"></div>
+                  </template>
+                  <template x-if="benchAdvisorError">
+                    <div class="state state-error" role="alert">
+                      <span x-text="benchAdvisorError"></span>
+                      <button class="btn btn-secondary btn-sm" type="button" @click="loadModelAdvisor()">Retry</button>
+                    </div>
+                  </template>
+                  <template x-if="benchAdvisorLoading && !benchAdvisor">
+                    <div class="state state-sm">Loading model advisor.</div>
+                  </template>
+                  <template x-if="benchAdvisor">
+                    <div>
+                      <div class="advisor-grid">
+                        <div class="advisor-card">
+                          <div class="accounting-label">Deterministic funnel (stages 0–2)</div>
+                          <div class="advisor-value">0 tokens · $0.00</div>
+                          <div class="scope-note" x-text="'Naive full-transcript reading: ' + fmtCompact(benchAdvisor.cost_estimate.naive_bruteforce_tokens) + ' tokens · ' + pluralize(benchAdvisor.corpus.sessions, 'session') + ' · ' + pluralize(benchAdvisor.corpus.events, 'event')"></div>
+                          <div class="scope-note" x-text="'Recommended funnel total: ' + fmtCompact(benchAdvisor.cost_estimate.total_recommended_tokens) + ' tokens · ' + fmtUsd(benchAdvisor.cost_estimate.total_recommended_cost_usd) + ' · ' + (benchAdvisor.cost_estimate.funnel_savings_ratio_vs_naive ? benchAdvisor.cost_estimate.funnel_savings_ratio_vs_naive.toFixed(1) + '× vs naive' : 'savings n/a')"></div>
+                        </div>
+                        <div class="advisor-card">
+                          <div class="accounting-label">Grounded authoring + audit</div>
+                          <div class="advisor-value" x-text="fmtUsd(benchAdvisor.cost_estimate.grounded_authoring_audit.estimated_cost_usd)"></div>
+                          <div class="scope-note" x-text="fmtCompact(benchAdvisor.cost_estimate.grounded_authoring_audit.input_tokens) + ' in / ' + fmtCompact(benchAdvisor.cost_estimate.grounded_authoring_audit.output_tokens) + ' out · ' + (benchAdvisor.cost_estimate.grounded_authoring_audit.model || 'n/a')"></div>
+                        </div>
+                        <div class="advisor-card">
+                          <div class="accounting-label" x-text="'Per-model evaluation (' + benchAdvisor.eval_mode + ')'"></div>
+                          <div class="advisor-value" x-text="fmtUsd(benchAdvisor.cost_estimate.per_model_eval.estimated_cost_usd)"></div>
+                          <div class="scope-note" x-text="fmtCompact(benchAdvisor.cost_estimate.per_model_eval.input_tokens) + ' in / ' + fmtCompact(benchAdvisor.cost_estimate.per_model_eval.output_tokens) + ' out for ' + pluralize(benchAdvisor.tasks, 'task')"></div>
+                        </div>
+                        <div class="advisor-card">
+                          <div class="accounting-label">Verified / candidate environments</div>
+                          <div class="advisor-value" x-text="fmtNum(benchAdvisor.corpus.verified_environments) + ' / ' + fmtNum(benchAdvisor.corpus.candidate_environments)"></div>
+                          <div class="scope-note" x-text="'AA authoring top: ' + ((benchAdvisor.authoring_recommendations || [])[0]?.display_name || 'n/a')"></div>
+                        </div>
+                      </div>
+                      <template x-if="advisorRows().length === 0">
+                        <div class="state state-sm">No recommendations match this objective and budget.</div>
+                      </template>
+                      <div class="table-scroll" x-show="advisorRows().length > 0">
+                        <table class="data-table compact">
+                          <thead>
+                            <tr>
+                              <th scope="col">Model</th>
+                              <th scope="col" x-text="advisorObjective === 'daily_driver' ? 'Role' : 'Family'"></th>
+                              <th scope="col" class="num">AA coding</th>
+                              <th scope="col" class="num">AA intelligence</th>
+                              <th scope="col" class="num">Blended $/M</th>
+                              <th scope="col" class="num">Est. corpus eval cost</th>
+                              <th scope="col">Fireworks</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <template x-for="rec in advisorRows()" :key="rec.model_id + '|' + (rec.slot || '')">
+                              <tr>
+                                <td class="cell-main">
+                                  <span class="mono" x-text="rec.model_id"></span>
+                                  <div class="cell-sub" x-text="rec.display_name"></div>
+                                </td>
+                                <td x-text="rec.slot || rec.provider_family"></td>
+                                <td class="num" x-text="Number(rec.aa_coding_index).toFixed(1)"></td>
+                                <td class="num" x-text="Number(rec.aa_intelligence_index).toFixed(1)"></td>
+                                <td class="num" x-text="'$' + Number(rec.blended_cost_usd_per_m).toFixed(2)"></td>
+                                <td class="num" x-text="fmtUsd(rec.estimated_corpus_cost_usd)"></td>
+                                <td x-text="rec.fireworks_available ? 'available' : 'reference'"></td>
+                              </tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                      <div class="advisor-recs-strip">
+                        <span class="advisor-rec-pill" x-show="(benchAdvisor.triage_recommendations || []).length > 0" x-text="'Triage: ' + benchAdvisor.triage_recommendations[0].model_id + ' ($' + Number(benchAdvisor.triage_recommendations[0].blended_cost_usd_per_m).toFixed(2) + '/M)'"></span>
+                        <span class="advisor-rec-pill" x-show="(benchAdvisor.cross_family_audit_pair || []).length >= 2" x-text="'Audit pair: ' + benchAdvisor.cross_family_audit_pair.map(r => r.model_id).join(' + ')"></span>
+                        <span class="advisor-rec-pill" x-show="benchAdvisor.daily_driver?.best_value" x-text="'Daily value: ' + benchAdvisor.daily_driver.best_value.model_id"></span>
+                      </div>
+                    </div>
+                  </template>
+                </section>
+                </details>
               </div>
             </template>
           </div>
@@ -3777,11 +3805,11 @@
         <!-- Environments -->
         <section class="view view-environments" x-show="view === 'experiments' && experimentsTab === 'environments'" x-cloak>
           <div class="view-inner">
-            <div class="experiments-intro">
-              <h2 class="subsection-title">What is a replay environment?</h2>
-              <p>A replay environment is a real commit from one of your projects, rebuilt so a task can be tested against it. Palinex checks that the project's tests fail before the fix and pass after it, so you know the task is solvable.</p>
-              <p class="scope-note">Click <strong>Discover</strong> to find candidate commits from your history. Open one to inspect it, then turn it into a benchmark task.</p>
-            </div>
+            <ol class="how-steps">
+              <li><strong>Find</strong><span>Palinex looks in your history for sessions that ended in a commit.</span></li>
+              <li><strong>Check</strong><span>It rebuilds the old code and makes sure your tests fail before the fix and pass after it.</span></li>
+              <li><strong>Compare</strong><span>A checked commit becomes a task. Run models on it and see who fixes your real bug.</span></li>
+            </ol>
             <div class="view-toolbar">
               <div class="toolbar-group">
                 <label class="inline-field">
@@ -3799,7 +3827,7 @@
                   <span class="sr-only">Clear project filter</span>
                 </button>
               </div>
-              <button class="btn btn-primary btn-sm" type="button" :disabled="environmentsDiscoverBusy" @click="discoverEnvironments()" x-text="environmentsDiscoverBusy ? 'Discovering…' : 'Discover'"></button>
+              <button class="btn btn-primary btn-sm" type="button" :disabled="environmentsDiscoverBusy" @click="discoverEnvironments()" x-text="environmentsDiscoverBusy ? 'Searching…' : 'Find commits'"></button>
             </div>
             <template x-if="environmentsDiscoverError">
               <div class="state state-error" role="alert" x-text="environmentsDiscoverError"></div>
@@ -3816,18 +3844,6 @@
             <template x-if="environmentsLoading && !environmentsInventory">
               <div class="state">Loading environments…</div>
             </template>
-            <template x-if="envBackends">
-              <div class="backend-status-strip" role="status">
-                <span class="inline-label">Execution backends</span>
-                <span class="family-tag" x-text="'local_worktree: ' + (envBackends.local_worktree ? 'available' : 'unavailable')"></span>
-                <span class="family-tag" x-text="'local_docker: ' + (envBackends.local_docker ? 'available' : 'unavailable')"></span>
-                <span class="family-tag">
-                  <span>remote_sandbox_api</span>
-                  <span class="status-pill status-draft">Experimental</span>
-                </span>
-                <span class="scope-note" x-text="'Default: ' + envExecutionModeLabel(envBackends.default_backend)"></span>
-              </div>
-            </template>
             <template x-if="envBackendsError">
               <div class="state state-sm state-error" role="alert" x-text="envBackendsError"></div>
             </template>
@@ -3835,39 +3851,39 @@
               <div class="workspace-stack">
                 <div class="summary-strip counter-strip" aria-label="Environment counters">
                   <div class="summary-item">
-                    <div class="summary-label">Discovered</div>
+                    <div class="summary-label">Found</div>
                     <div class="summary-value" x-text="fmtNum(environmentsInventory.summary.discovered_candidates)"></div>
                   </div>
                   <div class="summary-item">
-                    <div class="summary-label">Workspace available</div>
+                    <div class="summary-label">Code on this computer</div>
                     <div class="summary-value" x-text="fmtNum(environmentsInventory.summary.workspace_available)"></div>
                   </div>
                   <div class="summary-item">
-                    <div class="summary-label">Acceptance evidence</div>
+                    <div class="summary-label">Has a test command</div>
                     <div class="summary-value" x-text="fmtNum(environmentsInventory.summary.acceptance_evidence)"></div>
                   </div>
                   <div class="summary-item">
-                    <div class="summary-label">Ready</div>
+                    <div class="summary-label">Ready to check</div>
                     <div class="summary-value" x-text="fmtNum(environmentsInventory.summary.reconstruction_ready)"></div>
                   </div>
                   <div class="summary-item">
-                    <div class="summary-label">Verified</div>
+                    <div class="summary-label">Checked</div>
                     <div class="summary-value" x-text="fmtNum(environmentsInventory.summary.independently_verified)"></div>
                   </div>
                 </div>
                 <template x-if="filteredEnvironments().length === 0">
-                  <div class="state">No environment candidates match this filter. Use Discover to scan indexed sessions and repositories.</div>
+                  <div class="state">No commits here yet. Choose Find commits to search your history.</div>
                 </template>
                 <div class="table-scroll" x-show="filteredEnvironments().length > 0">
                   <table class="data-table compact">
                     <thead>
                       <tr>
-                        <th scope="col">Environment</th>
+                        <th scope="col">Commit task</th>
                         <th scope="col">Origin</th>
                         <th scope="col">Language</th>
                         <th scope="col">Status</th>
                         <th scope="col">Base commit</th>
-                        <th scope="col">Verify command</th>
+                        <th scope="col">Test command</th>
                         <th scope="col" class="num">Docker</th>
                       </tr>
                     </thead>
@@ -3889,6 +3905,18 @@
                     </tbody>
                   </table>
                 </div>
+              </div>
+            </template>
+            <template x-if="envBackends">
+              <div class="backend-status-strip" role="status">
+                <span class="inline-label">Where tests can run</span>
+                <span class="family-tag" x-text="'This computer: ' + (envBackends.local_worktree ? 'available' : 'unavailable')"></span>
+                <span class="family-tag" x-text="'Docker: ' + (envBackends.local_docker ? 'available' : 'unavailable')"></span>
+                <span class="family-tag">
+                  <span>Remote server</span>
+                  <span class="status-pill status-draft">Experimental</span>
+                </span>
+                <span class="scope-note" x-text="'Default: ' + envExecutionModeLabel(envBackends.default_backend)"></span>
               </div>
             </template>
           </div>
@@ -3938,6 +3966,126 @@
                     </div>
                   </div>
                 </template>
+              </div>
+            </div>
+
+            <div class="settings-section" id="fireworks-config">
+              <div class="section-header">
+                <h2 class="section-title">Fireworks</h2>
+                <span class="status-pill" :class="fireworksSettings?.configured ? 'status-ready' : ''" x-text="fireworksStatusLabel()"></span>
+              </div>
+              <p class="scope-note">Used to compare models, and by the optional cloud features that you start yourself. Everything else works without a key.</p>
+              <form class="key-form" @submit.prevent="saveFireworksSettings()">
+                <label class="stack-field">
+                  <span>API key</span>
+                  <input class="input mono" type="password" autocomplete="off" spellcheck="false" x-model="fireworksApiKey" :placeholder="fireworksSettings?.masked_key || 'fw_…'" aria-label="Fireworks API key" />
+                </label>
+                <label class="stack-field">
+                  <span>Default model</span>
+                  <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="fireworksModel" placeholder="auto" aria-label="Default Fireworks model" />
+                </label>
+                <div class="form-actions">
+                  <button class="btn btn-primary btn-sm" type="submit" :disabled="fireworksBusy" x-text="fireworksBusy ? 'Checking…' : 'Save and check'"></button>
+                  <button class="btn btn-secondary btn-sm" type="button" x-show="fireworksSettings?.source === 'config'" :disabled="fireworksBusy" @click="clearFireworksKey()">Remove saved key</button>
+                </div>
+              </form>
+              <div class="state state-error state-sm" role="alert" x-show="fireworksError" x-text="fireworksError"></div>
+              <div class="state state-sm" role="status" x-show="fireworksNotice" x-text="fireworksNotice"></div>
+              <p class="scope-note"><code>auto</code> is the Nexus router. The key is stored as plain text in <span class="mono" x-text="fireworksSettings?.config_path || 'the config file'"></span> and is sent only to Fireworks. A saved key wins over <code>FIREWORKS_API_KEY</code>.</p>
+            </div>
+
+            <div class="settings-section" id="openrouter-config">
+              <div class="section-header">
+                <h2 class="section-title">OpenRouter</h2>
+                <span class="status-pill" :class="openrouterStatusClass()" x-text="openrouterStatusLabel()"></span>
+              </div>
+
+              <template x-if="openrouterError">
+                <div class="state state-error" role="alert">
+                  <span x-text="openrouterError"></span>
+                  <button class="btn btn-secondary btn-sm" type="button" @click="loadOpenRouterSettings()">Retry</button>
+                </div>
+              </template>
+              <template x-if="openrouterLoading && !openrouterSettings">
+                <div class="state">Loading OpenRouter settings…</div>
+              </template>
+
+              <div class="openrouter-panel" x-show="openrouterSettings">
+                <div class="semantic-controls openrouter-controls">
+                  <label class="semantic-field">
+                    <span>OpenRouter API key</span>
+                    <input class="input mono" type="password" autocomplete="off" spellcheck="false" x-model="openrouterApiKey" :placeholder="openrouterKeyPlaceholder()" aria-label="OpenRouter API key" />
+                  </label>
+                  <label class="semantic-field">
+                    <span>Trajectory model (Decisions API)</span>
+                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterTrajectoryModel" placeholder="langchain/raven-1:free" aria-label="Trajectory model" />
+                  </label>
+                  <label class="semantic-field">
+                    <span>Base URL</span>
+                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterBaseUrl" placeholder="https://openrouter.ai/api/v1" aria-label="OpenRouter base URL" />
+                  </label>
+                  <label class="semantic-field">
+                    <span>Chat / Arena model (optional)</span>
+                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterChatModel" placeholder="anthropic/claude-sonnet-5.5" aria-label="Chat or Arena model" />
+                  </label>
+                </div>
+
+                <div class="openrouter-chip-row">
+                  <span class="metric-label">Quick select</span>
+                  <template x-for="chip in openrouterModelChoices" :key="chip.value">
+                    <button class="target-chip openrouter-chip" type="button" :class="{ active: openrouterTrajectoryModel === chip.value }" @click="selectOpenRouterTrajectoryModel(chip.value)" x-text="chip.label"></button>
+                  </template>
+                </div>
+
+                <div class="insight-actions openrouter-actions">
+                  <button class="btn btn-primary btn-sm" type="button" :disabled="openrouterSaveBusy" @click="saveOpenRouterSettings()" x-text="openrouterSaveBusy ? 'Saving…' : 'Save settings'"></button>
+                  <button class="btn btn-secondary btn-sm" type="button" :disabled="openrouterTestBusy" @click="testOpenRouterConnection()" x-text="openrouterTestBusy ? 'Testing…' : 'Test raven-1'"></button>
+                  <button class="btn btn-secondary btn-sm" type="button" x-show="openrouterSettings && openrouterSettings.source === 'config'" :disabled="openrouterClearBusy" @click="clearOpenRouterKey()" x-text="openrouterClearBusy ? 'Clearing…' : 'Clear saved key'"></button>
+                </div>
+
+                <template x-if="openrouterSaveError">
+                  <div class="state state-error state-sm" role="alert" x-text="openrouterSaveError"></div>
+                </template>
+                <template x-if="openrouterSaveNotice">
+                  <div class="state state-sm" role="status" x-text="openrouterSaveNotice"></div>
+                </template>
+                <template x-if="openrouterTestError">
+                  <div class="state state-error state-sm" role="alert" x-text="openrouterTestError"></div>
+                </template>
+                <template x-if="openrouterTestResult">
+                  <div class="openrouter-test-result">
+                    <div class="openrouter-test-head">
+                      <span class="status-pill" :class="openrouterTestResult.ok ? 'status-ready' : 'status-error'" x-text="openrouterTestResult.ok ? 'Test passed' : 'Test failed'"></span>
+                      <span class="mono" x-text="openrouterTestResult.resolved_model || openrouterTestResult.model || '—'"></span>
+                      <template x-if="openrouterTestResult.provider">
+                        <span class="family-tag" x-text="openrouterTestResult.provider"></span>
+                      </template>
+                    </div>
+                    <div class="openrouter-test-grid">
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Model</span>
+                        <span class="mono" x-text="openrouterTestResult.model || '—'"></span>
+                      </div>
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Latency</span>
+                        <span x-text="openrouterTestResult.latency_ms !== null && openrouterTestResult.latency_ms !== undefined ? fmtNum(openrouterTestResult.latency_ms) + ' ms' : '—'"></span>
+                      </div>
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Cost</span>
+                        <span x-text="openrouterTestCostLabel()"></span>
+                      </div>
+                      <div class="openrouter-test-item">
+                        <span class="accounting-label">Sample detection prob</span>
+                        <span x-text="openrouterTestResult.sample_reward_hacking_prob !== null && openrouterTestResult.sample_reward_hacking_prob !== undefined ? ravenScorePercent(openrouterTestResult.sample_reward_hacking_prob) : '—'"></span>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <div class="semantic-banner openrouter-privacy">
+                  <strong>Privacy &amp; storage.</strong> Saved locally to your OS Palinex config file (never inside project repos). Redacted session traces are sent to OpenRouter only when you explicitly click Evaluate.
+                </div>
+                <div class="scope-note" x-show="openrouterSettings && openrouterSettings.config_path" x-text="'Config file: ' + ((openrouterSettings && openrouterSettings.config_path) || '')"></div>
               </div>
             </div>
 
@@ -4187,7 +4335,7 @@
                         <button class="btn btn-primary btn-sm" type="button" :disabled="semanticStartBusy || !semanticStatus.fireworks_configured" :title="semanticStatus.fireworks_configured ? '' : 'Fireworks is not configured'" @click="startSemanticJob()" x-text="semanticStartBusy ? 'Starting…' : 'Start analysis job'"></button>
                         <button class="btn btn-secondary btn-sm" type="button" :disabled="semanticRebuildBusy" @click="rebuildSemanticTasks()" x-text="semanticRebuildBusy ? 'Rebuilding…' : 'Rebuild task inventory'"></button>
                       </div>
-                      <div class="scope-note" x-show="!semanticStatus.fireworks_configured">Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required). Preview, task inventory, findings aggregation and the synthetic demo remain local.</div>
+                      <div class="scope-note" x-show="!semanticStatus.fireworks_configured">Fireworks is not configured (add a key in Settings). Preview, task inventory, findings aggregation and the synthetic demo remain local.</div>
                       <template x-if="semanticStartError">
                         <div class="state state-error" role="alert" x-text="semanticStartError"></div>
                       </template>
@@ -4474,6 +4622,10 @@
                   <dd class="mono path-value" x-text="status?.db_path || '—'"></dd>
                 </div>
                 <div class="info-row">
+                  <dt>Suggestions on Home</dt>
+                  <dd><button class="link-btn" type="button" @click="setNextCards(!nextCardsOn)" x-text="nextCardsOn ? 'Hide' : 'Show'"></button></dd>
+                </div>
+                <div class="info-row">
                   <dt>Fireworks AI</dt>
                   <dd x-text="status ? (status.fireworks_configured ? 'Configured' : 'Not configured (local only)') : '—'"></dd>
                 </div>
@@ -4484,100 +4636,6 @@
               </dl>
             </div>
 
-            <div class="settings-section" id="openrouter-config">
-              <div class="section-header">
-                <h2 class="section-title">OpenRouter &amp; Trajectory Evaluation (raven-1)</h2>
-                <span class="status-pill" :class="openrouterStatusClass()" x-text="openrouterStatusLabel()"></span>
-              </div>
-
-              <template x-if="openrouterError">
-                <div class="state state-error" role="alert">
-                  <span x-text="openrouterError"></span>
-                  <button class="btn btn-secondary btn-sm" type="button" @click="loadOpenRouterSettings()">Retry</button>
-                </div>
-              </template>
-              <template x-if="openrouterLoading && !openrouterSettings">
-                <div class="state">Loading OpenRouter settings…</div>
-              </template>
-
-              <div class="openrouter-panel" x-show="openrouterSettings">
-                <div class="semantic-controls openrouter-controls">
-                  <label class="semantic-field">
-                    <span>OpenRouter API key</span>
-                    <input class="input mono" type="password" autocomplete="off" spellcheck="false" x-model="openrouterApiKey" :placeholder="openrouterKeyPlaceholder()" aria-label="OpenRouter API key" />
-                  </label>
-                  <label class="semantic-field">
-                    <span>Trajectory model (Decisions API)</span>
-                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterTrajectoryModel" placeholder="langchain/raven-1:free" aria-label="Trajectory model" />
-                  </label>
-                  <label class="semantic-field">
-                    <span>Base URL</span>
-                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterBaseUrl" placeholder="https://openrouter.ai/api/v1" aria-label="OpenRouter base URL" />
-                  </label>
-                  <label class="semantic-field">
-                    <span>Chat / Arena model (optional)</span>
-                    <input class="input mono" type="text" autocomplete="off" spellcheck="false" x-model="openrouterChatModel" placeholder="anthropic/claude-sonnet-5.5" aria-label="Chat or Arena model" />
-                  </label>
-                </div>
-
-                <div class="openrouter-chip-row">
-                  <span class="metric-label">Quick select</span>
-                  <template x-for="chip in openrouterModelChoices" :key="chip.value">
-                    <button class="target-chip openrouter-chip" type="button" :class="{ active: openrouterTrajectoryModel === chip.value }" @click="selectOpenRouterTrajectoryModel(chip.value)" x-text="chip.label"></button>
-                  </template>
-                </div>
-
-                <div class="insight-actions openrouter-actions">
-                  <button class="btn btn-primary btn-sm" type="button" :disabled="openrouterSaveBusy" @click="saveOpenRouterSettings()" x-text="openrouterSaveBusy ? 'Saving…' : 'Save settings'"></button>
-                  <button class="btn btn-secondary btn-sm" type="button" :disabled="openrouterTestBusy" @click="testOpenRouterConnection()" x-text="openrouterTestBusy ? 'Testing…' : 'Test raven-1'"></button>
-                  <button class="btn btn-secondary btn-sm" type="button" x-show="openrouterSettings && openrouterSettings.source === 'config'" :disabled="openrouterClearBusy" @click="clearOpenRouterKey()" x-text="openrouterClearBusy ? 'Clearing…' : 'Clear saved key'"></button>
-                </div>
-
-                <template x-if="openrouterSaveError">
-                  <div class="state state-error state-sm" role="alert" x-text="openrouterSaveError"></div>
-                </template>
-                <template x-if="openrouterSaveNotice">
-                  <div class="state state-sm" role="status" x-text="openrouterSaveNotice"></div>
-                </template>
-                <template x-if="openrouterTestError">
-                  <div class="state state-error state-sm" role="alert" x-text="openrouterTestError"></div>
-                </template>
-                <template x-if="openrouterTestResult">
-                  <div class="openrouter-test-result">
-                    <div class="openrouter-test-head">
-                      <span class="status-pill" :class="openrouterTestResult.ok ? 'status-ready' : 'status-error'" x-text="openrouterTestResult.ok ? 'Test passed' : 'Test failed'"></span>
-                      <span class="mono" x-text="openrouterTestResult.resolved_model || openrouterTestResult.model || '—'"></span>
-                      <template x-if="openrouterTestResult.provider">
-                        <span class="family-tag" x-text="openrouterTestResult.provider"></span>
-                      </template>
-                    </div>
-                    <div class="openrouter-test-grid">
-                      <div class="openrouter-test-item">
-                        <span class="accounting-label">Model</span>
-                        <span class="mono" x-text="openrouterTestResult.model || '—'"></span>
-                      </div>
-                      <div class="openrouter-test-item">
-                        <span class="accounting-label">Latency</span>
-                        <span x-text="openrouterTestResult.latency_ms !== null && openrouterTestResult.latency_ms !== undefined ? fmtNum(openrouterTestResult.latency_ms) + ' ms' : '—'"></span>
-                      </div>
-                      <div class="openrouter-test-item">
-                        <span class="accounting-label">Cost</span>
-                        <span x-text="openrouterTestCostLabel()"></span>
-                      </div>
-                      <div class="openrouter-test-item">
-                        <span class="accounting-label">Sample detection prob</span>
-                        <span x-text="openrouterTestResult.sample_reward_hacking_prob !== null && openrouterTestResult.sample_reward_hacking_prob !== undefined ? ravenScorePercent(openrouterTestResult.sample_reward_hacking_prob) : '—'"></span>
-                      </div>
-                    </div>
-                  </div>
-                </template>
-
-                <div class="semantic-banner openrouter-privacy">
-                  <strong>Privacy &amp; storage.</strong> Saved locally to your OS Palinex config file (never inside project repos). Redacted session traces are sent to OpenRouter only when you explicitly click Evaluate.
-                </div>
-                <div class="scope-note" x-show="openrouterSettings && openrouterSettings.config_path" x-text="'Config file: ' + ((openrouterSettings && openrouterSettings.config_path) || '')"></div>
-              </div>
-            </div>
             <div class="settings-section">
               <div class="section-header">
                 <h2 class="section-title">Removed projects</h2>
@@ -4609,120 +4667,64 @@
         <!-- Diagnostics -->
         <section class="view view-diagnostics" x-show="view === 'doctor'" x-cloak>
           <div class="view-inner">
-            <div class="moved-card">
-              <section class="decision-card" aria-label="Worth investigating">
-                <div class="decision-card-head">
-                  <h2 class="subsection-title">Worth investigating</h2>
-                </div>
-                <template x-if="homeRemediationLoading && !homeRemediation.length">
-                  <div class="state state-sm">Checking actionable findings…</div>
-                </template>
-                <div class="remediation-mini-list" x-show="(homeRemediation || []).length > 0">
-                    <template x-for="rec in homeRemediation" :key="rec.recommendation_id">
-                      <div class="remediation-mini-row" :class="{ expanded: isHomeRemediationExpanded(rec) }">
-                        <button class="remediation-mini-toggle" type="button" :aria-expanded="isHomeRemediationExpanded(rec) ? 'true' : 'false'" @click="toggleHomeRemediation(rec)">
-                          <span class="status-pill" :class="remediationStateClass(rec.state)" x-text="rec.state"></span>
-                          <span class="family-tag" x-text="rec.category"></span>
-                          <strong x-text="rec.problem_description"></strong>
-                          <span class="remediation-mini-caret" x-text="isHomeRemediationExpanded(rec) ? 'Hide details' : 'Show details'"></span>
-                        </button>
-                        <div class="remediation-mini-body" x-show="isHomeRemediationExpanded(rec)">
-                          <p class="diagnostic-mini-summary" x-show="rec.observed_impact"><span class="metric-label">Observed</span> <span x-text="rec.observed_impact"></span></p>
-                          <p class="diagnostic-mini-summary"><span class="metric-label">What to change</span> <span x-text="rec.proposed_intervention"></span></p>
-                          <p class="diagnostic-mini-summary" x-show="rec.expected_tradeoffs"><span class="metric-label">Tradeoffs</span> <span x-text="rec.expected_tradeoffs"></span></p>
-                          <p class="diagnostic-mini-summary"><span class="metric-label">How to verify</span> <span x-text="rec.verification_method"></span></p>
-                          <p class="diagnostic-mini-summary" x-show="rec.confidence"><span class="metric-label">Confidence</span> <span x-text="rec.confidence"></span></p>
-                          <div class="remediation-row-meta">
-                            <template x-for="(ref, ri) in (rec.evidence_refs || []).filter(canOpenEvidence).slice(0, 3)" :key="'rec-ref-' + ri">
-                              <button class="link-btn" type="button" :title="ref" @click="openEvidence(ref)" x-text="'Open evidence ' + (ri + 1)"></button>
-                            </template>
-                            <button class="btn btn-secondary btn-sm" type="button" :disabled="homeRemediationBusy" @click="dismissHomeRemediation(rec)" x-text="homeRemediationBusy ? 'Working…' : 'Dismiss'"></button>
-                          </div>
-                        </div>
-                      </div>
-                    </template>
-                </div>
-                <template x-if="diagnosticsLoading && !diagnosticsReport && (homeRemediation || []).length === 0">
-                  <div class="state state-sm">Loading diagnostics…</div>
-                </template>
-                <template x-if="diagnosticsError">
-                  <div class="state state-error state-sm" role="alert" x-text="diagnosticsError"></div>
-                </template>
-                <template x-if="diagnosticsReport && homeDiagnostics().length === 0 && (homeRemediation || []).length === 0">
-                  <div class="state state-sm">No configuration issues detected.</div>
-                </template>
-                <div class="diagnostic-mini-list" x-show="homeDiagnostics().length > 0 && (homeRemediation || []).length === 0">
-                  <template x-for="diag in homeDiagnostics()" :key="diagnosticKey(diag)">
-                    <div class="diagnostic-mini-row">
-                      <div class="diagnostic-mini-head">
-                        <span class="status-pill" :class="diagnosticSeverityClass(diag.severity)" x-text="diag.severity || 'info'"></span>
-                        <span class="family-tag" x-text="diag.category || 'general'"></span>
-                        <strong x-text="diag.title"></strong>
-                      </div>
-                      <p class="diagnostic-mini-summary" x-text="diag.summary"></p>
-                      <button class="link-btn" type="button" @click="inspectDiagnostic(diag)">Inspect →</button>
-                    </div>
-                  </template>
-                </div>
-              </section>
-            </div>
             <div class="view-toolbar">
               <div class="toolbar-group">
-                <h2 class="section-title">Doctor</h2>
                 <label class="inline-field">
                   <span>Project</span>
-                  <select class="select-input select-compact" x-model="diagnosticsProjectId" @change="setDiagnosticsProjectFilter()" aria-label="Diagnostics project filter">
+                  <select class="select-input" x-model="diagnosticsProjectId" @change="setDiagnosticsProjectFilter()" aria-label="Diagnostics project filter">
                     <option value="">All projects</option>
                     <template x-for="p in projects" :key="'diag-proj-' + p.id">
-                      <option :value="String(p.id)" x-text="p.name"></option>
+                      <option :value="String(p.id)" :selected="String(p.id) === String(diagnosticsProjectId)" x-text="p.name"></option>
                     </template>
                   </select>
                 </label>
+                <span class="scope-note" x-show="doctorItems().length > 0" x-text="doctorSummary()"></span>
               </div>
-              <button class="btn btn-secondary btn-sm" type="button" @click="loadDiagnostics(diagnosticsProjectId)">Refresh</button>
+              <button class="btn btn-secondary btn-sm" type="button" :disabled="doctorLoading()" @click="loadDoctor(diagnosticsProjectId)"><svg class="icon icon-sm"><use href="#i-refresh"></use></svg><span x-text="doctorLoading() ? 'Checking…' : 'Check again'"></span></button>
             </div>
-            <template x-if="diagnosticsLoading && !diagnosticsReport">
-              <div class="state">Running diagnostics…</div>
-            </template>
             <template x-if="diagnosticsError">
               <div class="state state-error" role="alert">
                 <span x-text="diagnosticsError"></span>
-                <button class="btn btn-secondary btn-sm" type="button" @click="loadDiagnostics(diagnosticsProjectId)">Retry</button>
+                <button class="btn btn-secondary btn-sm" type="button" @click="loadDoctor(diagnosticsProjectId)">Retry</button>
               </div>
             </template>
-            <template x-if="diagnosticsReport">
-              <div class="workspace-stack">
-                <div class="diagnostic-report-meta">
-                  <span class="scope-badge" x-text="'Generated ' + (formatRelativeShort(diagnosticsReport?.generated_at) || 'just now')"></span>
-                  <span class="scope-note" x-text="diagnosticsReport?.summary || ''"></span>
-                </div>
-                <template x-if="(diagnosticsReport?.diagnostics || []).length === 0">
-                  <div class="state state-sm">No configuration issues detected.</div>
-                </template>
-                <div class="diagnostic-list" x-show="(diagnosticsReport?.diagnostics || []).length > 0">
-                  <template x-for="diag in (diagnosticsReport?.diagnostics || [])" :key="diagnosticKey(diag)">
-                    <article class="diagnostic-card" :class="{ selected: selectedDiagnosticId === diagnosticKey(diag) }">
-                      <div class="diagnostic-card-head">
-                        <span class="status-pill" :class="diagnosticSeverityClass(diag.severity)" x-text="diag.severity || 'info'"></span>
-                        <span class="family-tag" x-text="diag.category || 'general'"></span>
-                        <h3 class="diagnostic-title" x-text="diag.title"></h3>
-                      </div>
-                      <p class="diagnostic-summary" x-text="diag.summary"></p>
-                      <div class="diagnostic-recommendation" x-show="diag.recommendation">
-                        <span class="metric-label">Recommendation</span>
-                        <span x-text="diag.recommendation || ''"></span>
-                      </div>
-                      <div class="evidence-chip-row" x-show="(diag.evidence_refs || []).length > 0">
-                        <span class="metric-label">Evidence</span>
-                        <template x-for="(ref, ri) in (diag.evidence_refs || [])" :key="'diag-ref-' + ri">
-                          <button class="evidence-chip mono" type="button" :disabled="!canOpenEvidence(ref)" :title="canOpenEvidence(ref) ? 'Open this session' : null" @click="openEvidence(ref)" x-text="ref"></button>
-                        </template>
-                      </div>
-                    </article>
-                  </template>
-                </div>
+            <template x-if="doctorLoading() && doctorItems().length === 0">
+              <div class="state">Looking for repeated problems in your history…</div>
+            </template>
+            <template x-if="!doctorLoading() && !diagnosticsError && doctorItems().length === 0">
+              <div class="first-run">
+                <h2 class="section-title">No repeated problems found</h2>
+                <p>Doctor reads your agent sessions and looks for tests that keep failing, files that are read again and again, broken setup steps and answers that were cut off. It needs several sessions in a project to see a pattern.</p>
               </div>
             </template>
+            <div class="doctor-list">
+              <template x-for="item in visibleDoctorItems()" :key="item.key">
+                <article class="doctor-card" :class="{ 'doctor-fix': item.level === 'fix' }">
+                  <div class="doctor-head">
+                    <span class="doctor-level" x-text="item.level === 'fix' ? 'Fix this' : 'Keep an eye on'"></span>
+                    <span class="scope-note" x-text="[item.kind, item.project].filter(Boolean).join(' · ')"></span>
+                  </div>
+                  <h2 class="doctor-title" x-text="item.title"></h2>
+                  <dl class="doctor-body">
+                    <dt>What happens</dt><dd x-text="item.what"></dd>
+                    <dt x-show="item.fix">How to fix it</dt><dd x-show="item.fix" x-text="item.fix"></dd>
+                    <dt x-show="item.check">How to check</dt><dd x-show="item.check" x-text="item.check"></dd>
+                  </dl>
+                  <div class="doctor-actions">
+                    <button class="btn btn-primary btn-sm" type="button" x-show="item.action" @click="runDoctorAction(item)" x-text="item.action?.label || ''"></button>
+                    <template x-for="(ref, ri) in item.refs.slice(0, 3)" :key="item.key + ref">
+                      <button class="btn btn-secondary btn-sm" type="button" @click="openEvidence(ref)" x-text="ri === 0 ? 'Open a session' : 'Example ' + (ri + 1)"></button>
+                    </template>
+                    <button class="link-btn" type="button" x-show="item.rec" :disabled="homeRemediationBusy" @click="dismissHomeRemediation(item.rec)">Dismiss</button>
+                  </div>
+                  <details class="advanced" x-show="item.more">
+                    <summary>How this was measured</summary>
+                    <p class="scope-note" x-text="item.more"></p>
+                  </details>
+                </article>
+              </template>
+            </div>
+            <button class="link-btn" type="button" x-show="doctorItems().length > visibleDoctorItems().length" @click="doctorShowAll = true" x-text="'Show ' + (doctorItems().length - visibleDoctorItems().length) + ' more'"></button>
           </div>
         </section>
       </main>
@@ -5819,6 +5821,22 @@
       <div class="confirm-actions">
         <button class="btn btn-secondary btn-sm" type="button" @click="cancelRemoveProject()" :disabled="removeProjectBusy">Cancel</button>
         <button class="btn btn-danger btn-sm" type="button" @click="confirmRemoveProject()" :disabled="removeProjectBusy"><svg class="icon icon-sm"><use href="#i-trash"></use></svg><span x-text="removeProjectBusy ? 'Removing…' : 'Remove from index'"></span></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="confirm-backdrop" x-show="execConfirmOpen" x-cloak @click.self="execConfirmOpen = false" @keydown.escape.window="execConfirmOpen = false">
+    <div class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="exec-title" aria-describedby="exec-desc">
+      <h2 class="confirm-title" id="exec-title">Run model-written code on this computer?</h2>
+      <p class="confirm-text" id="exec-desc">To check the answers, Palinex runs the code that the models write against unit tests.</p>
+      <ul class="confirm-list">
+        <li>It runs in a temporary folder, with a time limit and a reduced set of environment variables.</li>
+        <li>It is <strong>not</strong> a security sandbox. The code has the same rights as you.</li>
+        <li>Palinex remembers your choice. You can change it in Advanced settings.</li>
+      </ul>
+      <div class="confirm-actions">
+        <button class="btn btn-secondary btn-sm" type="button" @click="execConfirmOpen = false">Cancel</button>
+        <button class="btn btn-primary btn-sm" type="button" @click="setAllowLocalExec(true); execConfirmOpen = false; $data[execConfirmThen]()">Allow and run</button>
       </div>
     </div>
   </div>
