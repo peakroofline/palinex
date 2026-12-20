@@ -28,6 +28,11 @@ const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
+// Git keeps all worktree metadata in the shared repository. Adding, removing and
+// pruning worktrees at the same time can delete another run's metadata while it
+// is still being created, so serialize those metadata commands while tests keep
+// running in parallel.
+static WORKTREE_GIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn git_command(repo: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -1062,19 +1067,24 @@ impl WorktreeGuard {
             let _ = std::fs::remove_dir_all(&worktree_path);
         }
         let path_str = worktree_path.to_string_lossy().to_string();
-        let output = git_command(
-            repo_path,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--quiet",
-                &path_str,
-                base_commit,
-            ],
-        )
-        .output()
-        .context("failed to run git worktree add")?;
+        let output = {
+            let _lock = WORKTREE_GIT_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            git_command(
+                repo_path,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--quiet",
+                    &path_str,
+                    base_commit,
+                ],
+            )
+            .output()
+            .context("failed to run git worktree add")?
+        };
         if !output.status.success() {
             let _ = std::fs::remove_dir_all(&worktree_path);
             return Err(anyhow!(
@@ -1100,6 +1110,9 @@ impl WorktreeGuard {
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
         let path_str = self.worktree_path.to_string_lossy().to_string();
+        let _lock = WORKTREE_GIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = git_command(
             &self.repo_path,
             &["worktree", "remove", "--force", &path_str],
@@ -2396,6 +2409,34 @@ mod tests {
         assert!(!path.exists());
         let worktrees = git_text(&fixture.repo, &["worktree", "list", "--porcelain"]).unwrap();
         assert_eq!(worktrees.matches("worktree ").count(), 1);
+    }
+
+    #[test]
+    fn worktree_guards_create_and_remove_together() {
+        let fixture = make_episode_repo("guard_parallel", FIXED, true);
+        let repo = fixture.repo.clone();
+        let base = fixture.base.clone();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let repo = repo.clone();
+                    let base = base.clone();
+                    scope.spawn(move || {
+                        for _ in 0..3 {
+                            let guard = WorktreeGuard::create(&repo, &base).unwrap();
+                            assert!(guard.path().join("calc.py").exists());
+                            drop(guard);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        let worktrees = git_text(&fixture.repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq_worktree_count(&worktrees);
+        assert!(git_status_clean(&fixture.repo));
     }
 
     #[test]

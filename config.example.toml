@@ -49,3 +49,8 @@ enabled = true
 [sources.copilot_cli]
 enabled = true
 # paths = ["~/.copilot/session-state"]
+
+# Optional. You can also set this in Settings. It wins over FIREWORKS_API_KEY.
+# [fireworks]
+# api_key = "fw_..."
+# model = "auto"

@@ -8,7 +8,7 @@ use axum::{
 };
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::activity;
 use crate::adapters::{recompute_project_attributions, run_full_scan};
@@ -48,10 +48,18 @@ pub struct ScanRuntimeStatus {
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
-    pub fireworks: FireworksClient,
+    /// Replaced when the user saves a key in Settings.
+    pub fireworks_client: Arc<RwLock<FireworksClient>>,
     pub config: AppConfig,
     pub scan_status: Arc<Mutex<ScanRuntimeStatus>>,
     pub demo_mode: bool,
+}
+
+impl AppState {
+    /// The Fireworks client with the current key and model.
+    pub fn fireworks(&self) -> FireworksClient {
+        self.fireworks_client.read().unwrap().clone()
+    }
 }
 
 /// Run a heavy read-only analytics query on a dedicated read-only WAL
@@ -356,6 +364,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(semantic::api::routes())
         .merge(project_intel::routes())
         .merge(crate::raven::routes())
+        .merge(crate::fireworks_settings::routes())
         .fallback(serve_static)
         .with_state(state)
 }
@@ -363,7 +372,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let background_scan = state.scan_status.lock().unwrap().clone();
     let db_path = state.db.path.to_string_lossy().to_string();
-    let fireworks_configured = state.fireworks.is_configured();
+    let fireworks_configured = state.fireworks().is_configured();
     let openrouter_configured = AppConfig::load()
         .unwrap_or_default()
         .openrouter
@@ -385,6 +394,10 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 obj.insert(
                     "openrouter_configured".to_string(),
                     serde_json::Value::Bool(openrouter_configured),
+                );
+                obj.insert(
+                    "demo_mode".to_string(),
+                    serde_json::Value::Bool(state.demo_mode),
                 );
             }
             (StatusCode::OK, Json(json)).into_response()
@@ -652,8 +665,8 @@ async fn api_semantic_status(
     };
     match semantic_dev::get_semantic_status(
         &conn,
-        state.fireworks.is_configured(),
-        &state.fireworks.base_url,
+        state.fireworks().is_configured(),
+        &state.fireworks().base_url,
         &range,
         &scope,
     ) {
@@ -834,16 +847,16 @@ async fn api_workload_refine(State(state): State<Arc<AppState>>, body: Bytes) ->
             }
         }
     };
-    if !state.fireworks.semantic_ready() {
+    if !state.fireworks().semantic_ready() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required)"
+                "error": "Fireworks is not configured. Add an API key in Settings"
             })),
         )
             .into_response();
     }
-    let model = match state.fireworks.config.model_or_err() {
+    let model = match state.fireworks().config.model_or_err() {
         Ok(model) => model.to_string(),
         Err(err) => {
             return (
@@ -854,9 +867,10 @@ async fn api_workload_refine(State(state): State<Arc<AppState>>, body: Bytes) ->
         }
     };
     let cancel = CancellationToken::new();
+    let fireworks = state.fireworks();
     match workload::refine_workload_fingerprint(
         state.db.conn.clone(),
-        &state.fireworks,
+        &fireworks,
         &model,
         req.from.as_deref(),
         req.to.as_deref(),

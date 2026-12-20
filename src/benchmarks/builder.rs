@@ -55,7 +55,7 @@ pub fn list_benchmarks(conn: &Connection) -> Result<Vec<Benchmark>> {
         "SELECT b.id, b.name, b.description, b.version, b.origin, b.language,
                 b.created_at, b.updated_at,
                 (SELECT COUNT(*) FROM benchmark_tasks t WHERE t.benchmark_id = b.id),
-                EXISTS(SELECT 1 FROM benchmark_tasks t WHERE t.benchmark_id = b.id AND t.verification_type = 'git_patch_test')
+                EXISTS(SELECT 1 FROM benchmark_tasks t WHERE t.benchmark_id = b.id AND t.verification_type IN ('git_patch_test','python_exec'))
          FROM benchmarks b
          ORDER BY b.created_at DESC, b.id DESC",
     )?;
@@ -69,7 +69,7 @@ pub fn get_benchmark_row(conn: &Connection, benchmark_id: i64) -> Result<Option<
             "SELECT b.id, b.name, b.description, b.version, b.origin, b.language,
                     b.created_at, b.updated_at,
                     (SELECT COUNT(*) FROM benchmark_tasks t WHERE t.benchmark_id = b.id),
-                    EXISTS(SELECT 1 FROM benchmark_tasks t WHERE t.benchmark_id = b.id AND t.verification_type = 'git_patch_test')
+                    EXISTS(SELECT 1 FROM benchmark_tasks t WHERE t.benchmark_id = b.id AND t.verification_type IN ('git_patch_test','python_exec'))
              FROM benchmarks b WHERE b.id = ?1",
             params![benchmark_id],
             row_to_benchmark,
@@ -1292,6 +1292,7 @@ mod tests {
                     finish_reason: Some("stop".to_string()),
                     model: "mock".to_string(),
                     latency_ms: 1,
+                    cost_usd: None,
                 })
             })
         }

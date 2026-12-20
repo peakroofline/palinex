@@ -411,17 +411,17 @@ async fn api_compile_benchmark(
         }
     };
     let model = state
-        .fireworks
+        .fireworks()
         .config
         .model
         .clone()
         .unwrap_or_else(|| "unconfigured".to_string());
-    let backend: Option<&dyn SemanticBackend> =
-        if state.fireworks.semantic_ready() && !request.dry_run {
-            Some(&state.fireworks)
-        } else {
-            None
-        };
+    let fireworks = state.fireworks();
+    let backend: Option<&dyn SemanticBackend> = if fireworks.semantic_ready() && !request.dry_run {
+        Some(&fireworks)
+    } else {
+        None
+    };
     match crate::benchmarks::grounded::compile_benchmark_from_environment_with_context(
         state.db.conn.clone(),
         backend,

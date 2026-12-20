@@ -29,7 +29,7 @@ function splitBenchmarkDescription(raw) {
 }
 
 function cleanBenchmarkDescription(raw) {
-  return splitBenchmarkDescription(raw).description;
+  return splitBenchmarkDescription(raw).description.replace("Executable Python stdlib capability benchmark (capability_executable); separate from structured JSON reasoning suites.", "Five small Python tasks. Unit tests check every answer.");
 }
 
 let hourlyReq = 0;
@@ -552,6 +552,18 @@ function familyLabel(family) {
   return FAMILY_LABELS[family] || FAMILY_LABELS.other;
 }
 
+const HARNESS_NAMES = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  opencode: "OpenCode",
+  vibe: "Vibe",
+  "gemini-cli": "Gemini CLI",
+};
+
+// How long a replay of a run takes on screen.
+const RACE_SECONDS = 9;
+
 function palinexApp() {
   const charts = {
     daily: null,
@@ -583,17 +595,23 @@ function palinexApp() {
   let backgroundScanTimer = null;
   let handoffCopiedTimer = null;
   let toastTimer = null;
+  let raceTimer = null;
+  let trendCompareReq = 0;
   let hashHandler = null;
   let nowTimer = null;
 
   let initialTheme = "dark";
   let initialCollapsed = false;
   let initialDateRange = { kind: "all", from: "", to: "" };
-  let initialCompareMode = "none";
+  let initialCompareMode = "previous";
+  let initialNextCards = true;
+  let initialLocalExec = false;
   try {
     const savedTheme = localStorage.getItem("palinex-theme");
     if (savedTheme === "light" || savedTheme === "dark") initialTheme = savedTheme;
     initialCollapsed = localStorage.getItem("palinex-sidebar") === "collapsed";
+    initialNextCards = localStorage.getItem("palinex-next-cards") !== "hidden";
+    initialLocalExec = localStorage.getItem("palinex-allow-local-exec") === "yes";
     const savedRange = JSON.parse(localStorage.getItem("palinex-date-range") || "null");
     // Only periods that have a button; older versions offered more.
     if (["24h", "7d", "30d", "90d", "365d"].includes(savedRange?.kind)) {
@@ -611,7 +629,7 @@ function palinexApp() {
     sidebarMobileOpen: false,
     view: "home",
     activityTab: "timeline",
-    experimentsTab: "benchmarks",
+    experimentsTab: "runs",
     settingsTab: "sources",
     insightsSection: "insights",
     selectedProjectId: null,
@@ -637,7 +655,6 @@ function palinexApp() {
     homeRemediation: [],
     homeRemediationLoading: false,
     homeRemediationBusy: false,
-    expandedHomeRemediation: null,
     recallResults: [],
     memoryDraftBusy: false,
     memoryMachineLocal: "",
@@ -651,11 +668,23 @@ function palinexApp() {
     homeDetailSessionsLoading: false,
     homeDetailSessionsError: "",
     nowTick: Date.now(),
+    nextCardsOn: initialNextCards,
+    // Long lists that the user opened, by name.
+    openLists: {},
+    homeRace: null,
+    harnesses: [],
+    harnessesLoading: false,
+    harnessesLoaded: false,
+    modelsTouched: false,
+    trendComparison: null,
+    trendComparisonNote: "",
+    doctorCount: null,
+    doctorTop: "",
+    doctorShowAll: false,
     diagnosticsReport: null,
     diagnosticsLoading: false,
     diagnosticsError: "",
     diagnosticsProjectId: "",
-    selectedDiagnosticId: null,
     pythonExecName: "",
     pythonExecBusy: false,
     pythonExecError: "",
@@ -737,6 +766,13 @@ function palinexApp() {
     sessionRavenBusy: false,
     sessionRavenEvidenceOpen: false,
     sessionRavenShowAllEvidence: false,
+
+    fireworksSettings: null,
+    fireworksApiKey: "",
+    fireworksModel: "",
+    fireworksBusy: false,
+    fireworksError: "",
+    fireworksNotice: "",
 
     openrouterSettings: null,
     openrouterLoading: false,
@@ -905,16 +941,12 @@ function palinexApp() {
     optimizerDiffMode: "unified",
     optimizerRequestedArtifactId: null,
 
-    benchTabOptions: [
-      { key: "library", label: "Library" },
-      { key: "create", label: "Create" },
-      { key: "runs", label: "Live runs" },
-      { key: "results", label: "Results" },
-    ],
     benchCreateModeOptions: [
-      { key: "description", label: "From description" },
-      { key: "session", label: "From session" },
-      { key: "import", label: "Import JSON/JSONL" },
+      { key: "python", label: "Python coding tests", note: "Ready-made, no key needed to create" },
+      { key: "personal", label: "Match my usage", note: "General tasks, mixed like your own work" },
+      { key: "description", label: "From a description", note: "Say what to test; Fireworks writes the tasks" },
+      { key: "session", label: "From a past session", note: "Turn one agent session into a task" },
+      { key: "import", label: "Import a file", note: "JSON or JSONL" },
     ],
     benchTab: "library",
     benchmarks: [],
@@ -924,7 +956,23 @@ function palinexApp() {
     benchDetail: null,
     benchDetailLoading: false,
     benchDetailError: "",
-    benchAllowLocalExec: false,
+    benchAllowLocalExec: initialLocalExec,
+    execConfirmOpen: false,
+    runMode: "models",
+    runPick: "python",
+    runPresets: {
+      python: { title: "Quick Python tests", note: "5 small tasks, done in a minute or two", tasks: 5 },
+      hard: { title: "Hard Python tests", note: "6 demanding tasks that separate models. Takes minutes", tasks: 6 },
+    },
+    racePlaying: false,
+    raceClock: 0,
+    raceAutoPlayed: false,
+    execConfirmThen: "startTest",
+    runShowAllSets: false,
+    runPreparing: false,
+    runPageReady: false,
+    modelPickerOpen: false,
+    exampleRun: null,
     benchAdvisor: null,
     benchAdvisorLoading: false,
     benchAdvisorError: "",
@@ -944,7 +992,7 @@ function palinexApp() {
     benchEditingTasks: false,
     benchTaskDrafts: {},
     benchSaveBusy: false,
-    benchCreateMode: "description",
+    benchCreateMode: "python",
     benchCreateName: "",
     benchCreateDescription: "",
     benchCreateCount: 3,
@@ -969,9 +1017,9 @@ function palinexApp() {
     arenaSelectedModels: {},
     arenaCustomModel: "",
     arenaAttempts: 1,
-    arenaConcurrency: 2,
-    arenaMaxTokens: 2048,
-    arenaSpendCap: 1,
+    arenaConcurrency: 8,
+    arenaMaxTokens: 24576,
+    arenaSpendCap: 2,
     arenaExecutionMode: "patch",
     arenaMaxTurns: 8,
     arenaAllowDraftExperimental: false,
@@ -1002,8 +1050,8 @@ function palinexApp() {
       { key: "open_weight_best", label: "Open-weight only" },
     ],
     leaderboardModeOptions: [
-      { key: "matched", label: "Matched comparison" },
-      { key: "exploratory", label: "All runs (exploratory)" },
+      { key: "matched", label: "Same tasks only" },
+      { key: "exploratory", label: "All runs" },
     ],
     leaderboardBenchmarkId: "",
     leaderboardObjective: "best_quality",
@@ -1099,8 +1147,9 @@ function palinexApp() {
       nowTimer = setInterval(() => {
         this.nowTick = Date.now();
       }, 30000);
-      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings()]);
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings()]);
       await this.applyRoute();
+      await this.loadDoctorCount();
     },
 
     destroy() {
@@ -1267,17 +1316,977 @@ function palinexApp() {
       });
     },
 
+    // ---- Navigation: one question per page ----
+
+    navSection() {
+      if (this.view === "experiments") return "compare";
+      if (this.view === "activity") {
+        if (this.activityTab === "sessions") return "sessions";
+        return this.activityTab === "insights" ? "doctor" : "trends";
+      }
+      return this.view;
+    },
+
+    compareTab() {
+      if (this.experimentsTab === "leaderboard") return "results";
+      if (this.experimentsTab === "environments") return "replay";
+      if (this.experimentsTab === "benchmarks") return this.benchTab === "results" ? "results" : "sets";
+      return "run";
+    },
+
     pageTitle() {
       const titles = {
         home: "Home",
         projects: "Projects",
-        activity: "Activity",
-        experiments: "Experiments",
-        search: "Search",
+        sessions: "Sessions",
+        compare: "Compare models",
         doctor: "Doctor",
+        trends: "Trends",
         settings: "Settings",
       };
-      return titles[this.view] || "Palinex";
+      return titles[this.navSection()] || "Palinex";
+    },
+
+    pageQuestion() {
+      const questions = {
+        home: "Your coding agents at a glance",
+        projects: "Where was I, and how do I hand it over?",
+        sessions: this.selectedSessionId ? "" : "What did the agent do?",
+        compare: "Which model is best for my work?",
+        doctor: "What keeps going wrong, and how do I fix it?",
+        trends: "How is my usage changing?",
+        settings: "Agents, keys and data",
+      };
+      return questions[this.navSection()] || "";
+    },
+
+    // ---- Home: first run and next steps ----
+
+    isFirstRun() {
+      if (!this.status || !this.overview || !this.projectsLoaded) return false;
+      if (this.projects.length || Number(this.overview.total_sessions) > 0) return false;
+      return !(this.status.sources || []).some((s) => Number(s.sessions) > 0);
+    },
+
+    // Home shows your largest comparison of coding agents, or else of plain
+    // models. The demo and a new installation show the recorded one.
+    async loadHomeRace() {
+      try {
+        if (!this.isDemoMode()) {
+          await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
+          const best = this.arenaFinishedRuns()
+            .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
+            .map((r) => ({ ...r, agents: r.models.filter((m) => this.harnessOf(m)).length > 1 }))
+            .sort((a, b) => Number(b.agents) - Number(a.agents) || b.completed_requests - a.completed_requests || b.id - a.id)[0];
+          if (best && best.id !== this.homeRace?.run?.id) {
+            this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
+          }
+        }
+      } catch {}
+      if (!this.homeRace) {
+        await this.loadExampleRun();
+        this.homeRace = this.exampleRun;
+      }
+      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (this.view === "home" && this.homeRace && !calm && !this.raceAutoPlayed) {
+        this.raceAutoPlayed = true;
+        this.playRace();
+      }
+    },
+
+    homeRaceLabel() {
+      const race = this.homeRace;
+      if (!race) return "";
+      if (race.example) return "Find the best model · recorded example, December 21, 2026";
+      const name = (this.benchmarks || []).find((b) => b.id === race.run.benchmark_id)?.name;
+      return "Find the best model · your largest test" + (name ? ", " + this.headingText(name) : "");
+    },
+
+    setNextCards(on) {
+      this.nextCardsOn = Boolean(on);
+      try {
+        localStorage.setItem("palinex-next-cards", on ? "shown" : "hidden");
+      } catch {}
+      if (on) this.loadHomeRace();
+      else this.setToast("Hidden. You can show it again in Settings.");
+    },
+
+    // Some agents record their own notifications as the last request.
+    lastObjective(intel = this.homeIntel) {
+      const text = this.headingText(intel?.last_objective || "").trim();
+      return /^([<{[]|Base directory for this skill)/.test(text) ? "" : text;
+    },
+
+    firstOf(list, name, count) {
+      const all = list || [];
+      return this.openLists[name] ? all : all.slice(0, count);
+    },
+
+    // The part of a command that says what it does. The tooltip has all of it.
+    shortCommand(command) {
+      const text = String(command || "").replace(/\s+/g, " ").trim();
+      if (!text) return "—";
+      const setup = /^(cd|call|set|export|echo|git|source)\s|vcvars|^\$?\w+=/i;
+      const parts = text
+        .split(/\s*(?:&&|;)\s*/)
+        .map((part) => part.replace(/\s*(?:2>&1)?\s*\|.*$/, "").replace(/\s*2>&1.*$/, "").replace(/^[\s'"`(]+|[\s'"`)]+$/g, ""))
+        .filter((part) => part && !setup.test(part));
+      return parts.find((part) => /\b(test|pytest|check|build|lint|clippy)\b/i.test(part)) || parts[0] || text;
+    },
+
+    attributionRows() {
+      const cells = this.harnessAttribution?.cells || [];
+      return cells.slice().sort((a, b) => b.sessions - a.sessions);
+    },
+
+    environmentTitle(env) {
+      const spec = this.safeJsonParse(env?.spec_json) || {};
+      return this.lastObjective({ last_objective: spec.session_title || spec.objective }) || this.headingText(env?.name || "");
+    },
+
+    environmentStatus(env) {
+      const labels = { candidate: "Not checked yet", draft: "Not checked yet", ready: "Ready to check", verified: "Checked", failed: "Check failed" };
+      return labels[env?.status] || env?.status || "—";
+    },
+
+    // Ranking counts only complete answers, so a model that is cut off often
+    // can still lead. Say how many answers are missing.
+    leaderboardPickWarning() {
+      const row = (this.leaderboard?.models || []).find((m) => m.model === this.leaderboardDailyDriver()?.model);
+      if (!row?.errors) return "";
+      return row.errors + " of its " + pluralize(row.errors + row.attempts, "answer") + " were missing or cut off. They do not count in the pass rate here.";
+    },
+
+    // ---- Doctor: one list of problems ----
+
+    plainText(text) {
+      return String(text || "")
+        .replace(/`/g, "")
+        .replace(/(\d+) ([a-z]+)\((?:s|es)\)/gi, (_, n, word) => pluralize(Number(n), word, /(?:s|x|ch|sh)$/i.test(word) ? word + "es" : word + "s"))
+        .replace(/([a-z]+)\(s\)/gi, "$1s")
+        .replace(/>=\s*(\d+)/g, "at least $1")
+        .replace(/project #(\d+)/gi, (match, id) => this.projects.find((p) => String(p.id) === id)?.name || match);
+    },
+
+    doctorCategory(category) {
+      const c = String(category || "");
+      if (c.startsWith("repeated_context_read")) return "reads";
+      if (c.startsWith("verification_friction")) return "checks";
+      if (c.startsWith("recurring_setup_failure")) return "setup";
+      if (c === "output_budget" || c === "output_truncation") return "output";
+      return c;
+    },
+
+    // Findings about one file or command come first. A general finding of the
+    // same kind is added to the first of them, so nothing is listed twice.
+    doctorItems(recs = this.homeRemediation, diags = this.diagnosticsReport?.diagnostics) {
+      const kinds = {
+        reads: "Files read again and again",
+        checks: "Failing checks",
+        setup: "Broken setup steps",
+        output: "Answers cut off",
+      };
+      const actions = {
+        reads: { label: "Create a file map", artifact: "repo_map" },
+        checks: { label: "Draft AGENTS.md", artifact: "agents_md" },
+        setup: { label: "Draft AGENTS.md", artifact: "agents_md" },
+        output: { label: "Compare models", compare: true },
+      };
+      const opens = (refs) => (refs || []).filter((ref) => this.canOpenEvidence(ref));
+      const items = (recs || []).map((rec) => {
+        const category = this.doctorCategory(rec.category);
+        const m = rec.baseline_metric || {};
+        let title = this.plainText(rec.problem_description);
+        let what = this.plainText(rec.observed_impact);
+        let fix = this.plainText(rec.proposed_intervention);
+        let check = this.plainText(rec.verification_method);
+        if (category === "reads" && m.path && m.read_count) {
+          title = String(m.path).split(/[\\/]/).pop() + " was read " + this.fmtNum(m.read_count) + " times";
+          what = "Agents opened " + m.path + " in " + pluralize(m.session_count, "session") + ". Every read costs tokens again.";
+          fix = "Describe this file in a short map of the project, or start new sessions from a handoff. Update the text when the file changes.";
+          check = "Work as usual for some sessions, then look here again. The number of reads per session should go down.";
+        } else if (category === "checks" && m.command) {
+          const total = Number(m.failure_count || 0) + Number(m.success_count || 0);
+          title = m.command + " failed " + this.fmtNum(m.failure_count) + " of " + pluralize(total, "time");
+          what = "Agents run this command to check their work. When it fails for a reason outside the task, they lose time on it.";
+          fix = "Run " + m.command + " yourself and repair what stops it. Then write the exact command, and what it needs, into AGENTS.md.";
+          check = "Run " + m.command + " again. Then see if the failures stop in new sessions.";
+        } else if (category === "setup" && m.failure_signature) {
+          title = "\"" + m.failure_signature + "\" came back " + pluralize(m.occurrence_count, "time");
+          what = "Agents hit the same error in " + pluralize((m.supporting_sessions || []).length, "session") + ". Each time they had to find a way around it.";
+          // The next command that worked is often unrelated. Offer it only
+          // when it helped more than once and can be read at a glance.
+          const recipe = m.recovery_recipe || {};
+          const command = String(recipe.command || "");
+          fix = Number(recipe.successful_observations) > 1 && command && command.length <= 100
+            ? "This command worked after the error in more than one session: " + command + ". Check that it fits, then write it into AGENTS.md."
+            : "Open a session to see the cause. Then write the setup step that works into AGENTS.md.";
+          check = "Work as usual for some sessions, then look here again.";
+        }
+        // Old or small problems stay in the list, but do not ask for action.
+        const count = Number(m.read_count || m.failure_count || m.occurrence_count || 0);
+        const seen = Date.parse(m.latest_observation_at || "");
+        const recent = Number.isNaN(seen) || Date.now() - seen < 30 * 86400000;
+        const large = category !== "reads" || Number(m.repeated_read_sessions) >= 5;
+        return {
+          key: "rec-" + rec.recommendation_id,
+          rec,
+          category,
+          level: ["actionable", "regressed"].includes(rec.state) && recent && large ? "fix" : "watch",
+          count,
+          kind: kinds[category] || category.replace(/_/g, " "),
+          projectId: rec.project_id || null,
+          project: this.projects.find((p) => p.id === rec.project_id)?.name || "",
+          title,
+          what,
+          fix,
+          check,
+          more: this.plainText(rec.observed_impact),
+          refs: opens(rec.evidence_refs),
+          action: actions[category] || null,
+        };
+      });
+      for (const diag of diags || []) {
+        const category = this.doctorCategory(diag.category);
+        const same = items.find((item) => item.category === category);
+        if (same) {
+          same.more += " Overall: " + this.plainText(diag.summary);
+          continue;
+        }
+        items.push({
+          key: "diag-" + this.diagnosticKey(diag),
+          rec: null,
+          category,
+          level: ["critical", "high", "error"].includes(String(diag.severity).toLowerCase()) ? "fix" : "watch",
+          count: 0,
+          kind: kinds[category] || category.replace(/_/g, " "),
+          projectId: null,
+          project: "",
+          title: this.plainText(diag.title),
+          what: this.plainText(diag.summary),
+          fix: this.plainText(diag.recommendation),
+          check: "",
+          more: "",
+          refs: opens(diag.evidence_refs),
+          action: actions[category] || null,
+        });
+      }
+      return items.sort((a, b) => Number(b.level === "fix") - Number(a.level === "fix") || b.count - a.count);
+    },
+
+    visibleDoctorItems() {
+      const items = this.doctorItems();
+      return this.doctorShowAll ? items : items.slice(0, 8);
+    },
+
+    doctorLoading() {
+      return this.homeRemediationLoading || this.diagnosticsLoading;
+    },
+
+    doctorSummary() {
+      const items = this.doctorItems();
+      const fixes = items.filter((i) => i.level === "fix").length;
+      const rest = items.length - fixes;
+      return pluralize(fixes, "problem") + " to fix" + (rest ? " · " + rest + " to keep an eye on" : "");
+    },
+
+    doctorHeadline() {
+      if (this.doctorCount === null) return "Checking your history…";
+      return this.doctorCount > 0 ? pluralize(this.doctorCount, "problem") + " to fix" : "Nothing urgent";
+    },
+
+    setDoctorCount(items) {
+      const fixes = items.filter((i) => i.level === "fix");
+      this.doctorCount = fixes.length;
+      this.doctorTop = (fixes[0] || items[0])?.title || "";
+    },
+
+    async loadDoctor(projectId = this.diagnosticsProjectId) {
+      await Promise.all([this.loadHomeRemediation(projectId), this.loadDiagnostics(projectId)]);
+      if (!this.diagnosticsProjectId && !this.diagnosticsError) this.setDoctorCount(this.doctorItems());
+    },
+
+    // For the menu and Home. It does not touch what the Doctor page shows.
+    async loadDoctorCount() {
+      if (this.view === "doctor" || !this.projects.length) return;
+      try {
+        const [recs, report] = await Promise.all([
+          fetchJson("/api/remediation?limit=100"),
+          fetchJson("/api/diagnostics"),
+        ]);
+        this.setDoctorCount(this.doctorItems(recs?.recommendations || [], report?.diagnostics || []));
+      } catch {
+        this.doctorCount = 0;
+      }
+    },
+
+    runDoctorAction(item) {
+      if (!item?.action) return;
+      if (item.action.compare) {
+        this.setExperimentsTab("runs");
+        return;
+      }
+      const projectId = item.projectId || Number(this.diagnosticsProjectId) || this.homeProject()?.id;
+      this.openOptimizerForProject(projectId, item.action.artifact);
+    },
+
+    // ---- Fireworks key ----
+
+    fireworksStatusLabel() {
+      const s = this.fireworksSettings;
+      if (!s) return "…";
+      if (!s.configured) return "No key";
+      return s.source === "env" ? "Key from environment" : "Key saved";
+    },
+
+    applyFireworksSettings(data) {
+      this.fireworksSettings = data || {};
+      this.fireworksModel = data?.configured ? data.model || "" : "";
+    },
+
+    async loadFireworksSettings() {
+      try {
+        this.applyFireworksSettings(await fetchJson("/api/settings/fireworks"));
+      } catch (err) {
+        this.fireworksError = "Could not load the Fireworks settings: " + err.message;
+      }
+    },
+
+    async postFireworks(path, body) {
+      return fetchJson("/api/settings/fireworks" + path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    },
+
+    // Check first, so that a wrong key is never saved.
+    async saveFireworksSettings() {
+      if (this.fireworksBusy) return;
+      this.fireworksBusy = true;
+      this.fireworksError = "";
+      this.fireworksNotice = "";
+      try {
+        const key = this.fireworksApiKey.trim();
+        const test = await this.postFireworks("/test", key ? { api_key: key } : {});
+        if (!test.ok) {
+          this.fireworksError = test.error || "Fireworks did not accept this key.";
+          return;
+        }
+        const body = { model: this.fireworksModel.trim() };
+        if (key) body.api_key = key;
+        this.applyFireworksSettings(await this.postFireworks("", body));
+        this.fireworksApiKey = "";
+        this.fireworksNotice = "Connected. " + pluralize(test.models, "model") + " available.";
+        await this.refreshProviders();
+      } catch (err) {
+        this.fireworksError = "Could not save the key: " + err.message;
+      } finally {
+        this.fireworksBusy = false;
+      }
+    },
+
+    async clearFireworksKey() {
+      if (this.fireworksBusy) return;
+      this.fireworksBusy = true;
+      this.fireworksError = "";
+      this.fireworksNotice = "";
+      try {
+        this.applyFireworksSettings(await this.postFireworks("", { clear_api_key: true, model: "" }));
+        this.fireworksNotice = "The saved key was removed.";
+        await this.refreshProviders();
+      } catch (err) {
+        this.fireworksError = "Could not remove the key: " + err.message;
+      } finally {
+        this.fireworksBusy = false;
+      }
+    },
+
+    async refreshProviders() {
+      this.arenaProviders = null;
+      await Promise.all([this.loadStatus(), this.loadSemanticStatus()]);
+      await this.loadArenaModelsPool();
+    },
+
+    // ---- Run a test ----
+
+    originLabel(origin) {
+      const labels = {
+        python_exec: "Python tests",
+        synthetic: "General tasks",
+        derived: "Based on your history",
+        reconstructed: "From a commit",
+        imported: "Imported",
+      };
+      return labels[origin] || String(origin || "").replace(/_/g, " ");
+    },
+
+    presetTaskSet(key) {
+      const match = key === "hard" ? (b) => b.name === "Hard Python tests" : (b) => b.origin === "python_exec";
+      return (this.benchmarks || []).find(match) || null;
+    },
+
+    allRunTaskCards() {
+      const presets = Object.entries(this.runPresets);
+      const made = presets.map(([key]) => this.presetTaskSet(key)?.id);
+      const cards = presets.map(([key, p]) => ({ key, title: p.title, note: p.note }));
+      for (const b of this.benchmarks || []) {
+        if (made.includes(b.id)) continue;
+        cards.push({ key: b.id, title: this.headingText(b.name), note: pluralize(b.task_count, "task") + " · " + this.originLabel(b.origin) });
+      }
+      return cards;
+    },
+
+    runTaskCards() {
+      const cards = this.allRunTaskCards();
+      if (this.runShowAllSets) return cards;
+      return cards.filter((card, i) => i < 3 || card.key === this.runPick);
+    },
+
+    runHiddenTaskSets() {
+      return this.allRunTaskCards().length - this.runTaskCards().length;
+    },
+
+    pickRunTasks(key) {
+      this.runPick = key;
+      this.arenaStartError = "";
+      const id = key in this.runPresets ? this.presetTaskSet(key)?.id : key;
+      this.benchDetail = null;
+      this.benchSelectedId = id || null;
+      if (id) this.loadBenchmarkDetail(id);
+    },
+
+    // The page opens with tasks chosen: those in the link, or a ready-made set.
+    syncRunPick() {
+      const id = Number(this.benchSelectedId) || null;
+      const preset = Object.keys(this.runPresets).find((key) => id && this.presetTaskSet(key)?.id === id);
+      const known = id && this.benchmarks.some((b) => b.id === id);
+      this.runPick = preset || (known ? id : this.runPick in this.runPresets ? this.runPick : "python");
+      this.benchSelectedId = known ? id : this.presetTaskSet(this.runPick)?.id || null;
+    },
+
+    needsLocalExec() {
+      if (this.runPick in this.runPresets || this.usesHarness()) return true;
+      if (this.benchDetail) return this.benchmarkHasExecutableTasks();
+      return Boolean((this.benchmarks || []).find((b) => b.id === this.runPick)?.has_executable_tasks);
+    },
+
+    setAllowLocalExec(on) {
+      this.benchAllowLocalExec = Boolean(on);
+      try {
+        localStorage.setItem("palinex-allow-local-exec", on ? "yes" : "no");
+      } catch {}
+    },
+
+    // "claude-code:claude-opus-5-5" is a model inside a coding agent.
+    harnessOf(model) {
+      const id = /^(claude-code|codex|antigravity|opencode|vibe|gemini-cli):/.exec(String(model || ""))?.[1];
+      return id ? { id, name: HARNESS_NAMES[id] } : null;
+    },
+
+    usesHarness() {
+      return this.selectedArenaModels().some((m) => this.harnessOf(m));
+    },
+
+    bareModel(model) {
+      const text = String(model || "");
+      return (this.harnessOf(text) ? text.slice(text.indexOf(":") + 1) : text).split("/").pop();
+    },
+
+    shortModel(model) {
+      const harness = this.harnessOf(model);
+      if (!harness) return this.bareModel(model);
+      const name = this.bareModel(model);
+      return harness.name + " " + (harness.id === "claude-code" ? name.replace(/^claude-/, "") : name);
+    },
+
+    async loadHarnesses() {
+      if (this.harnessesLoading || this.harnessesLoaded) return;
+      this.harnessesLoading = true;
+      try {
+        // Most agents are there at once. Some need seconds to list their models.
+        this.harnesses = await fetchJson("/api/arena/harnesses?quick=true");
+        this.selectFirstAgents();
+        await this.loadArenaModelsPool();
+        this.harnesses = await fetchJson("/api/arena/harnesses");
+        this.harnessesLoaded = true;
+      } catch {
+        this.harnesses = this.harnesses || [];
+      } finally {
+        this.harnessesLoading = false;
+      }
+      this.selectFirstAgents();
+      await this.loadArenaModelsPool();
+    },
+
+    selectFirstAgents() {
+      // Start with the model you use most in each agent, at most three.
+      const order = ["claude-code", "antigravity", "opencode", "codex", "vibe", "gemini-cli"];
+      const first = order
+        .map((id) => this.harnesses.find((h) => h.id === id)?.models[0]?.id)
+        .filter(Boolean)
+        .slice(0, 3);
+      if (first.length && !this.modelsTouched) {
+        const selected = {};
+        for (const id of first) selected[id] = true;
+        if (first.length === 1) for (const id of this.harnesses[0].models.slice(1, 3)) selected[id.id] = true;
+        this.arenaSelectedModels = selected;
+      }
+    },
+
+    modelHint(model) {
+      const sessions = this.harnesses.flatMap((h) => h.models).find((m) => m.id === model)?.sessions;
+      if (sessions) return pluralize(sessions, "session") + " in 90 days";
+      return this.harnessOf(model) ? "" : this.arenaModelLabel(model);
+    },
+
+    // Agents first: that is how models are used. Plain API models come after.
+    modelGroups() {
+      const query = this.arenaCustomModel.trim();
+      const pool = this.filteredModelPool();
+      const groups = this.harnesses.map((h) => ({ id: h.id, name: h.name, hint: "", all: pool.filter((m) => this.harnessOf(m)?.id === h.id) }));
+      groups.push({ id: "api", name: "Models without an agent", hint: "One answer from the API, no tools", all: pool.filter((m) => !this.harnessOf(m)) });
+      return groups
+        .filter((g) => g.all.length)
+        .map((g) => {
+          const models = query ? g.all.slice(0, 40) : g.all.filter((m, i) => i < 5 || this.arenaSelectedModels[m]);
+          return { ...g, models, more: g.all.length - models.length };
+        });
+    },
+
+    filteredModelPool() {
+      const query = this.arenaCustomModel.trim().toLowerCase();
+      return this.arenaModelsPool.filter(
+        (m) => !query || m.toLowerCase().includes(query) || this.arenaModelLabel(m).toLowerCase().includes(query)
+      );
+    },
+
+    toggleModelPicker() {
+      this.modelPickerOpen = !this.modelPickerOpen;
+      this.arenaCustomModel = "";
+      if (this.modelPickerOpen) this.$nextTick(() => document.getElementById("model-picker-search")?.focus());
+    },
+
+    arenaIsRunning() {
+      return ["queued", "running"].includes(this.arenaDetail?.run?.status);
+    },
+
+    runBusy() {
+      const abRunning = this.runMode === "context" && ["queued", "running"].includes(this.abDetail?.status);
+      return this.runPreparing || this.arenaStartBusy || this.abStartBusy || this.arenaIsRunning() || abRunning;
+    },
+
+    runButtonLabel() {
+      if (this.runPreparing) return "Preparing tasks…";
+      if (this.arenaStartBusy || this.abStartBusy) return "Starting…";
+      return this.runBusy() ? "Running…" : "Run test";
+    },
+
+    // A scan writes to the same database, and a test would fail while it waits.
+    runBlockedByScan() {
+      return this.scanning || this.backgroundScanning();
+    },
+
+    runSummary() {
+      if (!this.arenaProviders) return "";
+      if (this.runBlockedByScan()) return "Palinex is reading your history. You can run a test when it is done.";
+      if (this.harnessesLoading && !this.arenaAnyProviderConfigured()) return "Looking for coding agents…";
+      if (!this.arenaAnyProviderConfigured()) return "Choose an agent or connect a provider in step 2 first.";
+      const models = this.selectedArenaModels().length;
+      if (!models) return "Choose at least one agent or model.";
+      const tasks = this.runPresets[this.runPick]?.tasks || Number(this.benchmarks.find((b) => b.id === this.runPick)?.task_count || 0);
+      const attempts = Math.max(1, Number(this.arenaAttempts) || 1);
+      const requests = tasks * models * attempts * (this.runMode === "context" ? 2 : 1);
+      const limit = Number(this.arenaSpendCap) > 0 ? "stops at " + this.fmtUsd(this.arenaSpendCap) : "no cost limit";
+      return pluralize(requests, "request") + " · " + limit;
+    },
+
+    // Make a ready-made set on first use, and make sure its tasks can run.
+    async ensureTaskSet() {
+      const preset = this.runPick;
+      if (!(preset in this.runPresets)) return;
+      let id = this.presetTaskSet(preset)?.id;
+      if (!id) {
+        const hard = preset === "hard";
+        const body = hard
+          ? { content: await (await fetch("/hard-python-tests.json")).text(), format: "json" }
+          : { verify_now: true, name: "Python coding tests" };
+        const made = await fetchJson(hard ? "/api/benchmarks/import" : "/api/benchmarks/generate-python-exec", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        id = (made?.benchmark?.benchmark || made?.benchmark)?.id;
+        await this.loadBenchmarks();
+      }
+      await this.loadBenchmarkDetail(id);
+      const ready = () => (this.benchDetail?.tasks || []).some((t) => t.validation_status === "validated");
+      if (!ready()) await this.validateBenchmark();
+      if (!ready()) throw new Error("These tests cannot run here. Install Python 3, or choose other tasks.");
+    },
+
+    async startTest() {
+      if (this.runBusy() || this.runBlockedByScan()) return;
+      this.arenaStartError = "";
+      this.abStartError = "";
+      if (this.needsLocalExec() && !this.benchAllowLocalExec) {
+        this.execConfirmThen = "startTest";
+        this.execConfirmOpen = true;
+        return;
+      }
+      this.stopRace();
+      this.modelPickerOpen = false;
+      this.runPreparing = true;
+      try {
+        await this.ensureTaskSet();
+      } catch (err) {
+        this.arenaStartError = err.message;
+        return;
+      } finally {
+        this.runPreparing = false;
+      }
+      if (this.runMode === "context") {
+        await this.startContextAbRun();
+        return;
+      }
+      await this.startArenaRun();
+      if (this.arenaStartError) return;
+      if (history.replaceState) history.replaceState(null, "", "#/experiments?tab=runs&arena_run=" + this.arenaActiveRunId);
+      this.showRunResult();
+    },
+
+    // Bring the result to the top, so that the whole table is in view.
+    showRunResult() {
+      this.$nextTick(() => document.getElementById("run-result")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    },
+
+    // ---- The race: watch a run live, or replay a finished one ----
+
+    raceVisible() {
+      return this.racePlaying || (this.arenaIsRunning() && this.shownRun() === this.arenaDetail);
+    },
+
+    // One lane per model, one square per answer. In a replay, each model works
+    // through its own answers one after another, at the speed that was recorded.
+    raceLanes(detail = this.shownRun()) {
+      if (!detail) return [];
+      const tasks = detail.tasks || [];
+      const attempts = Math.max(1, Number(detail.run?.attempts_per_task) || 1);
+      // Requests start in a fixed order, so the first open ones are running.
+      const active = new Set();
+      if (!this.racePlaying && ["queued", "running"].includes(detail.run?.status)) {
+        const done = new Set((detail.results || []).map((r) => [r.task_id, r.model, r.attempt].join()));
+        for (const task of tasks) {
+          for (const model of detail.run?.models || []) {
+            for (let n = 1; n <= attempts; n++) {
+              const id = [task.id, model, n].join();
+              if (!done.has(id) && active.size < Number(detail.run?.concurrency || 1)) active.add(id);
+            }
+          }
+        }
+      }
+      const lanes = (detail.run?.models || []).map((model) => {
+        const rows = (detail.results || []).filter((r) => r.model === model);
+        const lane = { model, cells: [], passed: 0, done: 0, cost: 0, seconds: 0, finished: false, place: 0 };
+        let clock = 0;
+        for (const task of tasks) {
+          for (let attempt = 1; attempt <= attempts; attempt++) {
+            const row = rows.find((r) => r.task_id === task.id && r.attempt === attempt);
+            let state = "pending";
+            if (row) {
+              const begin = clock;
+              clock += Number(row.latency_ms || 0) / 1000;
+              if (!this.racePlaying || this.raceClock >= clock) {
+                state = row.status === "passed" ? "passed" : "failed";
+                lane.done += 1;
+                lane.passed += state === "passed" ? 1 : 0;
+                lane.cost += Number(row.cost_usd || 0);
+                lane.seconds = clock;
+              } else if (this.raceClock >= begin) {
+                state = "running";
+              }
+            } else if (active.has([task.id, model, attempt].join())) {
+              state = "running";
+            }
+            lane.cells.push({ key: task.id + "-" + attempt, state, title: task.title });
+          }
+        }
+        lane.finished = lane.done === lane.cells.length;
+        return lane;
+      });
+      const order = lanes.filter((l) => l.finished).sort((a, b) => a.seconds - b.seconds);
+      order.forEach((lane, i) => (lane.place = i + 1));
+      return lanes;
+    },
+
+    raceLength(detail = this.shownRun()) {
+      const totals = (detail?.run?.models || []).map((model) =>
+        (detail.results || []).filter((r) => r.model === model).reduce((sum, r) => sum + Number(r.latency_ms || 0) / 1000, 0)
+      );
+      return Math.max(0, ...totals);
+    },
+
+    raceCaption() {
+      if (!this.racePlaying) return "Live. A square is one answer, checked as soon as it arrives.";
+      const speed = Math.max(1, Math.round(this.raceLength() / RACE_SECONDS));
+      return "Replay at " + speed + "× speed. A square is one answer.";
+    },
+
+    raceClockLabel() {
+      const s = Math.floor(this.raceClock);
+      return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+    },
+
+    playRace() {
+      const length = this.raceLength();
+      if (!length || this.arenaIsRunning()) return;
+      this.stopRace();
+      this.raceClock = 0;
+      this.racePlaying = true;
+      const started = Date.now();
+      raceTimer = setInterval(() => {
+        this.raceClock = ((Date.now() - started) / 1000 / RACE_SECONDS) * length;
+        if (this.raceClock >= length) {
+          this.raceClock = length;
+          this.stopRace(700);
+        }
+      }, 50);
+      this.showRunResult();
+    },
+
+    stopRace(wait = 0) {
+      if (raceTimer) clearInterval(raceTimer);
+      raceTimer = null;
+      if (!wait) {
+        this.racePlaying = false;
+        return;
+      }
+      // Leave the last square on screen for a moment.
+      setTimeout(() => {
+        if (!raceTimer) this.racePlaying = false;
+      }, wait);
+    },
+
+    // The example plays once by itself, unless the system asks for less motion.
+    autoPlayRace(asked) {
+      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (!asked && (this.raceAutoPlayed || calm || !this.shownRun()?.example)) return;
+      this.raceAutoPlayed = true;
+      this.playRace();
+    },
+
+    // Cost against quality. Neutral dots, and one color for the winner.
+    renderValueChart(el) {
+      const detail = this.shownRun();
+      const pick = this.runVerdict(detail).pick;
+      const rows = this.arenaModelSummary(detail).filter((m) => m.runs > 0 && m.cost > 0);
+      const theme = this.theme;
+      if (!el || typeof echarts === "undefined" || rows.length < 3) return;
+      this.$nextTick(() => {
+        if (!el.isConnected || !el.offsetParent) return;
+        const chart = echarts.getInstanceByDom(el) || echarts.init(el, null, { renderer: "canvas" });
+        if (!el.palinexResize) {
+          el.palinexResize = new ResizeObserver(() => chart.resize());
+          el.palinexResize.observe(el);
+        }
+        const text = cssVar("--text") || (theme === "dark" ? "#f5f5f5" : "#171717");
+        const muted = cssVar("--text-muted");
+        const low = Math.min(...rows.map((m) => (100 * m.passed) / m.runs));
+        // Give each name the first side where it covers no dot and no other name.
+        const costs = rows.map((m) => Math.log(m.cost));
+        const left = Math.min(...costs) - Math.log(2);
+        const wide = Math.max(...costs) + Math.log(2.5) - left;
+        const bottom = Math.max(0, Math.floor((low - 12) / 20) * 20);
+        const dots = rows.map((m) => ({
+          ...m,
+          x: ((Math.log(m.cost) - left) / wide) * (el.clientWidth - 72),
+          y: ((112 - (100 * m.passed) / m.runs) / (112 - bottom)) * (el.clientHeight - 58),
+        }));
+        const taken = dots.map((m) => [m.x - 9, m.y - 9, m.x + 9, m.y + 9]);
+        for (const m of dots) {
+          const half = this.shortModel(m.model).length * 3.4;
+          const boxes = {
+            top: [m.x - half, m.y - 27, m.x + half, m.y - 10],
+            bottom: [m.x - half, m.y + 10, m.x + half, m.y + 27],
+            lower: [m.x - half, m.y + 27, m.x + half, m.y + 44],
+            right: [m.x + 10, m.y - 8, m.x + 12 + 2 * half, m.y + 8],
+            left: [m.x - 12 - 2 * half, m.y - 8, m.x - 10, m.y + 8],
+          };
+          const hits = (b) => taken.some((t) => b[0] < t[2] && t[0] < b[2] && b[1] < t[3] && t[1] < b[3]);
+          m.side = Object.keys(boxes).find((side) => !hits(boxes[side])) || "top";
+          taken.push(boxes[m.side]);
+        }
+        const axis = {
+          axisLabel: { color: muted, fontSize: 11 },
+          nameTextStyle: { color: muted, fontSize: 11 },
+          axisLine: { show: false },
+          axisTick: { show: false },
+          splitLine: { lineStyle: { color: cssVar("--chart-grid") } },
+        };
+        chart.setOption(
+          {
+            animation: false,
+            grid: { left: 44, right: 28, top: 18, bottom: 40 },
+            xAxis: {
+              ...axis,
+              type: "log",
+              name: "Cost of the whole test (log scale)",
+              nameLocation: "middle",
+              nameGap: 26,
+              min: (v) => v.min / 2,
+              max: (v) => v.max * 2.5,
+              axisLabel: { ...axis.axisLabel, showMinLabel: false, showMaxLabel: false, formatter: (v) => "$" + v },
+            },
+            yAxis: {
+              ...axis,
+              type: "value",
+              min: bottom,
+              max: 112,
+              interval: 20,
+              axisLabel: { ...axis.axisLabel, formatter: (v) => (v > 100 ? "" : v + "%") },
+            },
+            tooltip: {
+              trigger: "item",
+              backgroundColor: cssVar("--surface-raised"),
+              borderColor: cssVar("--border-strong"),
+              textStyle: { color: text, fontSize: 12 },
+              formatter: (p) => escapeHtml(p.data.name) + "<br>" + escapeHtml(p.data.note),
+            },
+            series: [
+              {
+                type: "scatter",
+                symbolSize: 13,
+                data: dots.map((m) => ({
+                  name: this.shortModel(m.model),
+                  note: m.passed + " of " + m.runs + " passed · " + this.fmtSmallUsd(m.cost) + " · " + (m.seconds === null ? "—" : m.seconds.toFixed(1) + " s"),
+                  value: [m.cost, (100 * m.passed) / m.runs],
+                  itemStyle: { color: m.model === pick ? cssVar("--success") : muted, borderColor: cssVar("--background"), borderWidth: 2 },
+                  label: { position: m.side === "lower" ? "bottom" : m.side, distance: m.side === "lower" ? 23 : 6, color: m.model === pick ? text : muted, fontWeight: m.model === pick ? 600 : 400, textBorderColor: "transparent", textBorderWidth: 0 },
+                })),
+                label: { show: true, formatter: "{b}", fontSize: 11.5, distance: 6, textBorderWidth: 0 },
+                emphasis: { scale: 1.4 },
+              },
+            ],
+          },
+          true
+        );
+      });
+    },
+
+    async loadExampleRun() {
+      if (this.exampleRun) return;
+      try {
+        this.exampleRun = await fetchJson("/example-run.json");
+      } catch {
+        this.exampleRun = null;
+      }
+    },
+
+    // The newest run that compares something, or else the newest with answers.
+    latestRunToShow() {
+      const done = this.arenaFinishedRuns().filter((r) => Number(r.completed_requests) > 0);
+      return done.find((r) => (r.models || []).length > 1) || done[0] || null;
+    },
+
+    shownRun() {
+      if (this.view === "home") return this.homeRace;
+      if (this.arenaDetail) return this.arenaDetail;
+      return this.experimentsTab === "runs" && this.runPageReady ? this.exampleRun : null;
+    },
+
+    shownRunTitle() {
+      const detail = this.shownRun();
+      if (!detail) return "";
+      if (detail.example) return "Recorded example: five coding agents, six hard tasks";
+      const name = this.arenaRunBenchmark?.benchmark?.id === detail.run.benchmark_id ? this.arenaRunBenchmark.benchmark.name : "";
+      return "Result" + (name ? ": " + this.headingText(name) : " of run #" + detail.run.id);
+    },
+
+    shownRunMeta() {
+      const run = this.shownRun()?.run;
+      if (!run) return "";
+      const parts = [pluralize(run.completed_requests, "answer"), this.fmtSmallUsd(run.estimated_cost_usd), pluralize(run.attempts_per_task || 1, "attempt") + " per task"];
+      if (run.id) parts.push("run #" + run.id, this.formatShortDate(run.created_at));
+      return parts.join(" · ");
+    },
+
+    // One plain sentence about who won. It claims only what the rows show.
+    runVerdict(detail = this.shownRun()) {
+      const none = { headline: "", detail: "", note: "", pick: "", lead: "" };
+      if (!detail || ["queued", "running"].includes(detail.run?.status)) return none;
+      const all = this.arenaModelSummary(detail).filter((m) => m.runs > 0);
+      // A model that never answered is not a bad model. Say why, and compare the others.
+      const silent = all.filter((m) => m.errors === m.runs);
+      const rows = silent.length < all.length ? all.filter((m) => !silent.includes(m)) : all;
+      const reasons = silent.map((m) => {
+        const error = (detail.results || []).find((r) => r.model === m.model && r.error_message)?.error_message || "";
+        const reason = /finish_reason=length/.test(error) ? "Every answer was cut off." : error.replace(/^[\w ]+: (?=[A-Z])/, "");
+        return this.shortModel(m.model) + " gave no answer" + (reason ? ": " + reason : ".");
+      });
+      if (!rows.length) return { ...none, headline: "This run has no answers." };
+      if (rows.every((m) => m.errors === m.runs)) {
+        const error = (detail.results || []).find((r) => r.error_message)?.error_message || "";
+        return { ...none, headline: "No model gave a complete answer.", detail: error };
+      }
+      const name = (m) => this.shortModel(m.model);
+      const score = (m) => m.passed + " of " + m.runs;
+      const rate = (m) => m.passed / m.runs;
+      const uneven = new Set(rows.map((m) => m.runs)).size > 1 || all.length < (detail.run.models || []).length;
+      const attempts = Number(detail.run.attempts_per_task) || 1;
+      const notes = rows === all ? [] : [...reasons];
+      if (detail.run.status === "failed") notes.push("This test broke off because of an error. Run it again.");
+      else if (uneven || detail.run.status === "budget_exhausted") notes.push("The test stopped early, so the models did not all do the same tasks.");
+      if (rows.some((m) => this.harnessOf(m.model))) notes.push("The cost of an agent is the list price of the API. With a subscription you do not pay it.");
+      if (rows[0].runs < 30) notes.push("Small test: " + pluralize((detail.tasks || []).length, "task") + ", " + pluralize(attempts, "attempt") + " each. A gap of one or two answers can be chance.");
+      const note = notes.join(" ");
+      if (rows.length === 1) {
+        return { ...none, headline: name(rows[0]) + " passed " + score(rows[0]) + ".", detail: "Add a second model to compare.", note };
+      }
+      const top = Math.max(...rows.map(rate));
+      if (top === 0) return { ...none, headline: "No model passed a task.", detail: "The tasks may be too hard, or their check may be wrong.", note };
+      const leaders = rows.filter((m) => rate(m) === top);
+      const priced = rows.every((m) => m.cost !== null);
+      const pick = leaders.slice().sort((a, b) => (priced ? a.cost - b.cost : 0) || a.seconds - b.seconds)[0];
+      const cheapest = priced && rows.every((m) => m === pick || m.cost > pick.cost);
+      let headline;
+      if (leaders.length === 1) {
+        headline = name(pick) + " did best: " + score(pick) + " passed" + (cheapest ? ", at the lowest cost." : ".");
+      } else {
+        const who = leaders.length === rows.length ? "All models scored the same" : (leaders.length > 2 ? leaders.length + " of " + rows.length : leaders.map(name).join(" and ")) + " share the top score";
+        headline = who + " (" + score(pick) + "). " + name(pick) + (priced ? " cost the least" : " was the fastest") + (leaders.length === rows.length || !priced ? "." : " of them.");
+      }
+      const times = (a, b) => (a / b >= 10 ? Math.round(a / b) : (a / b).toFixed(1));
+      const details = [];
+      const fastest = rows.filter((m) => m.seconds !== null).sort((a, b) => a.seconds - b.seconds)[0];
+      if (fastest === pick) {
+        details.push("It was also the fastest.");
+      } else if (fastest) {
+        const dearer = priced && pick.cost > 0 && fastest.cost / pick.cost >= 1.5;
+        details.push(
+          name(fastest) + " was the fastest: " + fastest.seconds.toFixed(1) + " s for a typical answer, against " + pick.seconds.toFixed(1) + " s. It passed " + score(fastest) +
+            (dearer ? " and cost " + times(fastest.cost, pick.cost) + " times as much." : ".")
+        );
+      }
+      // The winner can be an expensive one. Say so.
+      const close = priced
+        ? rows.filter((m) => m !== pick && m.runs === pick.runs && m.passed >= pick.passed - 1 && m.cost > 0 && pick.cost / m.cost >= 1.5).sort((a, b) => a.cost - b.cost)[0]
+        : null;
+      if (close) {
+        details.unshift(name(close) + " came close with " + score(close) + ", for " + times(pick.cost, close.cost) + " times less money.");
+      }
+      const saver = priced && !close ? rows.filter((m) => m.cost > 0).sort((a, b) => a.cost - b.cost)[0] : null;
+      if (saver && saver !== pick && pick.cost / saver.cost >= 1.5) {
+        details.push(name(pick) + " cost " + times(pick.cost, saver.cost) + " times as much as " + name(saver) + ", which passed " + score(saver) + ".");
+      }
+      return { headline, detail: details.join(" "), note, pick: pick.model, lead: details[0] || "" };
+    },
+
+    fmtSmallUsd(value) {
+      const n = Number(value);
+      if (value === null || value === undefined || Number.isNaN(n)) return "—";
+      if (n === 0) return "$0";
+      if (n >= 1) return this.fmtUsd(n);
+      return "$" + n.toFixed(n < 0.01 ? 4 : 3);
     },
 
     async loadStatus() {
@@ -1363,7 +2372,7 @@ function palinexApp() {
         await this.loadRemovedProjects();
         this.loadOpenRouterSettings();
       } else if (this.view === "doctor") {
-        await Promise.all([this.loadHomeRemediation(), this.loadDiagnostics()]);
+        await this.loadDoctor();
       }
       if (this.view === "home" || (this.view === "activity" && this.activityTab === "timeline")) {
         await this.$nextTick(() => {
@@ -1452,17 +2461,57 @@ function palinexApp() {
       }
     },
 
-    toggleHomeRemediation(rec) {
-      const id = rec?.recommendation_id || null;
-      this.expandedHomeRemediation = this.expandedHomeRemediation === id ? null : id;
-    },
-
-    isHomeRemediationExpanded(rec) {
-      return !!rec?.recommendation_id && this.expandedHomeRemediation === rec.recommendation_id;
-    },
-
     currentOverviewKey() {
-      return dateRangeParamsFromState(this.dateRange).toString() + "|" + (this.compareMode || "none");
+      return dateRangeParamsFromState(this.dateRange).toString();
+    },
+
+    setCompareMode() {
+      try {
+        localStorage.setItem("palinex-compare", this.compareMode);
+      } catch {}
+      this.loadTrendComparison();
+    },
+
+    // Trends: this period next to an earlier one.
+    async loadTrendComparison() {
+      const token = ++trendCompareReq;
+      this.trendComparisonNote = "";
+      if (this.compareMode === "none" || this.dateRangeResolved().kind === "all") {
+        this.trendComparison = null;
+        return;
+      }
+      const params = dateRangeParamsFromState(this.dateRange);
+      params.set("compare", this.compareMode);
+      try {
+        const data = await this.cachedApiJson("/api/overview", params);
+        if (token !== trendCompareReq) return;
+        this.trendComparison = data.comparison || null;
+        if (!this.trendComparison) this.trendComparisonNote = "There is no earlier period to compare with.";
+      } catch (err) {
+        if (token !== trendCompareReq) return;
+        this.trendComparison = null;
+        this.trendComparisonNote = "Could not load the comparison: " + err.message;
+      }
+    },
+
+    trendValue(value, unit) {
+      return Math.abs(Number(value)) >= 1e6 ? this.fmtCompact(value) : this.fmtMetricValue(value, unit);
+    },
+
+    comparisonDirection(change) {
+      const diff = Number(change.current) - Number(change.previous);
+      return diff > 0 ? "up" : diff < 0 ? "down" : "same";
+    },
+
+    // "▲ 34%", or words when a percentage says nothing.
+    comparisonChange(change) {
+      const now = Number(change.current);
+      const before = Number(change.previous);
+      if (now === before) return "no change";
+      if (!before) return "new";
+      const percent = Math.abs((now - before) / before) * 100;
+      const sign = now > before ? "▲ " : "▼ ";
+      return percent >= 1000 ? sign + (now / before).toFixed(0) + " times" : sign + percent.toFixed(percent < 10 ? 1 : 0) + "%";
     },
 
     async loadOverview() {
@@ -1471,10 +2520,6 @@ function palinexApp() {
       this.overviewLoading = true;
       this.overviewError = "";
       const params = dateRangeParamsFromState(this.dateRange);
-      if (this.compareMode && this.compareMode !== "none") params.set("compare", this.compareMode);
-      try {
-        localStorage.setItem("palinex-compare", this.compareMode || "none");
-      } catch {}
       try {
         const data = await this.cachedApiJson("/api/overview", params);
         if (token !== overviewReq) return;
@@ -1501,9 +2546,7 @@ function palinexApp() {
     // this state, so navigating back with a different range must reload it,
     // not redraw old numbers under the new label.
     currentOverviewParams() {
-      const params = dateRangeParamsFromState(this.dateRange);
-      if (this.compareMode && this.compareMode !== "none") params.set("compare", this.compareMode);
-      return params;
+      return dateRangeParamsFromState(this.dateRange);
     },
 
     dateRangeResolved() {
@@ -1596,7 +2639,7 @@ function palinexApp() {
     },
 
     comparisonRangeLabel() {
-      const c = this.overview?.comparison;
+      const c = this.trendComparison;
       if (!c) return "";
       return `Baseline: ${c.from || "…"} → ${c.to || "…"} (UTC)`;
     },
@@ -1626,12 +2669,10 @@ function palinexApp() {
         resolved.kind === "all"
           ? "All time"
           : `${this.dateRangeLabel()} (${resolved.from || "…"} to ${resolved.to || "…"})`;
-      const compare = this.compareMode && this.compareMode !== "none" ? " · comparison enabled" : "";
       const scope =
         "Scope: " +
         period +
-        " · sessions, tool calls, corrections and errors = sessions started in period · tokens/cost = recorded usage in period · models, projects and tools = period" +
-        compare;
+        " · sessions, tool calls, corrections and errors = sessions started in period · tokens/cost = recorded usage in period · models, projects and tools = period";
       return this.overviewLoading && this.overview ? scope + " · updating…" : scope;
     },
 
@@ -2403,9 +3444,13 @@ function palinexApp() {
       } else if (seg0 === "experiments") {
         view = "experiments";
         const tabParam = params.get("tab");
+        // Old links to the library have no tab.
+        const library = params.get("studio") || params.get("benchmark");
         experimentsTab = ["benchmarks", "runs", "leaderboard", "environments"].includes(tabParam)
           ? tabParam
-          : "benchmarks";
+          : library
+            ? "benchmarks"
+            : "runs";
         const studioParam = params.get("studio");
         this.benchTab = ["library", "create", "results"].includes(studioParam) ? studioParam : "library";
       } else if (seg0 === "benchmarks") {
@@ -2482,6 +3527,7 @@ function palinexApp() {
       this.view = view;
       this.activityTab = activityTab;
       this.experimentsTab = experimentsTab;
+      this.stopRace();
       this.settingsTab = settingsTab;
       this.insightsSection = insightsSection;
       this.projectTab = projectTab;
@@ -2620,8 +3666,7 @@ function palinexApp() {
       } else if (view === "experiments") {
         if (experimentsTab === "benchmarks") {
           const modeParam = params.get("mode");
-          if (["description", "session", "import"].includes(modeParam)) this.benchCreateMode = modeParam;
-          else this.benchCreateMode = "description";
+          this.benchCreateMode = this.benchCreateModeOptions.some((m) => m.key === modeParam) ? modeParam : "python";
           const benchParam = params.get("benchmark");
           this.benchSelectedId = benchParam && /^\d+$/.test(benchParam) ? Number(benchParam) : null;
           const sessionParam = params.get("session");
@@ -2631,7 +3676,7 @@ function palinexApp() {
             this.benchCreateSessionId = sessionParam;
           }
           await this.loadBenchmarks();
-          const tasks = [this.loadModelAdvisor()];
+          const tasks = [];
           if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
           if (this.benchTab === "create" && this.benchCreateMode === "session") tasks.push(this.loadBenchSessionOptions());
           if (this.benchTab === "results") tasks.push(this.loadArenaRuns());
@@ -2642,22 +3687,37 @@ function palinexApp() {
             tasks.push(this.prefillBenchmarkFromEnvironment(Number(envParam)));
           }
           await Promise.all(tasks);
+          if (this.benchTab === "results" && !this.arenaDetail) {
+            const latest = this.latestRunToShow();
+            if (latest) await this.loadArenaRun(latest.id);
+          }
         } else if (experimentsTab === "runs") {
           const benchParam = params.get("benchmark");
           if (benchParam && /^\d+$/.test(benchParam)) this.benchSelectedId = Number(benchParam);
-          await this.loadBenchmarks();
-          await this.loadArenaProviders();
-          const tasks = [this.loadArenaRuns(), this.loadAbRuns(), this.loadArenaModelsPool(), this.loadAbArtifacts()];
+          await Promise.all([this.loadBenchmarks(), this.loadArenaProviders()]);
+          this.syncRunPick();
+          this.loadHarnesses();
+          const tasks = [this.loadArenaRuns(), this.loadAbRuns(), this.loadArenaModelsPool(), this.loadAbArtifacts(), this.loadExampleRun()];
           if (this.benchSelectedId) tasks.push(this.loadBenchmarkDetail(this.benchSelectedId));
           const arenaRunParam = params.get("arena_run");
           if (arenaRunParam && /^\d+$/.test(arenaRunParam)) tasks.push(this.loadArenaRun(Number(arenaRunParam), true));
           else if (this.arenaActiveRunId) tasks.push(this.loadArenaRun(this.arenaActiveRunId, true));
           const abRunParam = params.get("ab_run");
-          if (abRunParam && /^\d+$/.test(abRunParam)) tasks.push(this.loadAbRun(Number(abRunParam), true));
+          if (abRunParam && /^\d+$/.test(abRunParam)) {
+            this.runMode = "context";
+            tasks.push(this.loadAbRun(Number(abRunParam), true));
+          }
           await Promise.all(tasks);
+          // Your own latest result. The demo shows the recorded one, which is real.
+          if (!this.arenaDetail && !this.isDemoMode()) {
+            const latest = this.latestRunToShow();
+            if (latest) await this.loadArenaRun(latest.id);
+          }
+          this.runPageReady = true;
+          this.autoPlayRace(params.get("play") === "1");
         } else if (experimentsTab === "leaderboard") {
           const benchParam = params.get("benchmark");
-          this.leaderboardBenchmarkId = benchParam && /^\d+$/.test(benchParam) ? Number(benchParam) : "";
+          this.leaderboardBenchmarkId = benchParam && /^\d+$/.test(benchParam) ? benchParam : "";
           const objParam = params.get("objective");
           this.leaderboardObjective = this.leaderboardObjectiveOptions.some((o) => o.key === objParam)
             ? objParam
@@ -2665,17 +3725,12 @@ function palinexApp() {
           const modeParam = params.get("mode");
           this.leaderboardMode = modeParam === "exploratory" ? "exploratory" : "matched";
           await this.loadBenchmarks();
-          if (!this.leaderboardBenchmarkId) {
-            const selected = this.benchSelectedId
-              ? (this.benchmarks || []).find((b) => Number(b.id) === Number(this.benchSelectedId))
-              : null;
-            if (this.isDemoMode()) {
-              const personalized = this.findPersonalizedBenchmark();
-              const scope = selected && this.isPersonalizedBenchmark(selected) ? selected : personalized || selected;
-              if (scope) this.leaderboardBenchmarkId = String(scope.id);
-            } else if (selected) {
-              this.leaderboardBenchmarkId = String(selected.id);
-            }
+          // Models are ranked on shared tasks, so open one task set: the demo's
+          // largest example, or the one you compared models on last.
+          if (!this.leaderboardBenchmarkId && benchParam !== "all") {
+            if (!this.isDemoMode()) await this.loadArenaRuns();
+            const id = this.isDemoMode() ? this.findPersonalizedBenchmark()?.id : this.latestRunToShow()?.benchmark_id;
+            if (id) this.leaderboardBenchmarkId = String(id);
           }
           await this.loadLeaderboard();
         } else if (experimentsTab === "environments") {
@@ -2690,6 +3745,10 @@ function palinexApp() {
       } else if (view === "settings") {
         await this.loadDataQuality();
         await this.loadRemovedProjects();
+        const section = params.get("section");
+        if (["fireworks", "openrouter"].includes(section)) {
+          this.$nextTick(() => document.getElementById(section + "-config")?.scrollIntoView({ block: "start" }));
+        }
         if (!this.semanticStatus && !this.semanticLoading) {
           await this.loadSemanticStatus();
         }
@@ -2699,7 +3758,8 @@ function palinexApp() {
       } else if (view === "doctor") {
         const projectParam = params.get("project_id");
         this.diagnosticsProjectId = projectParam && /^\d+$/.test(projectParam) ? projectParam : "";
-        await Promise.all([this.loadHomeRemediation(), this.loadDiagnostics(this.diagnosticsProjectId)]);
+        this.doctorShowAll = false;
+        await this.loadDoctor(this.diagnosticsProjectId);
       }
     },
 
@@ -3066,8 +4126,7 @@ function palinexApp() {
         resolved.kind === "all"
           ? "All time"
           : `${this.dateRangeLabel()} (${resolved.from || "…"} → ${resolved.to || "…"} UTC)`;
-      const compare = this.compareMode && this.compareMode !== "none" ? " · comparison enabled" : "";
-      return "Scope: " + period + compare;
+      return "Scope: " + period;
     },
 
     homeDetailBillableTokens() {
@@ -3345,20 +4404,9 @@ function palinexApp() {
       })[0] || null;
     },
 
-    homeDiagnostics() {
-      const items = Array.isArray(this.diagnosticsReport?.diagnostics) ? this.diagnosticsReport.diagnostics.slice() : [];
-      const rank = (sev) => {
-        const s = String(sev || "").toLowerCase();
-        if (s === "critical" || s === "high" || s === "error") return 0;
-        if (s === "warning" || s === "medium" || s === "warn") return 1;
-        return 2;
-      };
-      items.sort((a, b) => rank(a.severity) - rank(b.severity));
-      return items.slice(0, 4);
-    },
-
     async loadHomeData() {
       if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
+      if (this.nextCardsOn) this.loadHomeRace();
     },
 
     async loadResumeCard() {
@@ -3367,23 +4415,14 @@ function palinexApp() {
       if (project) await this.loadHomeIntelligence(project.id);
     },
 
-    remediationStateClass(state) {
-      const s = String(state || "").toLowerCase();
-      if (s === "actionable" || s === "regressed") return "status-draft";
-      if (s === "accepted" || s === "resolved") return "status-passed";
-      if (s === "dismissed") return "status-reverted";
-      return "status-candidate";
-    },
-
-    async loadHomeRemediation() {
+    async loadHomeRemediation(projectId = this.diagnosticsProjectId) {
       this.homeRemediationLoading = true;
       try {
-        const project = this.homeProject();
-        const params = new URLSearchParams({ limit: "5" });
-        if (project?.id) params.set("project_id", String(project.id));
+        const params = new URLSearchParams({ limit: "100" });
+        if (projectId) params.set("project_id", String(projectId));
         const data = await fetchJson("/api/remediation?" + params.toString());
         const rows = Array.isArray(data?.recommendations) ? data.recommendations : [];
-        this.homeRemediation = rows.filter((r) => r && r.state !== "dismissed").slice(0, 5);
+        this.homeRemediation = rows.filter((r) => r && r.state !== "dismissed");
       } catch {
         this.homeRemediation = [];
       } finally {
@@ -3403,10 +4442,10 @@ function palinexApp() {
             body: JSON.stringify({ state: "dismissed" }),
           }
         );
-        this.setToast("Recommendation dismissed.");
-        await this.loadHomeRemediation();
+        this.setToast("Problem dismissed.");
+        await this.loadDoctor();
       } catch (err) {
-        this.setToast("Could not dismiss recommendation: " + err.message, true);
+        this.setToast("Could not dismiss this problem: " + err.message, true);
       } finally {
         this.homeRemediationBusy = false;
       }
@@ -3494,22 +4533,6 @@ function palinexApp() {
     diagnosticKey(diag) {
       if (!diag) return "";
       return String(diag.id || diag.category + ":" + diag.title);
-    },
-
-    diagnosticSeverityClass(severity) {
-      const s = String(severity || "").toLowerCase();
-      if (s === "critical" || s === "high" || s === "error") return "status-failed";
-      if (s === "warning" || s === "medium" || s === "warn") return "status-draft";
-      return "status-candidate";
-    },
-
-    inspectDiagnostic(diag) {
-      this.selectedDiagnosticId = this.diagnosticKey(diag);
-      this.navigate("#/doctor");
-    },
-
-    openDiagnosticsTab() {
-      this.navigate("#/doctor");
     },
 
     setDiagnosticsProjectFilter() {
@@ -3617,14 +4640,6 @@ function palinexApp() {
       return models.reduce((sum, m) => sum + Number(m?.context_overhead_input_tokens || 0), 0);
     },
 
-    benchmarksStudioTabs() {
-      return [
-        { key: "library", label: "Library" },
-        { key: "create", label: "Create" },
-        { key: "results", label: "Results" },
-      ];
-    },
-
     benchmarkCapabilityInfo(item) {
       const benchmark = item?.benchmark ? item.benchmark : item;
       const hidden = item?.hidden_tests || [];
@@ -3649,10 +4664,10 @@ function palinexApp() {
         .toLowerCase();
       const hasPythonExecTask = verificationTypes.some((t) => /python|py_exec|exec_python/i.test(t));
       const hasPatchTask =
-        verificationTypes.some((t) => /git_patch_test/i.test(t)) || Boolean(benchmark?.has_executable_tasks);
+        verificationTypes.some((t) => /git_patch_test/i.test(t));
       if (/capability_executable|python_exec|executable python|python executable/.test(metaText) || hasPythonExecTask) {
         return {
-          label: "Executable Python · capability_executable",
+          label: "Runs Python tests",
           shortLabel: "Executable Python",
           code: "capability_executable",
           cls: "capability-executable",
@@ -3660,14 +4675,17 @@ function palinexApp() {
       }
       if (hasPatchTask || /git_patch_test|executable patch/.test(metaText)) {
         return {
-          label: "Executable Patch · capability_executable",
+          label: "Runs your project tests",
           shortLabel: "Executable Patch",
           code: "capability_executable",
           cls: "capability-executable",
         };
       }
+      if (benchmark?.has_executable_tasks) {
+        return { label: "Runs real tests", shortLabel: "Runs real tests", code: "capability_executable", cls: "capability-executable" };
+      }
       return {
-        label: "Structured JSON · capability_structured",
+        label: "Compares the answer",
         shortLabel: "Structured JSON",
         code: "capability_structured",
         cls: "capability-structured",
@@ -3678,12 +4696,12 @@ function palinexApp() {
       const hidden = this.taskHiddenTest(task);
       const type = String(hidden?.verification_type || "").toLowerCase();
       if (/python|py_exec|exec_python/.test(type)) {
-        return { label: "Executable Python", code: "capability_executable", cls: "capability-executable" };
+        return { label: "Runs Python tests", code: "capability_executable", cls: "capability-executable" };
       }
       if (type === "git_patch_test") {
-        return { label: "Executable Patch", code: "capability_executable", cls: "capability-executable" };
+        return { label: "Runs your project tests", code: "capability_executable", cls: "capability-executable" };
       }
-      return { label: "Structured JSON", code: "capability_structured", cls: "capability-structured" };
+      return { label: "Compares the answer", code: "capability_structured", cls: "capability-structured" };
     },
 
     async generatePythonExecSuite() {
@@ -3693,7 +4711,7 @@ function palinexApp() {
       this.pythonExecNotice = "";
       try {
         const body = { verify_now: true };
-        if (String(this.pythonExecName || "").trim()) body.name = this.pythonExecName.trim();
+        body.name = String(this.pythonExecName || "").trim() || "Python coding tests";
         const detail = await fetchJson("/api/benchmarks/generate-python-exec", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -3759,8 +4777,8 @@ function palinexApp() {
         this.benchTab = "library";
       }
       const params = new URLSearchParams();
-      if (tab !== "benchmarks") params.set("tab", tab);
-      else if (this.benchTab && this.benchTab !== "library") params.set("studio", this.benchTab);
+      params.set("tab", tab);
+      if (tab === "benchmarks" && this.benchTab && this.benchTab !== "library") params.set("studio", this.benchTab);
       if ((tab === "runs" || tab === "benchmarks") && this.benchSelectedId) {
         params.set("benchmark", String(this.benchSelectedId));
       }
@@ -4848,6 +5866,7 @@ function palinexApp() {
     },
 
     async loadEvolution() {
+      this.loadTrendComparison();
       const token = ++evolutionReq;
       this.evolutionLoading = true;
       this.evolutionError = "";
@@ -6196,12 +7215,12 @@ function palinexApp() {
         if (tab && tab !== "library") params.set("studio", tab);
       }
       if (benchmark) params.set("benchmark", String(benchmark));
-      if (tab === "create" && mode && mode !== "description") params.set("mode", mode);
+      if (tab === "create" && mode && mode !== "python") params.set("mode", mode);
       const q = params.toString();
       return "#/experiments" + (q ? "?" + q : "");
     },
 
-    setBenchTab(tab) {
+    setBenchTab(tab, mode = this.benchCreateMode) {
       if (!["library", "create", "runs", "results"].includes(tab)) return;
       if (tab === "runs") {
         this.experimentsTab = "runs";
@@ -6210,11 +7229,11 @@ function palinexApp() {
         this.experimentsTab = "benchmarks";
         this.benchTab = tab;
       }
-      this.navigate(this.benchHash({ tab }));
+      this.navigate(this.benchHash({ tab, mode }));
     },
 
     setBenchCreateMode(mode) {
-      if (!["description", "session", "import"].includes(mode)) return;
+      if (!this.benchCreateModeOptions.some((m) => m.key === mode)) return;
       this.benchCreateMode = mode;
       this.benchCreateError = "";
       if (mode === "session") this.loadBenchSessionOptions();
@@ -6717,6 +7736,12 @@ function palinexApp() {
 
     async validateBenchmark() {
       if (!this.benchSelectedId || this.benchValidateBusy) return;
+      // The check runs the code in the task set, which can come from a file.
+      if (this.benchmarkNeedsExecutionCheck() && !this.benchAllowLocalExec) {
+        this.execConfirmThen = "validateBenchmark";
+        this.execConfirmOpen = true;
+        return;
+      }
       this.benchValidateBusy = true;
       this.benchValidateNotice = "";
       try {
@@ -6914,6 +7939,8 @@ function palinexApp() {
 
     isValidArenaModelSlug(model) {
       const raw = String(model || "").trim();
+      if (raw === "auto") return this.arenaFireworksConfigured();
+      if (this.harnessOf(raw)) return /^[\w-]+:[\w./:@#[\]-]+$/.test(raw);
       if (!raw || this.isBlockedArenaModelToken(raw)) return false;
       if (this.isRunnableFireworksModel(raw)) return true;
       return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/.test(raw);
@@ -6940,14 +7967,65 @@ function palinexApp() {
     },
 
     arenaAnyProviderConfigured() {
-      return this.arenaOpenRouterConfigured() || this.arenaFireworksConfigured();
+      return this.harnesses.length > 0 || this.arenaOpenRouterConfigured() || this.arenaFireworksConfigured();
+    },
+
+    arenaListedModels() {
+      return (this.arenaProviders?.curated_models || []).filter((m) => m && m.id);
+    },
+
+    // What each model did in the open run. A router also lists the models it
+    // chose, most used first.
+    arenaModelSummary(detail = this.arenaDetail) {
+      const results = detail?.results || [];
+      const list = (detail?.run?.models || []).map((model) => {
+        const rows = results.filter((r) => r.model === model);
+        const times = rows.filter((r) => r.status !== "error").map((r) => Number(r.latency_ms)).sort((a, b) => a - b);
+        const short = (name) => String(name || "").split("/").pop();
+        const served = new Map();
+        for (const name of rows.map((r) => short(r.served_model))) {
+          if (name && name !== short(model)) served.set(name, (served.get(name) || 0) + 1);
+        }
+        return {
+          model,
+          runs: rows.length,
+          passed: rows.filter((r) => r.status === "passed").length,
+          errors: rows.filter((r) => r.status === "error").length,
+          // No cost at all means that the price is not known.
+          cost: rows.some((r) => Number(r.cost_usd) > 0) ? rows.reduce((sum, r) => sum + Number(r.cost_usd || 0), 0) : null,
+          seconds: times.length ? (times[Math.floor((times.length - 1) / 2)] + times[Math.floor(times.length / 2)]) / 2000 : null,
+          served: Array.from(served).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${name} ×${count}`).join(", "),
+        };
+      });
+      // Bars are relative to the largest value. The best value stands out.
+      const rate = (m) => (m.runs ? m.passed / m.runs : null);
+      const pick = (values, better) => {
+        const known = values.filter((v) => v !== null);
+        return known.length > 1 ? better(...known) : null;
+      };
+      const bestRate = pick(list.map(rate), Math.max);
+      const bestCost = pick(list.map((m) => m.cost), Math.min);
+      const bestTime = pick(list.map((m) => m.seconds), Math.min);
+      const maxCost = Math.max(0, ...list.map((m) => m.cost || 0));
+      const maxTime = Math.max(0, ...list.map((m) => m.seconds || 0));
+      return list.map((m) => ({
+        ...m,
+        best: {
+          passed: bestRate > 0 && rate(m) === bestRate,
+          cost: bestCost !== null && m.cost === bestCost,
+          seconds: bestTime !== null && m.seconds === bestTime,
+        },
+        share: {
+          passed: 100 * (rate(m) || 0),
+          cost: maxCost ? (100 * (m.cost || 0)) / maxCost : 0,
+          seconds: maxTime ? (100 * (m.seconds || 0)) / maxTime : 0,
+        },
+      }));
     },
 
     arenaCuratedOpenRouterModels() {
       if (!this.arenaOpenRouterConfigured()) return [];
-      const curated = Array.isArray(this.arenaProviders?.curated_models)
-        ? this.arenaProviders.curated_models.filter((m) => m && m.id)
-        : [];
+      const curated = this.arenaListedModels().filter((m) => m.provider === "openrouter");
       return curated.length ? curated : this.defaultArenaOpenRouterModels();
     },
 
@@ -6977,6 +8055,7 @@ function palinexApp() {
 
     arenaModelProvider(model) {
       const raw = String(model || "").trim();
+      if (this.harnessOf(raw)) return "harness";
       const lower = raw.toLowerCase();
       const curated = this.arenaCuratedOpenRouterModels().find(
         (m) => String(m.id || "").toLowerCase() === lower
@@ -6988,7 +8067,7 @@ function palinexApp() {
     },
 
     arenaModelProviderLabel(model) {
-      return this.arenaModelProvider(model) === "openrouter" ? "OpenRouter" : "Fireworks";
+      return this.harnessOf(model)?.name || (this.arenaModelProvider(model) === "openrouter" ? "OpenRouter" : "Fireworks");
     },
 
     arenaOpenRouterModels() {
@@ -7001,9 +8080,7 @@ function palinexApp() {
 
     arenaModelLabel(model) {
       const lower = String(model || "").trim().toLowerCase();
-      const match = this.arenaCuratedOpenRouterModels().find(
-        (m) => String(m.id || "").toLowerCase() === lower
-      );
+      const match = this.arenaListedModels().find((m) => String(m.id).toLowerCase() === lower);
       return match && match.label ? String(match.label) : "";
     },
 
@@ -7011,8 +8088,9 @@ function palinexApp() {
       if (!this.arenaProviders && !this.arenaProvidersLoading) {
         await this.loadArenaProviders();
       }
-      const pool = new Set();
-      for (const m of this.arenaCuratedOpenRouterModels()) {
+      const pool = new Set(this.harnesses.flatMap((h) => h.models.map((m) => m.id)));
+      const fireworks = this.arenaListedModels().filter((m) => m.provider === "fireworks");
+      for (const m of [...fireworks, ...this.arenaCuratedOpenRouterModels()]) {
         const raw = String(m?.id || "").trim();
         if (raw && this.isValidArenaModelSlug(raw)) pool.add(raw);
       }
@@ -7034,25 +8112,37 @@ function palinexApp() {
       for (const model of this.arenaModelsPool) {
         selected[model] = Boolean(this.arenaSelectedModels?.[model]);
       }
+      // A useful first comparison: the router, a cheap model and a strong one.
+      if (!Object.values(selected).some(Boolean)) {
+        for (const model of ["auto", "accounts/fireworks/models/glm-5p3-flash", "accounts/fireworks/models/glm-5p3"]) {
+          if (model in selected) selected[model] = true;
+        }
+        if (!Object.values(selected).some(Boolean)) {
+          for (const model of this.arenaModelsPool.slice(0, 2)) selected[model] = true;
+        }
+      }
       this.arenaSelectedModels = selected;
     },
 
     addArenaCustomModel() {
-      const raw = String(this.arenaCustomModel || "").trim();
+      const raw = this.arenaCustomModel.trim();
       if (!raw) return;
-      const models = raw.split(",").map((s) => s.trim()).filter(Boolean);
-      const valid = models.filter((m) => this.isValidArenaModelSlug(m));
-      if (!valid.length) {
-        this.arenaStartError = "Enter an OpenRouter slug (provider/model) or a Fireworks slug (accounts/fireworks/models/...).";
+      const matches = this.filteredModelPool();
+      const ids = matches.length === 1 ? matches : raw.split(",").map((s) => s.trim()).filter((m) => this.isValidArenaModelSlug(m));
+      if (!ids.length || (matches.length > 1 && !raw.includes("/"))) {
+        this.arenaStartError = matches.length > 1 ? "" : "No model has this name. Paste its full id, such as accounts/fireworks/models/… or provider/model.";
         return;
       }
       this.arenaStartError = "";
-      this.arenaAddedModels = Array.from(new Set([...(this.arenaAddedModels || []), ...valid]));
+      this.arenaAddedModels = Array.from(new Set([...(this.arenaAddedModels || []), ...ids]));
+      this.modelsTouched = true;
+      for (const id of ids) this.arenaSelectedModels[id] = true;
       this.arenaCustomModel = "";
       this.loadArenaModelsPool();
     },
 
     toggleArenaModel(model) {
+      this.modelsTouched = true;
       this.arenaSelectedModels = { ...this.arenaSelectedModels, [model]: !this.arenaSelectedModels[model] };
     },
 
@@ -7147,6 +8237,7 @@ function palinexApp() {
             arenaPollTimer = null;
             await this.loadArenaRuns();
             if (this.benchTab === "results") this.arenaActiveRunId = runId;
+            if (this.view === "experiments" && this.experimentsTab === "runs") this.showRunResult();
           }
         } catch {
           if (arenaPollTimer) clearInterval(arenaPollTimer);
@@ -7181,7 +8272,7 @@ function palinexApp() {
         completed: "completed",
         budget_exhausted: "budget exhausted",
         provider_failure: "provider failure",
-        partially_completed: "partially completed",
+        partially_completed: "done, some answers missing",
         cancelled: "cancelled",
         failed: "failed",
         running: "running",
@@ -7333,19 +8424,20 @@ function palinexApp() {
     },
 
     arenaMatrixCell(taskId, model) {
-      return (this.arenaDetail?.matrix || []).find((c) => c.task_id === taskId && c.model === model) || null;
+      return (this.shownRun()?.matrix || []).find((c) => c.task_id === taskId && c.model === model) || null;
     },
 
     arenaCellState(cell) {
       if (!cell) return "pending";
       if (Number(cell.running) > 0) return "running";
-      if (Number(cell.passed) > 0) return "passed";
+      if (Number(cell.passed) > 0) return Number(cell.passed) < Number(cell.attempts) ? "mixed" : "passed";
       if (Number(cell.attempts) === 0) return "pending";
       return "failed";
     },
 
     arenaCellSymbol(cell) {
       const state = this.arenaCellState(cell);
+      if (Number(cell?.attempts) > 1 && state !== "running") return cell.passed + "/" + cell.attempts;
       if (state === "passed") return "✓";
       if (state === "failed") return "✗";
       return "…";
@@ -7447,7 +8539,7 @@ function palinexApp() {
     leaderboardHash() {
       const params = new URLSearchParams();
       params.set("tab", "leaderboard");
-      if (this.leaderboardBenchmarkId) params.set("benchmark", String(this.leaderboardBenchmarkId));
+      params.set("benchmark", String(this.leaderboardBenchmarkId || "all"));
       if (this.leaderboardObjective && this.leaderboardObjective !== "best_quality") params.set("objective", this.leaderboardObjective);
       if (this.leaderboardMode === "exploratory") params.set("mode", "exploratory");
       const q = params.toString();
@@ -7524,7 +8616,7 @@ function palinexApp() {
       if (this.workloadRefining) return;
       if (!this.semanticStatus) await this.loadSemanticStatus();
       if (!this.fireworksModelReady()) {
-        this.workloadRefineError = "Fireworks is not configured. Set FIREWORKS_API_KEY and FIREWORKS_MODEL to enable semantic refinement.";
+        this.workloadRefineError = "This needs a Fireworks key. Add one in Settings.";
         return;
       }
       this.workloadRefining = true;
@@ -7622,9 +8714,10 @@ function palinexApp() {
       const hours = Math.floor(total / 3600);
       const minutes = Math.floor((total % 3600) / 60);
       const seconds = total % 60;
-      if (hours > 0) return hours + "h " + minutes + "m " + seconds + "s";
-      if (minutes > 0) return minutes + "m " + seconds + "s";
-      return seconds + "s";
+      if (hours >= 10) return this.fmtNum(Math.round(total / 3600)) + " h";
+      if (hours > 0) return hours + " h " + minutes + " min";
+      if (minutes > 0) return minutes + " min" + (seconds ? " " + seconds + " s" : "");
+      return seconds + " s";
     },
 
     recommendedTaskCountFor(suiteType) {

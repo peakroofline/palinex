@@ -1936,7 +1936,8 @@ pub(crate) fn is_edit_mismatch_content(content: &str) -> bool {
 
 fn is_non_human_message(content: &str) -> bool {
     let lower = content.to_ascii_lowercase();
-    lower.contains("<system-reminder>")
+    crate::tasks::is_agent_injected(content)
+        || lower.contains("<system-reminder>")
         || lower.contains("stop hook feedback")
         || lower.contains("<command-name>")
         || lower.contains("<command-message>")
@@ -2716,7 +2717,10 @@ fn analyze_project(conn: &Connection, project_id: i64) -> Result<Option<ProjectA
     }
     let task_candidate: Option<(Option<String>, String, Option<String>)> = tasks
         .iter()
-        .find(|t| !t.objective.trim().is_empty() || !t.title.trim().is_empty())
+        .find(|t| {
+            let text = format!("{}{}", t.objective, t.title);
+            !text.trim().is_empty() && !is_non_human_message(&text)
+        })
         .map(|t| {
             let raw_text = if !t.objective.trim().is_empty() {
                 t.objective.as_str()

@@ -26,6 +26,7 @@ use super::builder::{
     validate_benchmark_tasks_with_options, ExportFormat,
 };
 use super::grounded::{audit_benchmark, list_audits, AuditRequest, BenchmarkTaskAudit};
+use super::harness;
 use super::leaderboard::{get_leaderboard_with_mode, LeaderboardResponse};
 use super::model_advisor::{compute_advisor, sync_aa_api_v2, ModelAdvisorResponse};
 use super::python_exec::{
@@ -86,6 +87,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(api_harness_attribution),
         )
         .route("/api/arena/providers", get(api_arena_providers))
+        .route("/api/arena/harnesses", get(api_arena_harnesses))
         .route("/api/arena/runs", get(api_list_runs).post(api_start_run))
         .route("/api/arena/runs/{id}", get(api_get_run))
         .route("/api/arena/runs/{id}/cancel", post(api_cancel_run))
@@ -119,14 +121,11 @@ async fn api_get_benchmark(State(state): State<Arc<AppState>>, Path(id): Path<i6
 }
 
 fn fireworks_model(state: &AppState) -> Result<String, String> {
-    if !state.fireworks.semantic_ready() {
-        return Err(
-            "Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required)"
-                .to_string(),
-        );
+    if !state.fireworks().semantic_ready() {
+        return Err("Fireworks is not configured. Add an API key in Settings".to_string());
     }
     state
-        .fireworks
+        .fireworks()
         .config
         .model_or_err()
         .map(|s| s.to_string())
@@ -141,7 +140,7 @@ async fn api_generate_nl(
         Ok(m) => m,
         Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
     };
-    let backend = state.fireworks.clone();
+    let backend = state.fireworks();
     match generate_benchmark_nl(
         state.db.conn.clone(),
         &backend,
@@ -922,10 +921,10 @@ async fn api_generate_personalized(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<PersonalizedSuiteRequest>,
 ) -> Response {
-    if req.use_fireworks_params && !state.fireworks.semantic_ready() {
+    if req.use_fireworks_params && !state.fireworks().semantic_ready() {
         return err_response(
             StatusCode::BAD_REQUEST,
-            "Fireworks is not configured (FIREWORKS_API_KEY and FIREWORKS_MODEL required)",
+            "Fireworks is not configured. Add an API key in Settings",
         );
     }
     // Only recompute the deterministic fingerprint when the client did not
@@ -1024,13 +1023,14 @@ async fn api_generate_personalized(
         }
     }
     let model = state
-        .fireworks
+        .fireworks()
         .config
         .model
         .clone()
         .unwrap_or_else(|| "unconfigured".to_string());
-    let backend: Option<&dyn SemanticBackend> = if state.fireworks.semantic_ready() {
-        Some(&state.fireworks)
+    let fireworks = state.fireworks();
+    let backend: Option<&dyn SemanticBackend> = if fireworks.semantic_ready() {
+        Some(&fireworks)
     } else {
         None
     };
@@ -1053,15 +1053,16 @@ async fn api_from_session(
     Json(req): Json<FromSessionRequest>,
 ) -> Response {
     let model = state
-        .fireworks
+        .fireworks()
         .config
         .model
         .clone()
         .unwrap_or_else(|| "unconfigured".to_string());
-    let result = if state.fireworks.semantic_ready() {
+    let fireworks = state.fireworks();
+    let result = if fireworks.semantic_ready() {
         generate_benchmark_from_session(
             state.db.conn.clone(),
-            Some(&state.fireworks),
+            Some(&fireworks),
             &model,
             &req,
             &CancellationToken::new(),
@@ -1291,7 +1292,7 @@ async fn api_audit_benchmark(
     let use_model = request.use_model.unwrap_or(false);
     let default_model = if use_model {
         state
-            .fireworks
+            .fireworks()
             .config
             .model
             .clone()
@@ -1299,8 +1300,9 @@ async fn api_audit_benchmark(
     } else {
         "deterministic-audit".to_string()
     };
-    let backend: Option<&dyn SemanticBackend> = if use_model && state.fireworks.semantic_ready() {
-        Some(&state.fireworks)
+    let fireworks = state.fireworks();
+    let backend: Option<&dyn SemanticBackend> = if use_model && fireworks.semantic_ready() {
+        Some(&fireworks)
     } else {
         None
     };
@@ -1383,8 +1385,8 @@ fn openrouter_config(state: &AppState) -> crate::config::OpenRouterConfig {
 }
 
 fn build_hybrid_arena_provider(state: &AppState) -> HybridArenaProvider {
-    let fireworks = if state.fireworks.is_configured() {
-        Some(FireworksArenaProvider::new(state.fireworks.clone()))
+    let fireworks = if state.fireworks().is_configured() {
+        Some(FireworksArenaProvider::new(state.fireworks()))
     } else {
         None
     };
@@ -1443,12 +1445,27 @@ fn curated_openrouter_models() -> Vec<CuratedArenaModel> {
 async fn api_arena_providers(State(state): State<Arc<AppState>>) -> Response {
     let openrouter_cfg = openrouter_config(&state);
     let openrouter_configured = openrouter_cfg.effective_api_key().0.is_some();
-    let fireworks_configured = state.fireworks.is_configured();
-    let curated_models = if openrouter_configured {
+    let fireworks_configured = state.fireworks().is_configured();
+    let mut curated_models = if openrouter_configured {
         curated_openrouter_models()
     } else {
         Vec::new()
     };
+    if fireworks_configured {
+        // `auto` first: it picks a model for each request.
+        let mut ids = vec!["auto".to_string()];
+        // Without a connection the router can still be chosen.
+        ids.extend(state.fireworks().list_models().await.unwrap_or_default());
+        curated_models.extend(ids.into_iter().map(|id| CuratedArenaModel {
+            label: if id == "auto" {
+                "Nexus router: picks a model for each request".to_string()
+            } else {
+                String::new()
+            },
+            provider: "fireworks".to_string(),
+            id,
+        }));
+    }
     (
         StatusCode::OK,
         Json(ArenaProvidersResponse {
@@ -1460,10 +1477,41 @@ async fn api_arena_providers(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct HarnessQuery {
+    #[serde(default)]
+    quick: bool,
+}
+
+/// Coding agents on this computer. Some take seconds to list their models, so
+/// this is not part of the providers.
+async fn api_arena_harnesses(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HarnessQuery>,
+) -> Response {
+    let used = harness::used_by_all(&state.db.conn.lock().unwrap());
+    match tokio::task::spawn_blocking(move || harness::installed(&used, query.quick)).await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// A coding agent writes files and starts programs, so it needs permission.
+fn agents_allowed(models: &[String], allow_local_exec: bool) -> Result<(), String> {
+    let agent = models.iter().any(|m| harness::Harness::parse(m).is_some());
+    if agent && !allow_local_exec {
+        return Err("coding agents run programs on this computer; allow this first".to_string());
+    }
+    Ok(())
+}
+
 async fn api_start_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartArenaRequest>,
 ) -> Response {
+    if let Err(e) = agents_allowed(&req.models, req.allow_local_exec) {
+        return err_response(StatusCode::BAD_REQUEST, e);
+    }
     let hybrid = build_hybrid_arena_provider(&state);
     if let Err(e) = validate_arena_models(&hybrid, &req.models) {
         return err_response(StatusCode::BAD_REQUEST, e);
@@ -1513,6 +1561,9 @@ async fn api_start_ab_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartContextAbRequest>,
 ) -> Response {
+    if let Err(e) = agents_allowed(&req.models, req.allow_local_exec) {
+        return err_response(StatusCode::BAD_REQUEST, e);
+    }
     let hybrid = build_hybrid_arena_provider(&state);
     if let Err(e) = validate_arena_models(&hybrid, &req.models) {
         return err_response(StatusCode::BAD_REQUEST, e);
@@ -1594,7 +1645,7 @@ mod tests {
         };
         Arc::new(AppState {
             db,
-            fireworks,
+            fireworks_client: Arc::new(std::sync::RwLock::new(fireworks)),
             config: AppConfig::default(),
             scan_status: Arc::new(std::sync::Mutex::new(
                 crate::server::ScanRuntimeStatus::default(),

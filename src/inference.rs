@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -188,7 +188,46 @@ pub struct CompletionResponse {
     pub finish_reason: Option<String>,
     pub model: String,
     pub latency_ms: u64,
+    /// What the provider charged, when it says so.
+    pub cost_usd: Option<f64>,
 }
+
+/// The answer reached the token limit. It is useless, but it was paid for.
+#[derive(Debug, Clone)]
+pub struct TruncatedAnswer {
+    pub model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub latency_ms: i64,
+    pub cost_usd: Option<f64>,
+}
+
+impl TruncatedAnswer {
+    pub fn new(payload: &serde_json::Value, requested: &str, started: Instant) -> Self {
+        let count = |key: &str| payload["usage"][key].as_i64().unwrap_or(0);
+        Self {
+            model: payload["model"]
+                .as_str()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(requested)
+                .to_string(),
+            prompt_tokens: count("prompt_tokens"),
+            completion_tokens: count("completion_tokens"),
+            latency_ms: started.elapsed().as_millis() as i64,
+            cost_usd: payload["usage"]["cost"]
+                .as_f64()
+                .filter(|c| c.is_finite() && *c >= 0.0),
+        }
+    }
+}
+
+impl std::fmt::Display for TruncatedAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider response truncated (finish_reason=length)")
+    }
+}
+
+impl std::error::Error for TruncatedAnswer {}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -314,6 +353,26 @@ impl FireworksClient {
         self.api_key.is_some() && self.config.model_or_err().is_ok()
     }
 
+    /// Models this key can use. Only the base models: the many routing and
+    /// speed variants of each would bury them.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let key = self.api_key.as_deref().context("no API key")?;
+        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let request = self.http.get(url).bearer_auth(key);
+        let response = request.timeout(Duration::from_secs(6)).send().await?;
+        let list: serde_json::Value = response.error_for_status()?.json().await?;
+        Ok(list["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| model["id"].as_str())
+            .filter(|id| id.starts_with("accounts/fireworks/models/"))
+            // These cannot answer a chat.
+            .filter(|id| !id.contains("embedding") && !id.contains("reranker"))
+            .map(str::to_string)
+            .collect())
+    }
+
     #[allow(dead_code)]
     pub async fn chat_completion(&self, model: &str, messages: Vec<ChatMessage>) -> Result<String> {
         let key = self
@@ -434,9 +493,7 @@ impl FireworksClient {
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
                         if finish_reason.as_deref() == Some("length") {
-                            return Err(anyhow!(
-                                "provider response truncated (finish_reason=length)"
-                            ));
+                            return Err(TruncatedAnswer::new(&payload, &model, started).into());
                         }
                         let usage_val = payload.get("usage");
                         let mut usage = TokenUsage {
@@ -467,8 +524,16 @@ impl FireworksClient {
                             content,
                             usage,
                             finish_reason,
-                            model,
+                            // A router such as `auto` answers with its choice.
+                            model: payload["model"]
+                                .as_str()
+                                .filter(|m| !m.trim().is_empty())
+                                .map_or(model, str::to_string),
                             latency_ms: started.elapsed().as_millis() as u64,
+                            cost_usd: usage_val
+                                .and_then(|u| u.get("cost"))
+                                .and_then(|v| v.as_f64())
+                                .filter(|c| c.is_finite() && *c >= 0.0),
                         });
                     }
                     let retryable = status.as_u16() == 429 || status.is_server_error();
@@ -501,6 +566,125 @@ impl FireworksClient {
         }
     }
 }
+
+impl FireworksClient {
+    /// Ask for plain text and read it as it is written. A model that thinks
+    /// for minutes sends nothing in between, and without a stream such a
+    /// connection is dropped.
+    pub async fn complete_stream(
+        &self,
+        request: &CompletionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<CompletionResponse> {
+        let mut attempt = 0usize;
+        loop {
+            let sent = Instant::now();
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                r = self.read_stream(request, sent) => r,
+            };
+            let again = |e: &anyhow::Error| e.is::<RetryableError>();
+            if attempt >= self.config.max_retries || !result.as_ref().is_err_and(again) {
+                return result;
+            }
+            attempt += 1;
+            let delay = self.config.retry_base_delay_ms.max(1) << attempt.min(4);
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(anyhow!("inference cancelled")),
+                _ = tokio::time::sleep(Duration::from_millis(delay.min(30_000))) => {}
+            }
+        }
+    }
+
+    async fn read_stream(
+        &self,
+        request: &CompletionRequest,
+        started: Instant,
+    ) -> Result<CompletionResponse> {
+        let key = self.api_key.as_deref().context("no Fireworks API key")?;
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "model": request.model,
+            "messages": request.messages,
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        let lost = |_| RetryableError("the connection was lost".to_string());
+        let sending = self.http.post(url).bearer_auth(key).json(&body).send();
+        let mut response = sending.await.map_err(lost)?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = format!("provider returned HTTP {}", status.as_u16());
+            if status.as_u16() == 429 || status.is_server_error() {
+                return Err(RetryableError(message).into());
+            }
+            return Err(anyhow!(message));
+        }
+        // One object in the shape of a normal answer, filled in by each event.
+        let mut whole = serde_json::json!({ "model": request.model });
+        let mut content = String::new();
+        let mut finish_reason = None;
+        let mut buffer: Vec<u8> = Vec::new();
+        while let Some(bytes) = response.chunk().await.map_err(lost)? {
+            buffer.extend_from_slice(&bytes);
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+                    continue;
+                };
+                if let Some(text) = event["choices"][0]["delta"]["content"].as_str() {
+                    content.push_str(text);
+                }
+                if let Some(reason) = event["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(reason.to_string());
+                }
+                for field in ["model", "usage"] {
+                    if !event[field].is_null() {
+                        whole[field] = event[field].clone();
+                    }
+                }
+            }
+        }
+        // The numbers of a cut-off answer are read the same way.
+        let seen = TruncatedAnswer::new(&whole, &request.model, started);
+        match finish_reason.as_deref() {
+            Some("length") => return Err(seen.into()),
+            None => return Err(RetryableError("the answer stopped halfway".to_string()).into()),
+            _ => {}
+        }
+        Ok(CompletionResponse {
+            usage: TokenUsage {
+                prompt_tokens: seen.prompt_tokens as u64,
+                completion_tokens: seen.completion_tokens as u64,
+                total_tokens: (seen.prompt_tokens + seen.completion_tokens) as u64,
+                estimated: false,
+            },
+            content,
+            finish_reason,
+            model: seen.model,
+            latency_ms: seen.latency_ms as u64,
+            cost_usd: seen.cost_usd,
+        })
+    }
+}
+
+/// Worth another try: a lost connection, a full queue or a server error.
+#[derive(Debug)]
+struct RetryableError(String);
+
+impl std::fmt::Display for RetryableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RetryableError {}
 
 impl SemanticBackend for FireworksClient {
     fn backend_name(&self) -> &'static str {

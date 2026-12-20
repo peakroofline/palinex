@@ -76,6 +76,7 @@ impl Database {
         ] {
             ensure_column(&conn, "events", column, kind)?;
         }
+        ensure_column(&conn, "arena_results", "served_model", "TEXT")?;
         ensure_column(&conn, "sources", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_environment_execution_columns(&conn)?;
         // Full-table repair: needed once per database, and again after a scan

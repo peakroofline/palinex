@@ -25,11 +25,12 @@ use crate::pricing;
 
 use super::apply_ab_migration;
 use super::builder::get_full_tasks;
+use super::harness::Harness;
 use super::schema::{
     now_rfc3339, parse_constraints_json, BenchmarkTaskFull, StartContextAbRequest,
     StartContextAbResponse,
 };
-use super::verifiers::verify_task_with_options;
+use super::verifiers::{verify_task_with_options, VerificationOutcome};
 
 fn active_tokens() -> &'static Mutex<HashMap<i64, CancellationToken>> {
     static TOKENS: OnceLock<Mutex<HashMap<i64, CancellationToken>>> = OnceLock::new();
@@ -225,6 +226,8 @@ pub struct ArenaResultRow {
     pub cost_usd: f64,
     pub error_message: Option<String>,
     pub created_at: String,
+    /// Model that answered. A router such as `auto` picks one per request.
+    pub served_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,7 +255,8 @@ pub struct ArenaMatrixCell {
 
 /// Version tag for the verifier stack. Bump when verification semantics change
 /// so comparisons across different verifier versions are never blended.
-pub const VERIFIER_VERSION: &str = "v1";
+/// v2: Python answers are plain text instead of a JSON string.
+pub const VERIFIER_VERSION: &str = "v2";
 
 const EXPERIMENT_HASH_PREFIX_LEN: usize = 16;
 
@@ -506,8 +510,16 @@ pub struct FireworksArenaProvider {
 }
 
 impl FireworksArenaProvider {
+    /// Long answers take minutes, so be more patient than other features.
     pub fn new(client: FireworksClient) -> Self {
-        Self { client }
+        let mut config = client.config.clone();
+        config.timeout_secs = 600;
+        // Ride out a rate limit: about two minutes in total.
+        config.max_retries = 8;
+        config.retry_base_delay_ms = 1000;
+        Self {
+            client: client.with_config(config),
+        }
     }
 }
 
@@ -610,6 +622,16 @@ impl ArenaProvider for FireworksArenaProvider {
             .unwrap_or(0);
         let prompt_tokens = estimate_tokens(request.prompt.chars().count() + context_chars + 300);
         let output_tokens = request.max_output_tokens as i64;
+        // The spend limit relies on this, so prefer the published price.
+        let listed = crate::rates::table().cost(&crate::rates::Usage {
+            model: &format!("fireworks_ai/{}", request.model),
+            input: prompt_tokens,
+            output: output_tokens,
+            ..Default::default()
+        });
+        if listed.is_some() {
+            return listed;
+        }
         let price = pricing::estimate_cost_usd(&request.model, prompt_tokens, output_tokens, 0, 0);
         if price.cost_usd.is_some() {
             return price.cost_usd;
@@ -629,7 +651,11 @@ impl ArenaProvider for FireworksArenaProvider {
             let schema = arena_response_schema();
             let agentic = is_agentic_tool_context(request.system_context.as_deref());
             let python_code_requested = prompt_requests_python_code(&request.prompt);
-            let base_instruction = arena_base_instruction(agentic, python_code_requested);
+            let base_instruction = if python_code_requested && !agentic {
+                "Solve the task. Reply with the complete Python source code in one ```python block."
+            } else {
+                arena_base_instruction(agentic, python_code_requested)
+            };
             let system_content = match request
                 .system_context
                 .as_deref()
@@ -658,19 +684,33 @@ impl ArenaProvider for FireworksArenaProvider {
                 task_key: request.task_key.clone(),
                 allowed_event_ids: Vec::new(),
             };
-            let response: CompletionResponse = self.client.complete(completion, cancel).await?;
-            let text = extract_arena_response_text(&response.content, agentic)?;
+            // Code inside a JSON string is an extra difficulty that says nothing
+            // about the task, so ask for code as plain text.
+            let plain = python_code_requested && !agentic;
+            let response: CompletionResponse = if plain {
+                self.client.complete_stream(&completion, cancel).await?
+            } else {
+                self.client.complete(completion, cancel).await?
+            };
+            let text = if plain {
+                response.content.clone()
+            } else {
+                extract_arena_response_text(&response.content, agentic)?
+            };
             let input_tokens = response.usage.prompt_tokens as i64;
             let output_tokens = response.usage.completion_tokens as i64;
-            let cost =
-                pricing::estimate_cost_usd(&response.model, input_tokens, output_tokens, 0, 0)
-                    .cost_usd
-                    .or_else(|| {
-                        self.client.config.estimate_cost_usd(
-                            response.usage.prompt_tokens,
-                            response.usage.completion_tokens,
-                        )
-                    });
+            let cost = response
+                .cost_usd
+                .or_else(|| {
+                    pricing::estimate_cost_usd(&response.model, input_tokens, output_tokens, 0, 0)
+                        .cost_usd
+                })
+                .or_else(|| {
+                    self.client.config.estimate_cost_usd(
+                        response.usage.prompt_tokens,
+                        response.usage.completion_tokens,
+                    )
+                });
             Ok(ArenaResponse {
                 response_text: text,
                 input_tokens,
@@ -702,7 +742,7 @@ pub struct OpenRouterArenaProvider {
 impl OpenRouterArenaProvider {
     pub fn new(api_key: String, base_url: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(600))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -830,9 +870,12 @@ impl ArenaProvider for OpenRouterArenaProvider {
                 .pointer("/choices/0/finish_reason")
                 .and_then(|v| v.as_str());
             if finish_reason == Some("length") {
-                return Err(anyhow!(
-                    "provider response truncated (finish_reason=length)"
-                ));
+                return Err(crate::inference::TruncatedAnswer::new(
+                    &payload,
+                    &request.model,
+                    started,
+                )
+                .into());
             }
             let content = payload
                 .pointer("/choices/0/message/content")
@@ -890,6 +933,8 @@ impl ArenaProvider for OpenRouterArenaProvider {
 pub enum ArenaProviderRoute {
     Fireworks,
     OpenRouter,
+    /// A coding agent on this computer.
+    Harness,
 }
 
 /// Routes Fireworks model IDs to Fireworks and provider-prefixed model slugs
@@ -912,13 +957,19 @@ impl HybridArenaProvider {
 
     pub fn route_model(&self, model: &str) -> std::result::Result<ArenaProviderRoute, String> {
         let trimmed = model.trim();
+        if let Some((harness, _)) = Harness::parse(trimmed) {
+            return match harness.find() {
+                Some(_) => Ok(ArenaProviderRoute::Harness),
+                None => Err(format!("the coding agent of '{trimmed}' is not installed")),
+            };
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("accounts/fireworks/") {
             return if self.fireworks.is_some() {
                 Ok(ArenaProviderRoute::Fireworks)
             } else {
                 Err(format!(
-                    "model '{trimmed}' requires Fireworks (set FIREWORKS_API_KEY and FIREWORKS_MODEL)"
+                    "model '{trimmed}' requires Fireworks (add a key in Settings)"
                 ))
             };
         }
@@ -942,7 +993,7 @@ impl HybridArenaProvider {
                 Ok(ArenaProviderRoute::OpenRouter)
             } else {
                 Err(format!(
-                    "model '{trimmed}' requires OpenRouter (set OPENROUTER_API_KEY)"
+                    "model '{trimmed}' requires OpenRouter (add a key in Settings)"
                 ))
             };
         }
@@ -950,7 +1001,7 @@ impl HybridArenaProvider {
             Ok(ArenaProviderRoute::Fireworks)
         } else {
             Err(format!(
-                "model '{trimmed}' requires Fireworks (set FIREWORKS_API_KEY and FIREWORKS_MODEL); \
+                "model '{trimmed}' requires Fireworks (add a key in Settings); \
                  alternatively use a provider-prefixed OpenRouter slug such as \
                  'anthropic/claude-sonnet-5.5' with OPENROUTER_API_KEY configured"
             ))
@@ -977,6 +1028,7 @@ impl ArenaProvider for HybridArenaProvider {
                 .openrouter
                 .as_ref()
                 .and_then(|provider| provider.estimate_cost_usd(request)),
+            Ok(ArenaProviderRoute::Harness) => super::harness::estimate_cost_usd(&request.model),
             Err(_) => None,
         }
     }
@@ -1001,6 +1053,9 @@ impl ArenaProvider for HybridArenaProvider {
                         .as_ref()
                         .ok_or_else(|| anyhow!("OpenRouter is not configured"))?;
                     provider.generate(request, cancel).await
+                }
+                Ok(ArenaProviderRoute::Harness) => {
+                    Err(anyhow!("a coding agent needs the whole task"))
                 }
                 Err(message) => Err(anyhow!(message)),
             }
@@ -1386,7 +1441,10 @@ pub fn create_run_with_context(
     }
     let attempts = req.attempts_per_task.unwrap_or(1).clamp(1, 10);
     let concurrency = req.concurrency.unwrap_or(2).clamp(1, 32);
-    let max_output_tokens = req.max_output_tokens.unwrap_or(2048).clamp(32, 8192);
+    let max_output_tokens = req
+        .max_output_tokens
+        .unwrap_or(2048)
+        .clamp(32, MAX_OUTPUT_TOKENS);
     let spend_limit = req.spend_limit_usd;
     if let Some(limit) = spend_limit {
         if !limit.is_finite() || limit < 0.0 {
@@ -1464,6 +1522,7 @@ fn row_to_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArenaResultRow> {
         cost_usd: row.get(11)?,
         error_message: row.get(12)?,
         created_at: row.get(13)?,
+        served_model: row.get(14)?,
     })
 }
 
@@ -1473,7 +1532,8 @@ pub fn get_run_detail(conn: &Connection, run_id: i64) -> Result<Option<ArenaRunD
     };
     let mut result_stmt = conn.prepare(
         "SELECT id, run_id, task_id, model, attempt, status, response_text, verifier_output_json,
-                input_tokens, output_tokens, latency_ms, cost_usd, error_message, created_at
+                input_tokens, output_tokens, latency_ms, cost_usd, error_message, created_at,
+                served_model
          FROM arena_results WHERE run_id = ?1 ORDER BY id ASC",
     )?;
     let results = result_stmt
@@ -1639,8 +1699,11 @@ struct Job {
     reserved_micros: u64,
 }
 
+/// Enough for a model that thinks before it answers.
+const MAX_OUTPUT_TOKENS: i64 = 32_768;
+
 enum JobExecutionResult {
-    Standard(Result<ArenaResponse>),
+    Standard(Result<(ArenaResponse, VerificationOutcome)>),
     Agentic(Result<super::agent_loop::AgenticTaskResult>),
 }
 
@@ -1902,7 +1965,9 @@ pub async fn execute_run_with_options(
                     };
                     let est_micros = usd_to_micros(est);
                     if !try_reserve_micros(&shared_spend_micros, est_micros, limit_micros) {
-                        budget_stopped = true;
+                        // Estimates are high. Requests that are still running
+                        // may give back enough for this one.
+                        budget_stopped = join_set.is_empty();
                         break;
                     }
                     job.reserved_micros = est_micros;
@@ -1929,7 +1994,9 @@ pub async fn execute_run_with_options(
             let system_context_clone = system_context.clone();
             let shared_spend_clone = shared_spend_micros.clone();
             join_set.spawn(async move {
-                let agentic_eligible = execution_mode_clone == "agentic"
+                let by_agent = Harness::parse(&job_for_spawn.model).is_some();
+                let agentic_eligible = !by_agent
+                    && execution_mode_clone == "agentic"
                     && job_for_spawn.task.verification_type == "git_patch_test"
                     && allow_local_exec;
                 let result = if agentic_eligible {
@@ -1950,9 +2017,28 @@ pub async fn execute_run_with_options(
                         .await,
                     )
                 } else {
-                    JobExecutionResult::Standard(
-                        provider_clone.generate(arena_req, &cancel_clone).await,
-                    )
+                    // Check the answer here, so that slow tests do not hold the
+                    // database and the page can follow the run.
+                    let reply = if by_agent {
+                        let task = job_for_spawn.task.clone();
+                        super::harness::generate(arena_req, task, &cancel_clone).await
+                    } else {
+                        provider_clone.generate(arena_req, &cancel_clone).await
+                    };
+                    let answer = match reply {
+                        Ok(resp) => {
+                            let task = job_for_spawn.task.clone();
+                            let text = resp.response_text.clone();
+                            tokio::task::spawn_blocking(move || {
+                                verify_task_with_options(&task, &text, allow_local_exec)
+                            })
+                            .await
+                            .map(|outcome| (resp, outcome))
+                            .map_err(|e| anyhow!("the check of this answer failed: {e}"))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    JobExecutionResult::Standard(answer)
                 };
                 drop(permit);
                 (job_for_spawn, result)
@@ -1985,9 +2071,7 @@ pub async fn execute_run_with_options(
         let conn = db.lock().unwrap();
         let now = now_rfc3339();
         match result {
-            JobExecutionResult::Standard(Ok(resp)) => {
-                let outcome =
-                    verify_task_with_options(&job.task, &resp.response_text, allow_local_exec);
+            JobExecutionResult::Standard(Ok((resp, outcome))) => {
                 let status = if outcome.passed { "passed" } else { "failed" };
                 let verifier_json =
                     serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
@@ -2008,14 +2092,15 @@ pub async fn execute_run_with_options(
                     "INSERT INTO arena_results (
                         run_id, task_id, model, attempt, status, response_text,
                         verifier_output_json, input_tokens, output_tokens, latency_ms,
-                        cost_usd, error_message, created_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12)
+                        cost_usd, error_message, created_at, served_model
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12,?13)
                      ON CONFLICT(run_id, task_id, model, attempt) DO UPDATE SET
                         status=excluded.status, response_text=excluded.response_text,
                         verifier_output_json=excluded.verifier_output_json,
                         input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
                         latency_ms=excluded.latency_ms, cost_usd=excluded.cost_usd,
-                        error_message=NULL, created_at=excluded.created_at",
+                        error_message=NULL, created_at=excluded.created_at,
+                        served_model=excluded.served_model",
                     params![
                         run_id,
                         job.task.id,
@@ -2028,7 +2113,8 @@ pub async fn execute_run_with_options(
                         resp.output_tokens,
                         resp.latency_ms,
                         cost,
-                        now
+                        now,
+                        resp.model
                     ],
                 )?;
                 // Adjust the reservation by actual minus reserved (single net step).
@@ -2058,19 +2144,41 @@ pub async fn execute_run_with_options(
                     "error": msg,
                 })
                 .to_string();
-                // Provider error: release the unused reservation.
-                usd_adjust_micros(&shared_spend_micros, 0, job.reserved_micros);
+                // A failed request is free. A cut-off answer is not.
+                let cut = e.downcast_ref::<crate::inference::TruncatedAnswer>();
+                let cost = cut
+                    .and_then(|c| {
+                        c.cost_usd.or_else(|| {
+                            pricing::estimate_cost_usd(
+                                &c.model,
+                                c.prompt_tokens,
+                                c.completion_tokens,
+                                0,
+                                0,
+                            )
+                            .cost_usd
+                        })
+                    })
+                    .unwrap_or(0.0);
+                usd_adjust_micros(
+                    &shared_spend_micros,
+                    usd_to_micros(cost),
+                    job.reserved_micros,
+                );
+                spent += cost;
                 conn.execute(
                     "INSERT INTO arena_results (
                         run_id, task_id, model, attempt, status, response_text,
                         verifier_output_json, input_tokens, output_tokens, latency_ms,
-                        cost_usd, error_message, created_at
-                     ) VALUES (?1,?2,?3,?4,'error',NULL,?5,0,0,0,0.0,?6,?7)
+                        cost_usd, error_message, created_at, served_model
+                     ) VALUES (?1,?2,?3,?4,'error',NULL,?5,?8,?9,?10,?11,?6,?7,?12)
                      ON CONFLICT(run_id, task_id, model, attempt) DO UPDATE SET
                         status='error', response_text=NULL,
                         verifier_output_json=excluded.verifier_output_json,
-                        input_tokens=0, output_tokens=0, latency_ms=0, cost_usd=0.0,
-                        error_message=excluded.error_message, created_at=excluded.created_at",
+                        input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                        latency_ms=excluded.latency_ms, cost_usd=excluded.cost_usd,
+                        error_message=excluded.error_message, created_at=excluded.created_at,
+                        served_model=excluded.served_model",
                     params![
                         run_id,
                         job.task.id,
@@ -2078,7 +2186,12 @@ pub async fn execute_run_with_options(
                         job.attempt,
                         verifier_json,
                         msg,
-                        now
+                        now,
+                        cut.map_or(0, |c| c.prompt_tokens),
+                        cut.map_or(0, |c| c.completion_tokens),
+                        cut.map_or(0, |c| c.latency_ms),
+                        cost,
+                        cut.map(|c| c.model.as_str())
                     ],
                 )?;
                 completed += 1;
@@ -3004,7 +3117,8 @@ fn make_context_preview(content: &str) -> String {
 fn load_run_results(conn: &Connection, run_id: i64) -> Result<Vec<ArenaResultRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, run_id, task_id, model, attempt, status, response_text, verifier_output_json,
-                input_tokens, output_tokens, latency_ms, cost_usd, error_message, created_at
+                input_tokens, output_tokens, latency_ms, cost_usd, error_message, created_at,
+                served_model
          FROM arena_results WHERE run_id = ?1 ORDER BY id ASC",
     )?;
     let rows = stmt.query_map(params![run_id], row_to_result)?;
@@ -4061,6 +4175,93 @@ mod tests {
             .unwrap();
         crate::benchmarks::apply_ab_migration(&conn).unwrap();
         conn
+    }
+
+    /// A router names the model it chose and what the request cost.
+    #[tokio::test]
+    async fn fireworks_cost_and_routed_model_come_from_the_response() {
+        use axum::{routing::post, Json, Router};
+        let reply = json!({
+            "model": "routed-model",
+            "choices": [{"finish_reason": "stop", "message": {"content": "{\"response\":\"ok\"}"}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 10, "cost": 0.0123}
+        });
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || std::future::ready(Json(reply.clone()))),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = FireworksClient::from_env();
+        client.api_key = Some("test".to_string());
+        client.base_url = format!("http://{address}");
+        let request = ArenaRequest {
+            task_id: 1,
+            model: "auto".to_string(),
+            prompt: "Say ok".to_string(),
+            system_context: None,
+            max_output_tokens: 100,
+            task_key: "t".to_string(),
+        };
+        let provider = FireworksArenaProvider::new(client);
+        let response = provider
+            .generate(request, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(response.response_text, "ok");
+        assert_eq!(response.model, "routed-model");
+        assert_eq!(response.cost_usd, Some(0.0123));
+    }
+
+    /// Code is streamed as plain text, and a cut-off answer keeps its cost.
+    #[tokio::test]
+    async fn python_answers_are_streamed_and_cut_off_answers_are_paid_for() {
+        use axum::{routing::post, Router};
+        async fn ask(end: &'static str) -> Result<ArenaResponse> {
+            let body = [
+                r#"data: {"model":"routed","choices":[{"delta":{"content":"```python\nx = "}}]}"#,
+                r#"data: {"model":"routed","choices":[{"delta":{"content":"1\n```"}}]}"#,
+                end,
+                r#"data: {"model":"routed","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9,"cost":0.5}}"#,
+                "data: [DONE]",
+                "",
+            ]
+            .join("\n\n");
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || std::future::ready(body.clone())),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut client = FireworksClient::from_env();
+            client.api_key = Some("test".to_string());
+            client.base_url = format!("http://{address}");
+            let request = ArenaRequest {
+                task_id: 1,
+                model: "auto".to_string(),
+                prompt: "Return ONLY the complete Python source code".to_string(),
+                system_context: None,
+                max_output_tokens: 100,
+                task_key: "t".to_string(),
+            };
+            FireworksArenaProvider::new(client)
+                .generate(request, &CancellationToken::new())
+                .await
+        }
+        let done = ask(r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#)
+            .await
+            .unwrap();
+        assert_eq!(done.response_text, "```python\nx = 1\n```");
+        assert_eq!((done.model.as_str(), done.cost_usd), ("routed", Some(0.5)));
+        let cut = ask(r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#)
+            .await
+            .unwrap_err();
+        let cut = cut
+            .downcast_ref::<crate::inference::TruncatedAnswer>()
+            .unwrap();
+        assert_eq!((cut.completion_tokens, cut.cost_usd), (9, Some(0.5)));
     }
 
     #[test]

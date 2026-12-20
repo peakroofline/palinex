@@ -444,6 +444,7 @@ impl SemanticBackend for ArtifactMockBackend {
                 finish_reason: Some("stop".to_string()),
                 model: request.model,
                 latency_ms: 1,
+                cost_usd: None,
             })
         })
     }

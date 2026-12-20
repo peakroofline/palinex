@@ -1288,6 +1288,7 @@ mod tests {
                     finish_reason: Some("stop".to_string()),
                     model: "spec-mock-model".to_string(),
                     latency_ms: 1,
+                    cost_usd: None,
                 })
             })
         }

@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS arena_results (
     cost_usd REAL NOT NULL DEFAULT 0.0,
     error_message TEXT,
     created_at TEXT NOT NULL,
+    -- Model that answered; a router such as `auto` picks one per request.
+    served_model TEXT,
     UNIQUE(run_id, task_id, model, attempt)
 );
 

@@ -36,6 +36,10 @@ fn key_for(path: &str) -> String {
 /// True when a session in `cwd` belongs to a removed project. Remembers its
 /// log file, so restoring the project also finds sessions recorded since.
 pub fn skip_session(conn: &Connection, cwd: &str, file_path: Option<&str>) -> Result<bool> {
+    // Agents that Palinex itself started for a test are not work of the user.
+    if cwd.contains(crate::benchmarks::harness::WORK_FOLDER) {
+        return Ok(true);
+    }
     let any = conn
         .query_row("SELECT 1 FROM removed_projects LIMIT 1", [], |_| Ok(()))
         .optional()

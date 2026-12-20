@@ -171,6 +171,7 @@ impl SemanticBackend for MockBackend {
                 finish_reason: Some("stop".to_string()),
                 model: request.model,
                 latency_ms: started.elapsed().as_millis() as u64,
+                cost_usd: None,
             })
         })
     }
