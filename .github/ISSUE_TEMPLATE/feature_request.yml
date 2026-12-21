@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest a change or a new feature.
+labels: [enhancement, needs-triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What do you want to do that Palinex does not let you do now?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How should Palinex solve it?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do now
+      description: How do you work around the problem today?

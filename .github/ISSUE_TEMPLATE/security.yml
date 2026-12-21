@@ -1,0 +1,33 @@
+name: Security problem
+description: Report a security problem in Palinex.
+labels: [security, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: If the full steps let someone attack users before a fix is available, describe only the effect here. The maintainer will ask for the details privately.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is the problem, and what can an attacker do?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: How to cause it. Leave out the details that give a ready attack.
+  - type: input
+    id: version
+    attributes:
+      label: Palinex version
+      description: Output of `palinex --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows, macOS, Linux]
+    validations:
+      required: true
