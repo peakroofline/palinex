@@ -1,0 +1,31 @@
+name: Agent support
+description: Ask for a new coding agent, or report that an agent's logs are read incorrectly.
+labels: [adapter, needs-triage]
+body:
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and version
+      description: For example Codex CLI 0.140.
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request
+      options: [New agent, Logs read incorrectly, Agent changed its log format]
+    validations:
+      required: true
+  - type: textarea
+    id: location
+    attributes:
+      label: Log location and format
+      description: Where the agent stores its sessions, and the file format (JSONL, SQLite, other).
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Sample
+      description: A short sample with keys, paths, names and private code removed.
+      render: text
