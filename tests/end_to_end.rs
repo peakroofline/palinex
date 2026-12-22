@@ -552,6 +552,216 @@ fn a_session_shows_its_calls_its_subagents_and_its_full_text() {
     assert_eq!(body["text"].as_str().unwrap().trim(), long.trim());
 }
 
+/// Threads in the layout of T3 Code. Thread `t` starts in session `one` and
+/// goes on in `two`. Thread `u` is a subagent of a run in `two`.
+fn t3_code(home: &Home) {
+    let db = Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads
+             (thread_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_threads
+             (provider_thread_id TEXT, thread_id TEXT, first_run_ordinal INTEGER, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_runs
+             (run_id TEXT, thread_id TEXT, ordinal INTEGER, provider_thread_id TEXT, status TEXT,
+              requested_at TEXT, completed_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_checkpoints
+             (checkpoint_id TEXT, payload_json TEXT);",
+    )
+    .unwrap();
+    for (id, title, payload) in [
+        (
+            "t",
+            "Parser work",
+            json!({"branch": "from-t3", "lineage": {"relationshipToParent": null},
+                   "pullRequests": [{"number": 7, "url": "https://example.test/7", "snapshot": {"body": "x"}}]}),
+        ),
+        (
+            "u",
+            "New thread",
+            json!({"lineage": {"relationshipToParent": "subagent", "parentThreadId": "t"},
+                   "forkedFrom": {"runId": "r2"}}),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, ?2, '2026-01-05', '2026-01-05', ?3)",
+            params![id, title, payload.to_string()],
+        )
+        .unwrap();
+    }
+    for (thread, ordinal, native) in [
+        ("t", 2, "two"),
+        ("t", 1, "one"),
+        ("u", 1, "three"),
+        ("t", 3, "gone"),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1, ?2, ?3, ?4)",
+            params![
+                format!("p-{native}"),
+                thread,
+                ordinal,
+                json!({"nativeThreadRef": {"nativeId": native}}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    for (run, ordinal, native, status) in [
+        ("r1", 1, "one", "rolled_back"),
+        ("r2", 2, "two", "completed"),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?1, 't', ?2, ?3, ?4, 'a', 'b', ?5)",
+            params![
+                run,
+                ordinal,
+                format!("p-{native}"),
+                status,
+                json!({"modelSelection": {"model": "m"}, "checkpointId": "c1"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let checkpoint = json!({"ref": "refs/t3/c1", "files": [{"path": "a.rs", "additions": 3}]});
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_checkpoints VALUES ('c1', ?1)",
+        [checkpoint.to_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn t3_code_threads_join_the_sessions_of_the_agents() {
+    let home = Home::new("t3");
+    let handoff = format!(
+        "Context handoff (full_thread_summary):\n{}\n\nUser message:\nNow add tests",
+        "revert zebra ".repeat(3_000)
+    );
+    for (minute, session, text) in [
+        (1, "one", "Fix the parser"),
+        (2, "two", &handoff),
+        (3, "three", "Look at it"),
+    ] {
+        let entry = |kind: &str, second: i64, content: &str| {
+            json!({"type": kind, "sessionId": session, "cwd": "/work/demo",
+                   "uuid": format!("{session}{second}"), "requestId": format!("r{session}{second}"),
+                   "timestamp": format!("2026-01-05T10:{minute:02}:{second:02}.000Z"),
+                   "message": {"id": format!("m{session}{second}"), "role": kind, "model": "m",
+                               "content": content, "usage": {"input_tokens": 100, "output_tokens": 10}}})
+        };
+        home.write(
+            &format!(".claude/projects/-work-demo/{session}.jsonl"),
+            lines(&[entry("user", 1, text), entry("assistant", 2, "Done")]),
+        );
+    }
+    home.scan();
+    let tokens = |home: &Home| -> i64 {
+        let db = Connection::open(home.database()).unwrap();
+        db.query_row(
+            "SELECT SUM(input_tokens + output_tokens) FROM model_usage",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before = tokens(&home);
+
+    t3_code(&home);
+    // The logs did not change, so only the threads are new. A third scan
+    // changes nothing.
+    for _ in 0..2 {
+        home.scan();
+        assert_eq!(tokens(&home), before);
+        let server = Server::start(&home, &["--no-scan"]);
+        let top = server.json("/api/sessions?limit=10&nest=1");
+        assert_eq!(top.as_array().unwrap().len(), 1, "{top}");
+        assert_eq!(top[0]["id"], "claude:one");
+        assert_eq!(top[0]["title"], "Parser work");
+        assert_eq!(
+            (&top[0]["child_count"], &top[0]["continued_count"]),
+            (&json!(1), &json!(1))
+        );
+
+        let two = server.json("/api/sessions/claude:two");
+        assert_eq!(two["session"]["title"], "Parser work");
+        assert_eq!(two["session"]["parent_kind"], "thread");
+        assert_eq!(two["session"]["correction_signals"], 0);
+        assert_eq!(two["parent"]["source_name"], "claude_code");
+        assert_eq!(two["git_branch"], "from-t3");
+        assert_eq!(two["git_source"], "t3_code");
+        assert_eq!(two["children"][0]["id"], "claude:three");
+        assert_eq!(two["children"][0]["title"], "Look at it");
+        assert_eq!(two["children"][0]["parent_kind"], "subagent");
+        let first = two["events"][0]["content"].as_str().unwrap();
+        assert!(first.starts_with("<user_request>\nNow add tests\n</user_request>"));
+        let body = server.json(&format!("/api/events/{}/body", two["events"][0]["id"]));
+        assert!(body["text"].as_str().unwrap().len() > handoff.len());
+    }
+
+    let db = Connection::open(home.database()).unwrap();
+    let run: (String, String, String) = db
+        .query_row(
+            "SELECT session_id, status, checkpoint_files_json FROM app_thread_runs WHERE id = 'r1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (run.0.as_str(), run.1.as_str()),
+        ("claude:one", "rolled_back")
+    );
+    assert!(run.2.contains("a.rs"));
+    let links: String = db
+        .query_row(
+            "SELECT pull_requests_json FROM app_threads WHERE id = 't'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(links.contains("example.test/7") && !links.contains("snapshot"));
+
+    // A thread can change agents. A list of one agent still has its session.
+    db.execute(
+        "UPDATE sessions SET source_name = 'codex_cli' WHERE id = 'claude:two'",
+        [],
+    )
+    .unwrap();
+    let server = Server::start(&home, &["--no-scan"]);
+    let codex = server.json("/api/sessions?limit=10&nest=1&source=codex_cli");
+    assert_eq!(codex[0]["id"], "claude:two", "{codex}");
+    drop(server);
+
+    // A layout that Palinex does not know leaves the sessions as they are.
+    let t3 = Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    t3.execute_batch("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN status TO state;")
+        .unwrap();
+    home.scan();
+    let issues: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM scan_issues WHERE source_name = 't3_code'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(issues, 1);
+    let title: String = db
+        .query_row(
+            "SELECT title FROM sessions WHERE id = 'claude:two'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "Parser work");
+
+    // Nothing of a thread stays when its sessions are gone.
+    db.execute("DELETE FROM sessions", []).unwrap();
+    for table in ["app_threads", "app_thread_sessions", "app_thread_runs"] {
+        let left: i64 = db
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
 #[test]
 fn the_demo_shows_only_synthetic_data() {
     let home = Home::new("demo");

@@ -202,10 +202,12 @@ pub struct SessionListItem {
     pub correction_signals: i64,
     pub error_signals: i64,
     pub parent_session_id: Option<String>,
-    /// "subagent" or "fork".
+    /// "subagent", "fork", or "thread" for a later session of the same thread.
     pub parent_kind: Option<String>,
-    /// Number of subagents that this session started.
+    /// Number of subagents and later sessions of the thread.
     pub child_count: i64,
+    /// How many of these are later sessions of the thread.
+    pub continued_count: i64,
 }
 
 /// Which sessions a list shows. The default is all of them.
@@ -219,9 +221,9 @@ pub struct SessionScope<'a> {
     pub to: Option<&'a str>,
     pub text: Option<&'a str>,
     pub sort: Option<&'a str>,
-    /// Leave out subagents whose parent is in the same list.
+    /// Leave out subagents and later sessions whose parent is in the same list.
     pub nest: bool,
-    /// Only the subagents of this session, oldest first.
+    /// Only the subagents and later sessions of this session, oldest first.
     pub parent: Option<&'a str>,
 }
 
@@ -248,6 +250,7 @@ pub struct EventItem {
 #[derive(Debug, Serialize)]
 pub struct SessionRef {
     pub id: String,
+    pub source_name: String,
     pub title: Option<String>,
 }
 
@@ -259,7 +262,7 @@ pub struct SessionDetail {
     pub cache_write_tokens: i64,
     pub git_branch: Option<String>,
     pub git_commit: Option<String>,
-    /// "logged" by the agent, or "observed" by Palinex during a scan.
+    /// "logged" by the agent, "observed" by Palinex during a scan, or from "t3_code".
     pub git_source: Option<String>,
     pub parent: Option<SessionRef>,
     pub children: Vec<SessionListItem>,
@@ -1060,7 +1063,9 @@ const SESSION_COLUMNS: &str = "s.id, s.source_name, p.name, s.title, s.primary_m
         AND mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens > 0), \
      s.correction_signals, s.error_signals, s.parent_session_id, s.parent_kind, \
      (SELECT COUNT(*) FROM sessions c \
-      WHERE c.parent_session_id = s.id AND c.parent_kind = 'subagent')";
+      WHERE c.parent_session_id = s.id AND c.parent_kind IN ('subagent', 'thread')), \
+     (SELECT COUNT(*) FROM sessions c \
+      WHERE c.parent_session_id = s.id AND c.parent_kind = 'thread')";
 
 fn read_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionListItem> {
     Ok(SessionListItem {
@@ -1082,6 +1087,7 @@ fn read_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionListItem> {
         parent_session_id: r.get(15)?,
         parent_kind: r.get(16)?,
         child_count: r.get(17)?,
+        continued_count: r.get(18)?,
     })
 }
 
@@ -1122,9 +1128,10 @@ pub fn list_sessions_page_scoped(
         _ => "",
     };
     let nest_clause = if scope.nest {
-        " AND NOT (COALESCE(s.parent_kind, '') = 'subagent' AND EXISTS (
+        " AND NOT (COALESCE(s.parent_kind, '') IN ('subagent', 'thread') AND EXISTS (
              SELECT 1 FROM sessions up
              WHERE up.id = s.parent_session_id AND up.project_id IS s.project_id
+               AND (?1 IS NULL OR up.source_name = ?1)
                AND (?3 IS NULL OR substr(up.started_at,1,10) >= ?3)
                AND (?4 IS NULL OR substr(up.started_at,1,10) <= ?4)))"
     } else {
@@ -1153,7 +1160,7 @@ pub fn list_sessions_page_scoped(
            AND (?3 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) >= ?3))
            AND (?4 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) <= ?4))
            AND (?7 IS NULL OR instr(lower(COALESCE(s.title,'') || ' ' || COALESCE(p.name,'') || ' ' || COALESCE(s.primary_model,'')), ?7) > 0)
-           AND (?8 IS NULL OR (s.parent_session_id = ?8 AND s.parent_kind = 'subagent'))
+           AND (?8 IS NULL OR (s.parent_session_id = ?8 AND s.parent_kind IN ('subagent', 'thread')))
            {quality_clause}{nest_clause}
          ORDER BY {order} COALESCE(s.started_at, '') DESC, s.id ASC
          LIMIT ?5 OFFSET ?6"
@@ -1271,7 +1278,7 @@ pub fn get_session_detail_paginated(
         .query_row(
             &format!(
                 "SELECT {SESSION_COLUMNS}, s.cwd, s.cache_read_tokens, s.cache_write_tokens,
-                        s.git_branch, s.git_commit, s.git_source, up.title, up.id
+                        s.git_branch, s.git_commit, s.git_source, up.title, up.id, up.source_name
                  FROM sessions s
                  LEFT JOIN project_identity pi ON pi.project_id = s.project_id
                  LEFT JOIN projects p ON p.id = COALESCE(pi.canonical_project_id, s.project_id)
@@ -1280,17 +1287,25 @@ pub fn get_session_detail_paginated(
             ),
             params![session_id],
             |r| {
-                let title = r.get(24)?;
-                let parent: Option<String> = r.get(25)?;
+                let title = r.get(25)?;
+                let parent: Option<String> = r.get(26)?;
+                let parent = match parent {
+                    Some(id) => Some(SessionRef {
+                        id,
+                        source_name: r.get(27)?,
+                        title,
+                    }),
+                    None => None,
+                };
                 Ok(SessionDetail {
                     session: read_session(r)?,
-                    cwd: r.get(18)?,
-                    cache_read_tokens: r.get(19)?,
-                    cache_write_tokens: r.get(20)?,
-                    git_branch: r.get(21)?,
-                    git_commit: r.get(22)?,
-                    git_source: r.get(23)?,
-                    parent: parent.map(|id| SessionRef { id, title }),
+                    cwd: r.get(19)?,
+                    cache_read_tokens: r.get(20)?,
+                    cache_write_tokens: r.get(21)?,
+                    git_branch: r.get(22)?,
+                    git_commit: r.get(23)?,
+                    git_source: r.get(24)?,
+                    parent,
                     children: Vec::new(),
                     events: Vec::new(),
                     later_results: Vec::new(),

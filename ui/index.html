@@ -1169,7 +1169,7 @@
                   </button>
                   <button class="child-toggle" type="button" x-show="s.child_count > 0 && isSessionListNested()" :aria-expanded="openChildren[s.id] ? 'true' : 'false'" @click="toggleChildren(s)">
                     <svg class="icon tool-chevron" :class="{ open: openChildren[s.id] }"><use href="#i-chevron-right"></use></svg>
-                    <span x-text="pluralize(s.child_count, 'subagent')"></span>
+                    <span x-text="childrenLabel(s)"></span>
                   </button>
                   </div>
                 </template>
@@ -1220,16 +1220,16 @@
                             <span aria-hidden="true">·</span>
                             <span x-text="sessionCost(selectedSession.session)" :title="sessionCostTitle(selectedSession.session)"></span>
                             <span x-show="sessionGit()" aria-hidden="true">·</span>
-                            <span class="mono" x-show="sessionGit()" x-text="sessionGit()" :title="selectedSession.git_source === 'observed' ? 'Read from the folder during a scan, soon after the session' : 'Recorded by the agent'"></span>
+                            <span class="mono" x-show="sessionGit()" x-text="sessionGit()" :title="sessionGitTitle()"></span>
                           </div>
                           <div class="detail-meta" x-show="selectedSession.parent">
-                            <span x-text="selectedSession.session.parent_kind === 'fork' ? 'Continued from' : 'Subagent of'"></span>
-                            <button class="link-btn" type="button" @click="selectSession(selectedSession.parent.id)" x-text="headingText(selectedSession.parent?.title || '')"></button>
+                            <span x-text="selectedSession.session.parent_kind === 'subagent' ? 'Subagent of' : 'Continued from'"></span>
+                            <button class="link-btn" type="button" @click="selectSession(selectedSession.parent.id)" x-text="linkedTitle(selectedSession.parent, selectedSession.session.parent_kind)"></button>
                           </div>
                           <details class="detail-children" x-show="selectedSession.children?.length">
-                            <summary x-text="pluralize(selectedSession.children?.length || 0, 'subagent')"></summary>
+                            <summary x-text="childrenLabel(selectedSession.session)"></summary>
                             <template x-for="child in selectedSession.children || []" :key="child.id">
-                              <button class="link-btn" type="button" @click="selectSession(child.id)" x-text="headingText(child.title || '') + ' · ' + sessionCost(child)"></button>
+                              <button class="link-btn" type="button" @click="selectSession(child.id)" x-text="linkedTitle(child, child.parent_kind) + ' · ' + sessionCost(child)"></button>
                             </template>
                           </details>
                           <div class="detail-path mono" :title="selectedSession.cwd || ''" x-text="selectedSession.cwd || 'No working directory recorded'"></div>

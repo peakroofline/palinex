@@ -553,6 +553,35 @@ test("calls join their results, and a subagent joins the call that started it", 
   assert.deepEqual(plain(again.map((c) => [c.children.length, c.result.content.slice(0, 7)])), [[2, "started"], [0, "second"]]);
 });
 
+test("a long handoff is a note, and the request shows in full", () => {
+  const { buildBlocks } = loadSession();
+  const content = "<user_request>\n<open_files>a.rs</open_files>\nAdd tests\n</user_request>\n\n<t3_code_context>\nContext handoff (x): cut here";
+  const later = { id: "codex:abcdef1", parent_kind: "thread", started_at: "2026-01-05T10:00:01Z" };
+  const blocks = buildBlocks({
+    events: [
+      { id: 1, seq: 1, role: "user", event_type: "message", content, is_cut: true, full_len: 60000 },
+      { id: 2, seq: 2, role: "assistant", event_type: "tool_use", tool_name: "Agent", tool_call_id: "a", content: "{}", timestamp: "2026-01-05T10:00:00Z" },
+    ],
+    children: [later],
+  });
+  assert.deepEqual(plain(blocks.map((b) => b.type)), ["note", "message", "tools"]);
+  assert.match(blocks[0].text, /Context handoff/);
+  assert.match(blocks[0].text, /open_files/);
+  assert.equal(blocks[1].text, "Add tests");
+  assert.equal(app().isLongBlock(blocks[1]), false);
+  assert.equal(blocks[2].calls[0].children.length, 0, "a later session is not a subagent of a call");
+});
+
+test("subagents and later sessions of a thread have their own words", () => {
+  const ui = app();
+  assert.equal(ui.childrenLabel({ child_count: 2, continued_count: 0 }), "2 subagents");
+  assert.equal(ui.childrenLabel({ child_count: 1, continued_count: 1 }), "continued in 1 session");
+  assert.equal(ui.childrenLabel({ child_count: 3, continued_count: 2 }), "1 subagent, continued in 2 sessions");
+  const s = { title: "Parser work", source_name: "codex_cli" };
+  assert.equal(ui.linkedTitle(s, "subagent"), "Parser work");
+  assert.match(ui.linkedTitle(s, "thread"), /codex.* · Parser work/i);
+});
+
 test("a cost without a known price is not zero dollars", () => {
   const ui = app();
   assert.equal(ui.sessionCost({ estimated_cost_usd: 0, unpriced: true }), "no price");

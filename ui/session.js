@@ -140,7 +140,7 @@ const PalinexSession = (() => {
         const inner = end < 0 ? rest.slice(tag[0].length) : rest.slice(tag[0].length, end);
         if (end >= 0 && rest.slice(end + close.length).trim()) context.push(rest.slice(end + close.length).trim());
         rest = inner.trim();
-        break;
+        continue;
       }
       if (end < 0) {
         context.push(rest);
@@ -151,6 +151,12 @@ const PalinexSession = (() => {
       rest = rest.slice(end + close.length).trimStart();
     }
     return { context: context.join("\n"), text: rest };
+  }
+
+  // A cut message can still have all that the user typed, with only the text of
+  // the agent cut.
+  function hasWholeRequest(text) {
+    return /^\s*<user_(request|query)>[\s\S]*<\/user_\1>/i.test(text || "");
   }
 
   // ---- Tool calls ----
@@ -453,10 +459,11 @@ const PalinexSession = (() => {
       }
       const { context, text } = ev.role === "assistant" ? { context: "", text: ev.content || "" } : splitContext(ev.content);
       if (context) blocks.push({ key: "x" + ev.id, type: "note", label: "Context added by the agent", event: ev, text: context });
-      if (text || !context) blocks.push({ key: "e" + ev.id, type: "message", event: ev, text });
+      if (text || !context) blocks.push({ key: "e" + ev.id, type: "message", event: ev, text, whole: hasWholeRequest(ev.content) });
     }
     endBatch();
-    linkChildren(calls, detail?.children || []);
+    // A tool call does not start the later sessions of a thread.
+    linkChildren(calls, (detail?.children || []).filter((c) => c.parent_kind !== "thread"));
     return blocks;
   }
 
@@ -521,7 +528,7 @@ const palinexSessionView = {
   },
 
   isLongBlock(block) {
-    return this.isPartial(block.event) || block.text.length > LONG_EVENT_CHARS;
+    return (this.isPartial(block.event) && !block.whole) || block.text.length > LONG_EVENT_CHARS;
   },
 
   messageHtml(block) {
@@ -581,9 +588,27 @@ const palinexSessionView = {
     return [d?.git_branch, d?.git_commit?.slice(0, 8)].filter(Boolean).join(" @ ");
   },
 
-  // ---- Subagents in the list ----
+  sessionGitTitle() {
+    const source = this.selectedSession?.git_source;
+    if (source === "observed") return "Read from the folder during a scan, soon after the session";
+    return source === "t3_code" ? "Recorded by T3 Code" : "Recorded by the agent";
+  },
 
-  // Subagents show under the session that started them. A search or a sort
+  // ---- Subagents and later sessions of a thread ----
+
+  childrenLabel(s) {
+    const later = s?.continued_count || 0;
+    const subagents = (s?.child_count || 0) - later;
+    return [subagents && pluralize(subagents, "subagent"), later && "continued in " + pluralize(later, "session")].filter(Boolean).join(", ");
+  },
+
+  // Sessions of one thread have one title, so the agent tells them apart.
+  linkedTitle(s, kind) {
+    const title = this.headingText(s?.title || s?.id || "");
+    return kind === "thread" ? this.sourceLabel(s.source_name) + " · " + title : title;
+  },
+
+  // They show under the session that they come from. A search or a sort
   // looks at every session by itself.
   isSessionListNested() {
     return !this.sessionText.trim() && !this.sessionSort && !this.sessionFilter.quality;
@@ -606,7 +631,7 @@ const palinexSessionView = {
         const rows = await fetchJson("/api/sessions?limit=200&parent=" + encodeURIComponent(s.id));
         this.childSessions = { ...this.childSessions, [s.id]: rows };
       } catch (err) {
-        this.setToast("Could not load the subagents: " + err.message, true);
+        this.setToast("Could not load the sessions below this one: " + err.message, true);
         return;
       }
     }

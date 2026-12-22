@@ -75,7 +75,7 @@ fn command(text: &str) -> Option<String> {
 }
 
 /// The first line that a person wrote.
-fn readable(text: &str) -> Option<String> {
+pub(super) fn readable(text: &str) -> Option<String> {
     if inner(text, "command-args").is_some_and(|args| !args.is_empty()) {
         return command(text);
     }
