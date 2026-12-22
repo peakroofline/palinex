@@ -75,8 +75,8 @@ pub fn table() -> &'static RateTable {
 
 /// The list T3 Code keeps up to date, if it is newer than the built-in one.
 fn local_copy() -> Option<Value> {
-    // 2026-12-20T08:05Z, when the built-in list was fetched.
-    const BUNDLED_AT_MS: i64 = 1_797_753_925_826;
+    // 2026-12-22T08:45Z, when the built-in list was fetched.
+    const BUNDLED_AT_MS: i64 = 1_797_929_140_000;
     if cfg!(test) {
         return None;
     }
@@ -456,6 +456,8 @@ mod tests {
     fn built_in_list_has_current_models() {
         for (model, per_million) in [
             ("claude-opus-5-5", 4.0),
+            ("claude-opus-5-6", 4.0),
+            ("claude-sonnet-5-6", 2.0),
             ("claude-fable-5-2", 8.0),
             ("gemini-4-neon", 3.0),
         ] {
