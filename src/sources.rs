@@ -227,10 +227,7 @@ where
         )
             .into_response();
     }
-    match tokio::task::spawn_blocking(move || change(&state.db, work)).await {
-        Ok(result) => reply(result),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
+    reply(state.writer.run(move |db| change(db, work)).await)
 }
 
 async fn api_set_enabled(

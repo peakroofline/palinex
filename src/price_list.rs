@@ -174,7 +174,7 @@ pub async fn update_if_due(unpriced: BTreeSet<String>) {
 }
 
 /// Check every ten minutes while Palinex runs.
-pub fn spawn_updates(state: Arc<AppState>) {
+pub fn spawn_updates(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let unpriced =
@@ -185,7 +185,7 @@ pub fn spawn_updates(state: Arc<AppState>) {
             reprice(&state).await;
             tokio::time::sleep(Duration::from_secs(600)).await;
         }
-    });
+    })
 }
 
 /// Apply new prices to stored usage. A running scan does this at its end.
@@ -193,17 +193,18 @@ async fn reprice(state: &AppState) {
     if state.scan_status.lock().unwrap().scanning {
         return;
     }
-    let db = state.db.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+    let result = state.writer.run(|db| {
         let mut conn = db.concurrent_rw_conn()?;
-        if crate::pricing::refresh_stale_pricing(&mut conn)?.is_some() {
+        let changed = crate::pricing::refresh_stale_pricing(&mut conn)?.is_some();
+        if changed {
             crate::insights::invalidate_cache(&conn)?;
         }
-        Ok(())
-    })
-    .await;
-    if let Ok(Err(e)) = result {
-        eprintln!("Stored costs were not updated: {e}");
+        Ok(changed)
+    });
+    match result.await {
+        Ok(true) => state.writer.changes.add_everything(),
+        Ok(false) => {}
+        Err(e) => eprintln!("Stored costs were not updated: {e}"),
     }
 }
 

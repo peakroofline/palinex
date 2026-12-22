@@ -588,3 +588,61 @@ test("a cost without a known price is not zero dollars", () => {
   assert.equal(ui.sessionCost({ estimated_cost_usd: 1.2, unpriced: true }), "$1.20+");
   assert.equal(ui.sessionCost({ estimated_cost_usd: 1.2, unpriced: false }), "$1.20");
 });
+
+function withServer(answer) {
+  const context = load();
+  const asked = [];
+  context.fetch = async (url) => {
+    asked.push(url);
+    const { data, older } = answer(url);
+    return { ok: true, status: 200, headers: { get: (name) => (older && name === "x-palinex-older" ? "1" : null) }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  const ui = context.palinexApp();
+  ui.$nextTick = async (then) => then?.();
+  ui.$refs = {};
+  return { ui, asked };
+}
+
+const said = (id, seq, content) => ({ id, seq, type: "message", role: seq % 2 ? "user" : "assistant", content, full_len: content.length, timestamp: `2026-01-01T10:00:0${seq}.000Z` });
+
+test("an open session gets its new messages and keeps the old ones", async () => {
+  let events = [said(1, 1, "Fix it"), said(2, 2, "Done")];
+  const { ui } = withServer(() => ({ data: { session: { id: "a" }, events, children: [], event_total: events.length } }));
+  await ui.loadSessionDetail("a");
+  ui.selectedSessionId = "a";
+  const first = ui.sessionBlocks[0];
+  const count = ui.sessionBlocks.length;
+  // A second read of the log gives the events new ids.
+  events = [said(11, 1, "Fix it"), said(12, 2, "Done"), said(13, 3, "And the tests")];
+  await ui.onNewData(["a"]);
+  assert.equal(ui.sessionBlocks.length, count + 1);
+  assert.equal(ui.sessionBlocks[0], first);
+  assert.equal(first.event.id, 11);
+  assert.equal(ui.newDataAvailable, false);
+  assert.equal(ui.sessionDetailLoading, false);
+
+  await ui.onNewData(["b"]);
+  assert.equal(ui.newDataAvailable, true);
+  assert.equal(ui.sessionBlocks.length, count + 1);
+});
+
+test("a page shows the last report while a new one is made", async () => {
+  const { ui, asked } = withServer((url) => (url.includes("fresh=1") ? { data: { n: 2 } } : { data: { n: 1 }, older: true }));
+  let shown;
+  let reloaded;
+  const done = new Promise((resolve) => (reloaded = resolve));
+  const load = async () => {
+    shown = (await ui.cachedApiJson("/api/insights", new URLSearchParams("range=30d"), async () => {
+      await load();
+      reloaded();
+    })).n;
+  };
+  await load();
+  assert.equal(shown, 1);
+  assert.equal(ui.reportsUpdating, 1);
+  await done;
+  await new Promise((resolve) => setTimeout(resolve));
+  assert.equal(shown, 2);
+  assert.equal(ui.reportsUpdating, 0);
+  assert.equal(asked.length, 2);
+});

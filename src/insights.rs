@@ -715,9 +715,11 @@ pub(crate) fn data_fingerprint(conn: &Connection) -> Result<String> {
             (SELECT COUNT(*) FROM model_usage),
             (SELECT COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens),0) FROM model_usage),
             (SELECT COALESCE(ROUND(SUM(estimated_cost_usd),6),0.0) FROM model_usage),
-            (SELECT COUNT(*) FROM projects),
-            (SELECT COALESCE(MAX(last_scanned_at),'') FROM sources)",
+            (SELECT COUNT(*) FROM projects)",
     );
+    if crate::adapters::table_exists(conn, "settings")? {
+        sql.push_str(", (SELECT value FROM settings WHERE key = 'data_revision')");
+    }
     for table in [
         "event_metadata",
         "session_intervention_metrics",
@@ -770,6 +772,7 @@ pub fn invalidate_cache(conn: &Connection) -> Result<()> {
          DELETE FROM insight_cache_entries;
          DELETE FROM insight_findings;",
     )?;
+    let _ = crate::adapters::data_changed(conn);
     Ok(())
 }
 

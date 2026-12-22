@@ -16,7 +16,7 @@ pub fn session_title<'a>(
     logged: Option<&str>,
     events: impl Iterator<Item = (&'a ParsedEvent, &'a str)> + Clone,
 ) -> String {
-    if let Some(title) = logged.filter(|t| !is_generated(t)).and_then(readable) {
+    if let Some(title) = settled_title(logged, events.clone()) {
         return title;
     }
     let messages = events.filter(|(e, _)| e.event_type == "message");
@@ -24,9 +24,6 @@ pub fn session_title<'a>(
         let mut texts = messages.clone().filter(move |(e, _)| e.role == role);
         texts.find_map(|(_, text)| readable(text))
     };
-    if let Some(title) = of("user") {
-        return title;
-    }
     // A command such as /review is all that some sessions start with.
     let mut user = messages.clone().filter(|(e, _)| e.role == "user");
     user.find_map(|(_, text)| command(text))
@@ -35,6 +32,19 @@ pub fn session_title<'a>(
 }
 
 /// "Codex rollout-2026-…" or "Session 3f2a…": a name that Palinex made up.
+/// A title that later messages cannot change.
+pub fn settled_title<'a>(
+    logged: Option<&str>,
+    events: impl Iterator<Item = (&'a ParsedEvent, &'a str)>,
+) -> Option<String> {
+    let logged = logged.filter(|t| !is_generated(t)).and_then(readable);
+    logged.or_else(|| {
+        events
+            .filter(|(e, _)| e.event_type == "message" && e.role == "user")
+            .find_map(|(_, text)| readable(text))
+    })
+}
+
 fn is_generated(title: &str) -> bool {
     let mut words = title.split_whitespace();
     let first = words.next().unwrap_or_default();

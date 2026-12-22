@@ -144,12 +144,13 @@ pub fn full_text(conn: &Connection, event_id: i64) -> Result<Option<String>> {
     }
 }
 
-fn stored_events(conn: &Connection, session: &str) -> Result<HashMap<i64, Stored>> {
+fn stored_events(conn: &Connection, session: &str, from: i64) -> Result<HashMap<i64, Stored>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT seq, id, role, event_type, tool_name, COALESCE(content, ''), body, {COLUMNS}
-         FROM events LEFT JOIN event_bodies ON event_id = id WHERE session_id = ?1"
+         FROM events LEFT JOIN event_bodies ON event_id = id
+         WHERE session_id = ?1 AND seq >= ?2"
     ))?;
-    let rows = stmt.query_map([session], |r| {
+    let rows = stmt.query_map(params![session, from], |r| {
         let stored = Stored {
             id: r.get(1)?,
             role: r.get(2)?,
@@ -164,14 +165,15 @@ fn stored_events(conn: &Connection, session: &str) -> Result<HashMap<i64, Stored
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Make the stored events of a session equal to `events`. Returns the id of
-/// each event and whether anything was written.
+/// Make the stored events of a session, from `from` on, equal to `events`.
+/// Returns the id of each event and whether anything was written.
 pub fn write_events(
     conn: &Connection,
     session: &str,
     events: &[NewEvent<'_>],
+    from: i64,
 ) -> Result<(Vec<i64>, bool)> {
-    let mut stored = stored_events(conn, session)?;
+    let mut stored = stored_events(conn, session, from)?;
     let mut kept: Vec<Option<Stored>> = Vec::with_capacity(events.len());
     for new in events {
         kept.push(match stored.remove(&new.event.seq) {
@@ -268,8 +270,14 @@ pub fn write_events(
     Ok((ids, wrote))
 }
 
-/// Make the stored tool calls of a session equal to its tool_use events.
-pub fn write_tool_calls(conn: &Connection, session: &str, events: &[ParsedEvent]) -> Result<()> {
+/// Make the stored tool calls of a session, from `from` on, equal to its
+/// tool_use events.
+pub fn write_tool_calls(
+    conn: &Connection,
+    session: &str,
+    events: &[ParsedEvent],
+    from: i64,
+) -> Result<()> {
     let failed: std::collections::HashSet<&str> = events
         .iter()
         .filter(|e| e.event_type == "tool_result" && e.is_error)
@@ -297,9 +305,9 @@ pub fn write_tool_calls(conn: &Connection, session: &str, events: &[ParsedEvent]
     {
         let mut stmt = conn.prepare_cached(
             "SELECT id, event_seq, tool_name, is_error, timestamp FROM tool_calls
-             WHERE session_id = ?1",
+             WHERE session_id = ?1 AND event_seq >= ?2",
         )?;
-        let mut rows = stmt.query([session])?;
+        let mut rows = stmt.query(params![session, from])?;
         while let Some(r) = rows.next()? {
             let (seq, name): (i64, String) = (r.get(1)?, r.get(2)?);
             let (is_error, time): (i64, Option<String>) = (r.get(3)?, r.get(4)?);
@@ -322,6 +330,18 @@ pub fn write_tool_calls(conn: &Connection, session: &str, events: &[ParsedEvent]
     calls.sort_unstable_by_key(|(seq, _)| *seq);
     for (seq, (tool, is_error, time)) in calls {
         insert.execute(params![session, seq, tool, is_error, time])?;
+    }
+    // A call before `from` can fail after it.
+    let mut fail_earlier = conn.prepare_cached(
+        "UPDATE tool_calls SET is_error = 1
+         WHERE session_id = ?1 AND is_error = 0 AND event_seq = (
+             SELECT MIN(seq) FROM events
+             WHERE session_id = ?1 AND event_type = 'tool_use' AND tool_call_id = ?2 AND seq < ?3)",
+    )?;
+    if from > i64::MIN {
+        for id in failed.difference(&seen) {
+            fail_earlier.execute(params![session, id, from])?;
+        }
     }
     Ok(())
 }

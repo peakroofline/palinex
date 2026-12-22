@@ -585,9 +585,50 @@ pub fn write_session_provenance(
     events: &[ParsedEvent],
     event_ids: &[i64],
 ) -> Result<()> {
+    write_provenance_from(conn, session_id, source_name, events, event_ids, i64::MIN)
+}
+
+/// The stored events before `from`. Only user messages have their text.
+fn events_before(conn: &Connection, session_id: &str, from: i64) -> Result<Vec<ParsedEvent>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, role, event_type, timestamp,
+                CASE WHEN role = 'user' AND event_type = 'message' THEN content END
+         FROM events WHERE session_id = ?1 AND seq < ?2 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![session_id, from], |r| {
+        let (role, kind): (String, String) = (r.get(1)?, r.get(2)?);
+        let text = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+        let mut event = ParsedEvent::new(r.get(0)?, &role, &kind, text);
+        event.timestamp = r.get(3)?;
+        Ok(event)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `events` are the events of the session from `from` on.
+pub fn write_provenance_from(
+    conn: &Connection,
+    session_id: &str,
+    source_name: &str,
+    events: &[ParsedEvent],
+    event_ids: &[i64],
+    from: i64,
+) -> Result<()> {
     if events.is_empty() || event_ids.len() != events.len() {
         return Ok(());
     }
+    // Whether a message is a repeat depends on all messages before it.
+    let mut all = Vec::new();
+    if from > i64::MIN {
+        all = events_before(conn, session_id, from)?;
+    }
+    let earlier = all.len();
+    let events = if earlier == 0 {
+        events
+    } else {
+        all.extend_from_slice(events);
+        &all
+    };
     let classifications = classify_parsed_events(source_name, events);
     let now = Utc::now().to_rfc3339();
     // A row that would stay the same is not written again.
@@ -623,7 +664,7 @@ pub fn write_session_provenance(
                     excluded.intent_version, excluded.error_source,
                     excluded.classification_version)",
     )?;
-    for (event_id, cls) in event_ids.iter().zip(classifications.iter()) {
+    for (event_id, cls) in event_ids.iter().zip(&classifications[earlier..]) {
         write.execute(params![
             event_id,
             session_id,

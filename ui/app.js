@@ -6,6 +6,8 @@ const LONG_EVENT_CHARS = 2400;
 // is cleared on Rescan, Discover and on every non-GET mutation.
 const UI_API_CACHE_LIMIT = 32;
 const uiApiCache = new Map();
+// New reports that replace an older one on the screen. Each is used once.
+const readyReports = new Map();
 
 function clearUiApiCache() {
   uiApiCache.clear();
@@ -72,6 +74,10 @@ function uiApiCacheUrl(endpoint, params) {
 }
 
 async function fetchJson(url, options) {
+  return (await fetchOk(url, options)).json();
+}
+
+async function fetchOk(url, options) {
   const method = options && options.method ? String(options.method).toUpperCase() : "GET";
   if (method !== "GET") clearUiApiCache();
   const res = await fetch(url, options);
@@ -83,7 +89,7 @@ async function fetchJson(url, options) {
     } catch {}
     throw new Error(message);
   }
-  return res.json();
+  return res;
 }
 
 function escapeHtml(value) {
@@ -591,6 +597,7 @@ function palinexApp() {
   let arenaPollTimer = null;
   let abPollTimer = null;
   let backgroundScanTimer = null;
+  let isClosed = false;
   let handoffCopiedTimer = null;
   let toastTimer = null;
   let trendCompareReq = 0;
@@ -641,6 +648,8 @@ function palinexApp() {
     projectAbandonedLoading: false,
     projectAbandonedError: "",
     projectSessions: [],
+    projectSessionsFor: null,
+    projectAbandonedFor: null,
     projectSessionsLoading: false,
     projectSessionsError: "",
     projectHandoff: null,
@@ -1140,6 +1149,8 @@ function palinexApp() {
     envCompileContextMode: "blind_repo_tree",
 
     scanning: false,
+    newDataAvailable: false,
+    reportsUpdating: 0,
     scanNotice: "",
     scanNoticeIsError: false,
 
@@ -1155,12 +1166,14 @@ function palinexApp() {
       nowTimer = setInterval(() => {
         this.nowTick = Date.now();
       }, 30000);
+      this.watchChanges();
       await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings(), this.loadPriceSettings()]);
       await this.applyRoute();
       await this.loadDoctorCount();
     },
 
     destroy() {
+      isClosed = true;
       if (hashHandler) window.removeEventListener("hashchange", hashHandler);
       if (nowTimer) clearInterval(nowTimer);
       if (charts.observer) charts.observer.disconnect();
@@ -1579,13 +1592,14 @@ function palinexApp() {
     },
 
     // For the menu and Home. It does not touch what the Doctor page shows.
+    // A new report takes much memory. So only the Doctor page makes one, and
+    // Home when there is none yet.
     async loadDoctorCount() {
       if (this.view === "doctor" || !this.projects.length) return;
       try {
-        const [recs, report] = await Promise.all([
-          fetchJson("/api/remediation?limit=100"),
-          fetchJson("/api/diagnostics"),
-        ]);
+        const last = async (url) =>
+          (await fetchJson(url + (url.includes("?") ? "&" : "?") + "last=1")) ?? (this.view === "home" ? fetchJson(url) : null);
+        const [recs, report] = await Promise.all([last("/api/remediation?limit=100"), last("/api/diagnostics")]);
         this.setDoctorCount(this.doctorItems(recs?.recommendations || [], report?.diagnostics || []));
       } catch {
         this.doctorCount = 0;
@@ -2249,16 +2263,47 @@ function palinexApp() {
         const next = await fetchJson("/api/status");
         const wasScanning = this.backgroundScanning();
         this.status = next;
-        if (wasScanning && !this.backgroundScanning()) {
-          clearUiApiCache();
-          await this.loadProjects();
-          await this.refreshCurrentViewData();
-          this.setToast("Background indexing finished. Data refreshed.");
-        }
+        // After the first scan the screen is empty, so nothing can jump.
+        if (wasScanning && !this.backgroundScanning() && !this.projects.length) await this.showNewData();
         this.syncBackgroundScanPolling();
       } catch {
         // Keep polling silently; transient status errors should not interrupt work.
       }
+    },
+
+    // Each answer comes when an agent wrote something, or after 25 seconds.
+    async watchChanges() {
+      let known = null;
+      while (!isClosed) {
+        if (document.hidden) {
+          await new Promise((resolve) => document.addEventListener("visibilitychange", resolve, { once: true }));
+          continue;
+        }
+        try {
+          const next = await fetchJson("/api/changes" + (known === null ? "" : "?after=" + known));
+          if (known !== null && next.changed) await this.onNewData(next.sessions);
+          known = next.number;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+        }
+      }
+    },
+
+    // The open session gets its new messages. Anything else waits for a
+    // click, so that the screen does not change while the user reads it.
+    // `sessions` is null when any session can have changed.
+    async onNewData(sessions) {
+      clearUiApiCache();
+      const open = this.selectedSessionId;
+      if (open && (!sessions || sessions.includes(open))) await this.updateOpenSession();
+      if (!sessions || sessions.some((id) => id !== open)) this.newDataAvailable = true;
+    },
+
+    async showNewData() {
+      this.newDataAvailable = false;
+      clearUiApiCache();
+      await Promise.all([this.loadStatus(), this.loadProjects()]);
+      await this.refreshCurrentViewData();
     },
 
     async refreshCurrentViewData() {
@@ -2680,8 +2725,9 @@ function palinexApp() {
     },
 
     async loadSessionDetail(id) {
-      const token = ++detailReq;
       this.selectedSessionId = id;
+      if (this.selectedSession?.session?.id === id && !this.sessionDetailError) return this.updateOpenSession();
+      const token = ++detailReq;
       this.sessionDetailLoading = true;
       this.sessionDetailError = "";
       this.selectedSession = null;
@@ -2721,6 +2767,27 @@ function palinexApp() {
       this.resetSessionBlocks();
     },
 
+    // Add new messages at the end, and keep what the user opened.
+    async updateOpenSession() {
+      const shown = this.selectedSession;
+      if (!shown || this.sessionDetailLoading) return;
+      const token = detailReq;
+      const count = (shown.events || []).length;
+      const limit = Math.min(1000, Math.max(this.sessionEventLimit, count + (this.sessionEventsHasMore ? 0 : this.sessionEventLimit)));
+      const url = `/api/sessions/${encodeURIComponent(shown.session.id)}?limit=${limit}&offset=${this.sessionEventOffset}`;
+      const data = await fetchJson(url).catch(() => null);
+      if (!data || token !== detailReq) return;
+      const stream = this.$refs.eventStream;
+      const atEnd = stream && stream.scrollHeight - stream.scrollTop - stream.clientHeight < 80;
+      this.selectedSession = data;
+      this.sessionEventTotal = Number(data.event_total ?? 0);
+      this.sessionEventsHasMore = Boolean(data.has_more_events);
+      this.updateSessionBlocks();
+      await this.$nextTick(() => {
+        if (atEnd) stream.scrollTop = stream.scrollHeight;
+      });
+    },
+
     async loadSessionEventPage(offset, scrollMode = "top") {
       const id = this.selectedSessionId;
       if (!id) return;
@@ -2753,7 +2820,7 @@ function palinexApp() {
 
     nextTranscriptPage() {
       if (!this.sessionEventsHasMore) return;
-      const offset = this.sessionEventOffset + this.sessionEventLimit;
+      const offset = this.sessionEventOffset + (this.selectedSession?.events || []).length;
       this.loadSessionEventPage(offset, "top");
     },
 
@@ -3751,7 +3818,8 @@ function palinexApp() {
       if (!projectId) return;
       this.projectAbandonedLoading = true;
       this.projectAbandonedError = "";
-      this.projectAbandoned = [];
+      if (this.projectAbandonedFor !== projectId) this.projectAbandoned = [];
+      this.projectAbandonedFor = projectId;
       try {
         const rows = await fetchJson("/api/abandoned-work?project_id=" + encodeURIComponent(projectId));
         if (Number(this.selectedProjectId) !== projectId) return;
@@ -3770,7 +3838,8 @@ function palinexApp() {
       if (!projectId) return;
       this.projectSessionsLoading = true;
       this.projectSessionsError = "";
-      this.projectSessions = [];
+      if (this.projectSessionsFor !== projectId) this.projectSessions = [];
+      this.projectSessionsFor = projectId;
       try {
         const rows = await fetchJson("/api/sessions?project_id=" + encodeURIComponent(projectId) + "&limit=50");
         if (Number(this.selectedProjectId) !== projectId) return;
@@ -4334,7 +4403,7 @@ function palinexApp() {
       try {
         const params = new URLSearchParams({ limit: "100" });
         if (projectId) params.set("project_id", String(projectId));
-        const data = await fetchJson("/api/remediation?" + params.toString());
+        const data = await this.cachedApiJson("/api/remediation", params, () => this.loadDoctor());
         const rows = Array.isArray(data?.recommendations) ? data.recommendations : [];
         this.homeRemediation = rows.filter((r) => r && r.state !== "dismissed");
       } catch {
@@ -4433,9 +4502,8 @@ function palinexApp() {
       this.diagnosticsProjectId = pid;
       const params = new URLSearchParams();
       if (pid) params.set("project_id", pid);
-      const q = params.toString();
       try {
-        this.diagnosticsReport = await fetchJson("/api/diagnostics" + (q ? "?" + q : ""));
+        this.diagnosticsReport = await this.cachedApiJson("/api/diagnostics", params, () => this.loadDoctor());
       } catch (err) {
         this.diagnosticsReport = null;
         this.diagnosticsError = "Could not load diagnostics: " + err.message;
@@ -5808,6 +5876,7 @@ function palinexApp() {
     async rescan() {
       if (this.scanning || this.isDemoMode()) return;
       this.scanning = true;
+      this.newDataAvailable = false;
       this.dismissToast();
       clearUiApiCache();
       try {
@@ -5869,7 +5938,7 @@ function palinexApp() {
       this.trendsLoading = true;
       this.trendsError = "";
       try {
-        const facts = await this.cachedApiJson("/api/trends/facts", new URLSearchParams());
+        const facts = await this.cachedApiJson("/api/trends/facts", null, () => this.loadTrends());
         if (this.view !== "activity" || this.activityTab !== "trends") return;
         PalinexTrends.show({ facts, range: this.dateRangeResolved(), root, slot });
         this.trendsShown = true;
@@ -5892,7 +5961,8 @@ function palinexApp() {
       try {
         this.harnessAttribution = await this.cachedApiJson(
           "/api/analytics/harness-attribution",
-          params
+          params,
+          () => this.loadHarnessAttribution()
         );
       } catch (err) {
         this.harnessAttribution = null;
@@ -5917,7 +5987,7 @@ function palinexApp() {
       params.set("breakdown", this.evolutionBreakdown);
       params.set("granularity", "auto");
       try {
-        const data = await this.cachedApiJson("/api/evolution", params);
+        const data = await this.cachedApiJson("/api/evolution", params, () => this.loadEvolution());
         if (token !== evolutionReq) return;
         this.evolution = data;
         this.hiddenEvolutionSeries = {};
@@ -6261,7 +6331,7 @@ function palinexApp() {
       if (this.insightProjectId) params.set("project_id", String(this.insightProjectId));
       if (this.insightSource) params.set("source", this.insightSource);
       try {
-        const data = await this.cachedApiJson("/api/insights", params);
+        const data = await this.cachedApiJson("/api/insights", params, () => this.loadInsights());
         if (token !== insightsReq) return;
         this.insights = Array.isArray(data) ? data : [];
         this.expandedInsights = {};
@@ -6585,7 +6655,7 @@ function palinexApp() {
       if (this.opportunityProjectId) params.set("project_id", String(this.opportunityProjectId));
       if (this.opportunitySource) params.set("source", this.opportunitySource);
       try {
-        const data = await this.cachedApiJson("/api/opportunities", params);
+        const data = await this.cachedApiJson("/api/opportunities", params, () => this.loadOpportunities());
         if (token !== opportunitiesReq) return;
         this.opportunities = data;
         const sections = data.sections || [];
@@ -8631,7 +8701,7 @@ function palinexApp() {
       this.workloadError = "";
       try {
         const params = this.workloadDateRangeParams();
-        this.workload = await this.cachedApiJson("/api/workload/fingerprint", params);
+        this.workload = await this.cachedApiJson("/api/workload/fingerprint", params, () => this.loadWorkloadFingerprint());
       } catch (err) {
         this.workload = null;
         this.workloadError = "Could not load workload fingerprint: " + err.message;
@@ -8645,7 +8715,7 @@ function palinexApp() {
       this.activityError = "";
       try {
         const params = this.workloadDateRangeParams();
-        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity", params);
+        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity", params, () => this.loadActivityMetrics());
       } catch (err) {
         this.activityMetrics = null;
         this.activityError = "Could not load activity metrics: " + err.message;
@@ -9169,17 +9239,45 @@ function palinexApp() {
     // Cached GET for heavy analytics endpoints. Reuses the in-memory response
     // while (endpoint + query params + lastIndexedAt) is unchanged; cleared by
     // Rescan, Discover and write mutations via fetchJson/clearUiApiCache.
-    async cachedApiJson(endpoint, params) {
+    // The server can answer with an older report. `reload` runs when the new
+    // one is ready and the user is still at the same place.
+    async cachedApiJson(endpoint, params, reload) {
       const url = uiApiCacheUrl(endpoint, params);
+      if (readyReports.has(url)) {
+        const data = readyReports.get(url);
+        readyReports.delete(url);
+        return data;
+      }
       const key = url + "|" + (this.lastIndexedAt() || "");
       if (uiApiCache.has(key)) return uiApiCache.get(key);
-      const data = await fetchJson(url);
+      const res = await fetchOk(url);
+      const data = await res.json();
+      if (reload && res.headers.get("x-palinex-older")) {
+        this.updateReport(url, reload);
+        return data;
+      }
       if (uiApiCache.size >= UI_API_CACHE_LIMIT) {
         uiApiCache.delete(uiApiCache.keys().next().value);
       }
       // Numbers still change while indexing runs, so keep nothing from it.
       if (!this.backgroundScanning() && !this.scanning) uiApiCache.set(key, data);
       return data;
+    },
+
+    async updateReport(url, reload) {
+      const place = location.hash;
+      this.reportsUpdating++;
+      try {
+        const data = await fetchJson(url + (url.includes("?") ? "&" : "?") + "fresh=1");
+        if (location.hash !== place) return;
+        readyReports.set(url, data);
+        await reload();
+      } catch {
+        // The older report stays on the screen.
+      } finally {
+        readyReports.delete(url);
+        this.reportsUpdating--;
+      }
     },
 
     async setSourceEnabled(src, enabled) {

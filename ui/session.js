@@ -430,14 +430,14 @@ const PalinexSession = (() => {
     };
     const add = (call) => {
       const at = call.call || call.result;
-      call.key = "c" + at.id;
+      call.key = "c" + at.seq;
       call.children = [];
       call.time = at.timestamp;
       call.failed = Boolean(call.call?.is_error || call.result?.is_error);
       call.took = duration(ms(call.result) - ms(call.call));
       tools().calls.push(call);
       calls.push(call);
-      group.key ||= "t" + at.id;
+      group.key ||= "t" + at.seq;
     };
     for (const ev of events) {
       if (ev.event_type === "tool_use") {
@@ -454,12 +454,12 @@ const PalinexSession = (() => {
       }
       group = null;
       if (ev.event_type !== "message") {
-        blocks.push({ key: "e" + ev.id, type: "note", label: ev.event_type === "thinking" ? "Thinking" : ev.event_type, event: ev, text: ev.content || "" });
+        blocks.push({ key: "e" + ev.seq, type: "note", label: ev.event_type === "thinking" ? "Thinking" : ev.event_type, event: ev, text: ev.content || "" });
         continue;
       }
       const { context, text } = ev.role === "assistant" ? { context: "", text: ev.content || "" } : splitContext(ev.content);
-      if (context) blocks.push({ key: "x" + ev.id, type: "note", label: "Context added by the agent", event: ev, text: context });
-      if (text || !context) blocks.push({ key: "e" + ev.id, type: "message", event: ev, text, whole: hasWholeRequest(ev.content) });
+      if (context) blocks.push({ key: "x" + ev.seq, type: "note", label: "Context added by the agent", event: ev, text: context });
+      if (text || !context) blocks.push({ key: "e" + ev.seq, type: "message", event: ev, text, whole: hasWholeRequest(ev.content) });
     }
     endBatch();
     // A tool call does not start the later sessions of a thread.
@@ -486,6 +486,28 @@ const palinexSessionView = {
     this.fullTexts = {};
     this.loadingTexts = {};
     this.sessionBlocks = PalinexSession.buildBlocks(this.selectedSession);
+    this.loadCallNames();
+  },
+
+  // A session that grows. Blocks that are the same stay the same objects, so
+  // the page keeps them, with a selection in their text. A small log is stored
+  // again in full, which gives its events new ids.
+  updateSessionBlocks() {
+    const text = (block) => JSON.stringify(block, (key, value) => (key === "id" ? undefined : value));
+    const events = (block) => [block.event, ...(block.calls || []).flatMap((c) => [c.call, c.result])];
+    const before = new Map(this.sessionBlocks.map((b) => [b.key, b]));
+    this.sessionBlocks = PalinexSession.buildBlocks(this.selectedSession).map((block) => {
+      const old = before.get(block.key);
+      if (!old) return block;
+      const now = events(block);
+      events(old).forEach((ev, i) => {
+        const id = now[i]?.id;
+        if (!ev || !id || ev.id === id) return;
+        if (ev.id in this.fullTexts) this.fullTexts[id] = this.fullTexts[ev.id];
+        ev.id = id;
+      });
+      return text(old) === text(block) ? old : block;
+    });
     this.loadCallNames();
   },
 

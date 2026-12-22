@@ -17,6 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::redaction::{RedactionPolicy, Redactor};
@@ -338,7 +339,8 @@ struct EventRow {
     role: String,
     event_type: String,
     model: Option<String>,
-    content: String,
+    /// Shared with the tool uses, because all texts together are large.
+    content: Rc<str>,
     tool_name: Option<String>,
     is_error: bool,
 }
@@ -357,7 +359,7 @@ struct ToolUseInfo {
     seq: i64,
     timestamp: Option<String>,
     tool_name: String,
-    content: String,
+    content: Rc<str>,
     file_display: Option<String>,
     file_key: Option<String>,
     command: Option<String>,
@@ -366,7 +368,7 @@ struct ToolUseInfo {
     is_shell: bool,
     is_error: bool,
     result_event_id: Option<i64>,
-    result_content: Option<String>,
+    result_content: Option<Rc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2164,13 +2166,14 @@ fn load_scoped_events(
     conn: &Connection,
     scope_pid: Option<i64>,
     has_identity: bool,
+    event_types: &str,
 ) -> Result<BTreeMap<String, Vec<EventRow>>> {
     let scope = optional_scope_clause("s", has_identity);
     let sql = format!(
         "SELECT e.id, e.session_id, e.seq, e.timestamp, e.role, e.event_type, e.model,
                 COALESCE(e.content,''), e.tool_name, COALESCE(e.is_error,0)
          FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE {scope} AND e.event_type IN ('tool_use','tool_result','message')
+         WHERE {scope} AND e.event_type IN ({event_types})
          ORDER BY e.session_id ASC, e.seq ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -4265,7 +4268,8 @@ pub fn compute_config_diagnostics(
     }
 
     // Load scoped events and tool calls once for the remaining categories.
-    let events_by_session = load_scoped_events(conn, scope_pid, has_identity)?;
+    let events_by_session =
+        load_scoped_events(conn, scope_pid, has_identity, "'tool_use','tool_result'")?;
     let tc_errors = load_scoped_tc_errors(conn, scope_pid, has_identity)?;
     let tool_uses = build_tool_uses(&events_by_session, "", &tc_errors);
     let mut redactor = LocalRedactor::new("");
@@ -4685,7 +4689,12 @@ pub fn list_abandoned_work(
         }
     }
 
-    let events_by_session = load_scoped_events(conn, scope_pid, has_identity)?;
+    let events_by_session = load_scoped_events(
+        conn,
+        scope_pid,
+        has_identity,
+        "'tool_use','tool_result','message'",
+    )?;
     let tc_errors = load_scoped_tc_errors(conn, scope_pid, has_identity)?;
     let event_meta = load_scoped_event_meta(conn, scope_pid, has_identity)?;
     let interruptions_by_session = load_scoped_interruptions(conn, scope_pid, has_identity)?;
@@ -5057,15 +5066,16 @@ async fn api_project_handoff(
 
 async fn api_diagnostics(
     State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
     Query(query): Query<DiagnosticsQuery>,
 ) -> impl IntoResponse {
     let project_id = query.project_id;
-    match crate::server::run_concurrent_rw(state.db.clone(), move |conn| {
-        crate::server::diagnostics_report(conn, project_id)
+    match crate::reports::respond(&state, &uri, "", move |conn, maker, key| {
+        maker.report(conn, key, || compute_config_diagnostics(conn, project_id))
     })
     .await
     {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(response) => response,
         Err(e) => api_error_response(anyhow_status(&e), e),
     }
 }

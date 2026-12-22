@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -25,6 +26,26 @@ pub fn sync(conn: &mut Connection, home: &Path) -> Result<()> {
     // Threads from earlier scans still count when T3 Code cannot be read.
     apply_threads(conn)?;
     saved
+}
+
+/// When the engine last read T3 Code, and how many sessions there were.
+#[derive(Default)]
+pub struct LastRead(Option<(Instant, i64)>);
+
+/// Add the threads again after a live change, which writes sessions from their
+/// logs. The database of T3 Code is large, so it is read for a new session and
+/// otherwise not more than once in 30 seconds.
+pub fn sync_live(conn: &mut Connection, home: &Path, last: &mut LastRead) -> Result<()> {
+    const PAUSE: Duration = Duration::from_secs(30);
+    let sessions = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+    if last
+        .0
+        .is_some_and(|(at, known)| known == sessions && at.elapsed() < PAUSE)
+    {
+        return apply_threads(conn);
+    }
+    last.0 = Some((Instant::now(), sessions));
+    sync(conn, home)
 }
 
 fn text(value: &Value) -> Option<&str> {

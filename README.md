@@ -51,7 +51,7 @@ Start Palinex:
 
 On Windows, use `.\target\release\palinex.exe`.
 
-Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. Later scans read only the changes.
+Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. After that, Palinex reads new messages while your agents write them. If another program uses port 8472, Palinex uses one from 8473 to 8480.
 
 ## The dashboard
 
@@ -67,7 +67,7 @@ Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`
 ```bash
 palinex                      # scan, then open the dashboard
 palinex --demo               # open the dashboard with synthetic data
-palinex --no-scan            # open the dashboard without a scan
+palinex --no-scan            # open the dashboard without the full scan at the start
 palinex scan                 # scan, then stop
 palinex status               # show what Palinex knows about this project
 palinex resume               # print a handoff for this project

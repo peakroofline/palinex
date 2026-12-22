@@ -260,7 +260,9 @@
             <span class="scan-dot" aria-hidden="true"></span>
             <span>Indexing in background…</span>
           </span>
-          <span class="indexed-time" x-show="status && !scanning && !backgroundScanning()" x-text="lastIndexedLabel()"></span>
+          <span class="scan-status" x-show="reportsUpdating > 0 && !scanning && !backgroundScanning()" x-cloak role="status">Updating this report…</span>
+          <span class="indexed-time" x-show="status && !scanning && !backgroundScanning() && !reportsUpdating" x-text="lastIndexedLabel()"></span>
+          <button class="btn btn-secondary btn-sm" type="button" x-show="newDataAvailable && !scanning" x-cloak @click="showNewData()">New data · Refresh</button>
           <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode() || arenaIsRunning()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : arenaIsRunning() ? 'Wait until the test is done' : null" aria-label="Rescan local data">
             <svg class="icon"><use href="#i-refresh"></use></svg>
             <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
@@ -928,7 +930,7 @@
                     <div class="section-header">
                       <h2 class="section-title">Work you did not finish</h2>
                     </div>
-                    <div class="state state-sm" x-show="projectAbandonedLoading">Loading unresolved work…</div>
+                    <div class="state state-sm" x-show="projectAbandonedLoading && !projectAbandoned.length">Loading unresolved work…</div>
                     <div class="state state-error state-sm" role="alert" x-text="projectAbandonedError" x-show="projectAbandonedError"></div>
                     <div class="state state-sm" x-show="!projectAbandonedLoading && !projectAbandonedError && (projectAbandoned || []).length === 0">No abandoned work detected for this project.</div>
                     <div class="intel-list" x-show="(projectAbandoned || []).length > 0">
@@ -1039,7 +1041,7 @@
               <h2 class="section-title">Project sessions</h2>
               <button class="btn btn-secondary btn-sm" type="button" @click="openProjectSessions(selectedProjectId)">Open in Sessions workspace</button>
             </div>
-            <div class="state" x-show="projectSessionsLoading">Loading sessions…</div>
+            <div class="state" x-show="projectSessionsLoading && !projectSessions.length">Loading sessions…</div>
             <div class="state state-error" role="alert" x-show="projectSessionsError">
               <span x-text="projectSessionsError"></span>
               <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectSessions(selectedProjectId)">Retry</button>
