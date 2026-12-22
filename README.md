@@ -105,6 +105,8 @@ The agent gets two tools. `palinex_context` gives project context at the start o
 
 Palinex opens agent databases read-only. It keeps its own database in your app data folder, never in a project. Gemini CLI is retired, but Palinex still reads its old logs.
 
+[T3 Code](https://github.com/pingdotgg/t3code) runs some of these agents. Palinex reads its threads, and shows the sessions of one thread together with the title and branch from T3 Code. The tokens still come from the log of each agent.
+
 ## How cost is counted
 
 Each agent records the tokens of each request: new input, cached input, cache writes and output. Palinex prices each request with the [LiteLLM](https://github.com/BerriAI/litellm) price list. If the agent recorded a cost, Palinex uses that cost.

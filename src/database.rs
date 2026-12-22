@@ -24,6 +24,7 @@ const REMOVED_PROJECTS_MIGRATION: &str = include_str!("../migrations/016_removed
 const USAGE_CACHE_MIGRATION: &str = include_str!("../migrations/017_usage_cache.sql");
 const TRENDS_MIGRATION: &str = include_str!("../migrations/018_trends.sql");
 const FULL_INDEX_MIGRATION: &str = include_str!("../migrations/019_full_index.sql");
+const APP_THREADS_MIGRATION: &str = include_str!("../migrations/020_app_threads.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -152,7 +153,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )
     .context("failed to create schema_migrations table")?;
 
-    let migrations: [(&str, &str); 19] = [
+    let migrations: [(&str, &str); 20] = [
         ("001_initial", INITIAL_MIGRATION),
         ("002_analytics", ANALYTICS_MIGRATION),
         ("003_analytics_indexes", ANALYTICS_INDEX_MIGRATION),
@@ -172,6 +173,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         ("017_usage_cache", USAGE_CACHE_MIGRATION),
         ("018_trends", TRENDS_MIGRATION),
         ("019_full_index", FULL_INDEX_MIGRATION),
+        ("020_app_threads", APP_THREADS_MIGRATION),
     ];
     for (version, sql) in migrations {
         let applied: Option<i64> = conn
@@ -364,7 +366,7 @@ mod tests {
             let applied: i64 = conn
                 .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(applied, 19);
+            assert_eq!(applied, 20);
             assert!(crate::adapters::table_exists(&conn, "trend_sessions").unwrap());
             assert!(crate::adapters::table_exists(&conn, "trend_repos").unwrap());
             assert!(crate::adapters::table_exists(&conn, "project_memory").unwrap());

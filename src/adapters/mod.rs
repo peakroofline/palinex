@@ -15,6 +15,7 @@ pub mod mistral_vibe;
 pub mod opencode;
 pub mod pi;
 pub mod store;
+pub mod t3_code;
 mod text;
 mod title;
 
@@ -36,7 +37,7 @@ use crate::provenance;
 
 pub use text::{content_text, message_text};
 
-pub const PARSER_VERSION: i64 = 9;
+pub const PARSER_VERSION: i64 = 10;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
 
 /// Parser version recorded in `file_index` for a given source. All sources
@@ -45,6 +46,7 @@ pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
 /// read ISO dates and ignore monotonic timing values.
 /// 8: usage is read the way T3 Code reads it.
 /// 9: full text, thinking, and links to parent sessions, git and tool results.
+/// 10: the request of the user comes before the text that T3 Code adds.
 pub fn source_parser_version(_source_name: &str) -> i64 {
     PARSER_VERSION
 }
@@ -276,6 +278,15 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     // older rules even when no source file changed.
     let _ = crate::pricing::refresh_stale_pricing(conn);
     crate::discovery::recompute_project_identities(conn)?;
+    // T3 Code only adds to sessions, so a problem there does not stop a scan.
+    if let Some(home) = crate::discovery::home_dir() {
+        if let Err(e) = t3_code::sync(conn, &home) {
+            let _ = conn.execute(
+                "INSERT INTO scan_issues (source_name, message, created_at) VALUES ('t3_code', ?1, ?2)",
+                params![format!("Threads: {e}"), Utc::now().to_rfc3339()],
+            );
+        }
+    }
     Ok(summary)
 }
 
@@ -316,7 +327,7 @@ fn session_git(
     let known = conn
         .query_row(
             "SELECT git_branch, git_commit, git_source FROM sessions
-             WHERE id = ?1 AND git_source IS NOT NULL",
+             WHERE id = ?1 AND git_source IN ('logged', 'observed')",
             params![session.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -353,6 +364,7 @@ pub fn persist_parsed_session(
         if let Cow::Owned(clean) = text::without_binary(&ev.content) {
             ev.content = clean;
         }
+        t3_code::mark_context(ev);
     }
     let explicit_cwd = session
         .cwd
@@ -412,7 +424,7 @@ pub fn persist_parsed_session(
             ev.role == "assistant" && (ev.event_type == "message" || ev.event_type == "tool_use");
         if ev.role == "user" && ev.event_type == "message" {
             user_turns += 1;
-            if looks_like_user_correction(&ev.content) {
+            if looks_like_user_correction(t3_code::typed_text(&ev.content)) {
                 correction_signals += 1;
             }
         }
