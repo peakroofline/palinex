@@ -9,7 +9,7 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
-    fingerprint_changed, mark_file_indexed, mark_fingerprint_indexed,
+    content_text, fingerprint_changed, mark_file_indexed, mark_fingerprint_indexed,
     open_external_sqlite_readonly, persist_parsed_session, sql_i64, sql_text, sqlite_fingerprint,
     table_columns, table_exists, ParsedEvent, ParsedSession, ScanSummary,
 };
@@ -76,6 +76,8 @@ fn index_hermes_sqlite(
     }
     let ext = open_external_sqlite_readonly(path)?;
     let mut metas: BTreeMap<String, ParsedSession> = BTreeMap::new();
+    // Hermes counts tokens for the whole session, not for each reply.
+    let mut totals: BTreeMap<String, [i64; 4]> = BTreeMap::new();
 
     for table in ["sessions", "session", "chats", "conversations"] {
         if !table_exists(&ext, table)? {
@@ -102,6 +104,17 @@ fn index_hermes_sqlite(
             ));
             s.ended_at =
                 normalize_timestamp(sql_text(row, &["updated_at", "updatedAt", "ended_at"]));
+            s.parent = sql_text(row, &["parent_session_id"])
+                .map(|parent| (format!("hermes:{parent}"), "subagent"));
+            totals.insert(
+                id.clone(),
+                [
+                    sql_i64(row, &["input_tokens"]),
+                    sql_i64(row, &["output_tokens"]),
+                    sql_i64(row, &["cache_read_tokens"]),
+                    sql_i64(row, &["cache_write_tokens"]),
+                ],
+            );
             metas.insert(id, s);
         }
         break;
@@ -169,14 +182,18 @@ fn index_hermes_sqlite(
             };
 
             let seq = seq_by_session.entry(sid.clone()).or_insert(0);
+            let thinking = sql_text(row, &["reasoning", "reasoning_content"])
+                .filter(|t| role == "assistant" && !t.trim().is_empty());
+            let calls = sql_text(row, &["tool_calls"])
+                .and_then(|calls| serde_json::from_str::<Vec<Value>>(&calls).ok())
+                .unwrap_or_default();
+            // A reply that only thinks or calls tools has no text.
+            let blank = content_raw.trim().is_empty()
+                && event_type == "message"
+                && (thinking.is_some() || !calls.is_empty());
             *seq += 1;
 
-            let mut ev = ParsedEvent::new(
-                *seq,
-                role,
-                event_type,
-                content_raw.chars().take(16_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(*seq, role, event_type, content_raw);
             ev.timestamp = normalize_timestamp(sql_text(
                 row,
                 &["timestamp", "created_at", "time", "createdAt"],
@@ -200,19 +217,55 @@ fn index_hermes_sqlite(
             ev.output_tokens =
                 sql_i64(row, &["output_tokens", "outputTokens", "completion_tokens"]);
             ev.cache_read_tokens = sql_i64(row, &["cache_read_tokens", "cached_tokens"]);
+            if blank {
+                ev.event_type = "usage".to_string();
+            }
 
             let entry = metas.entry(sid.clone()).or_insert_with(|| {
                 let mut s = ParsedSession::new(format!("hermes:{sid}"), "hermes");
                 s.file_path = Some(key.clone());
                 s
             });
-            entry.events.push(ev);
+            let mut extra = Vec::new();
+            if let Some(text) = thinking {
+                extra.push(ParsedEvent::new(0, "assistant", "thinking", text));
+            }
+            extra.extend(calls.iter().map(|call| tool_call(0, call)));
+            for e in &mut extra {
+                e.timestamp = ev.timestamp.clone();
+                e.model = ev.model.clone();
+            }
+            let calls = extra.split_off(usize::from(
+                extra.first().is_some_and(|e| e.event_type == "thinking"),
+            ));
+            let own = (!blank || ev.has_tokens()).then_some(ev);
+            *seq -= 1;
+            for mut e in extra.into_iter().chain(own).chain(calls) {
+                *seq += 1;
+                e.seq = *seq;
+                entry.events.push(e);
+            }
         }
     }
 
-    for (_, mut s) in metas {
+    for (id, mut s) in metas {
         if s.events.is_empty() {
             continue;
+        }
+        let total = totals.get(&id).copied().unwrap_or_default();
+        if total != [0; 4] && !s.events.iter().any(ParsedEvent::has_tokens) {
+            let last = s.events.last();
+            let mut usage = ParsedEvent::new(0, "assistant", "usage", "");
+            usage.timestamp = last.and_then(|e| e.timestamp.clone());
+            usage.seq = last.map_or(0, |e| e.seq) + 1;
+            usage.model = s.primary_model.clone();
+            [
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+            ] = total;
+            s.events.push(usage);
         }
         if s.title.is_none() {
             s.title = s
@@ -318,7 +371,7 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                 }
             }
         };
-        let content = extract_content(msg.get("content").or_else(|| val.get("content")));
+        let content = content_text(msg.get("content").unwrap_or(&val["content"]));
         if role == "user" && title.is_none() && !content.trim().is_empty() {
             title = Some(
                 content
@@ -356,6 +409,18 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
 
+        let thinking = msg["reasoning"]
+            .as_str()
+            .or(msg["reasoning_content"].as_str())
+            .filter(|t| role == "assistant" && !t.trim().is_empty());
+        if let Some(text) = thinking {
+            seq += 1;
+            let mut ev = ParsedEvent::new(seq, "assistant", "thinking", text);
+            ev.timestamp = normalize_timestamp(val["timestamp"].as_str().map(str::to_string));
+            ev.model = model.clone();
+            events.push(ev);
+        }
+
         seq += 1;
         let mut ev = ParsedEvent::new(
             seq,
@@ -365,7 +430,7 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
             } else {
                 "message"
             },
-            content.chars().take(16_000).collect::<String>(),
+            content,
         );
         ev.timestamp = normalize_timestamp(
             val.get("timestamp")
@@ -405,38 +470,10 @@ fn index_hermes_jsonl(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
 
         if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in calls {
-                let name = tc
-                    .get("name")
-                    .or_else(|| tc.get("function").and_then(|f| f.get("name")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
-                    .to_string();
-                let args = tc
-                    .get("arguments")
-                    .or_else(|| tc.get("args"))
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
-                        other => serde_json::to_string(other).unwrap_or_default(),
-                    })
-                    .unwrap_or_default();
-                let call_id = tc
-                    .get("id")
-                    .or_else(|| tc.get("call_id"))
-                    .or_else(|| tc.get("callId"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
                 seq += 1;
-                let mut tev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "tool_use",
-                    args.chars().take(4_000).collect::<String>(),
-                );
+                let mut tev = tool_call(seq, tc);
                 tev.timestamp = ev_ts.clone();
                 tev.model = ev_model.clone();
-                tev.tool_name = Some(name);
-                tev.tool_call_id = call_id;
                 events.push(tev);
             }
         }
@@ -477,28 +514,21 @@ fn normalize_timestamp(raw: Option<String>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn extract_content(v: Option<&Value>) -> String {
-    let Some(v) = v else {
-        return String::new();
-    };
-    if let Some(s) = v.as_str() {
-        return s.to_string();
-    }
-    if let Some(arr) = v.as_array() {
-        let mut parts = Vec::new();
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                parts.push(s.to_string());
-            } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                parts.push(t.to_string());
-            }
-        }
-        return parts.join("\n");
-    }
-    if let Some(t) = v.get("text").and_then(|v| v.as_str()) {
-        return t.to_string();
-    }
-    String::new()
+fn tool_call(seq: i64, call: &Value) -> ParsedEvent {
+    let function = &call["function"];
+    let args = [&call["arguments"], &call["args"], &function["arguments"]]
+        .into_iter()
+        .find(|v| !v.is_null())
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+        .unwrap_or_default();
+    let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", args);
+    let name = call["name"].as_str().or(function["name"].as_str());
+    ev.tool_name = Some(name.unwrap_or("tool").to_string());
+    ev.tool_call_id = ["id", "call_id", "callId"]
+        .iter()
+        .find_map(|key| call[*key].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_string);
+    ev
 }
 
 #[cfg(test)]

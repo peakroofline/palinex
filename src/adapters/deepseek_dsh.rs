@@ -1,16 +1,17 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
-    file_needs_indexing, fingerprint_changed, mark_file_indexed, mark_fingerprint_indexed,
-    mark_fingerprint_status, open_external_sqlite_readonly, persist_parsed_session,
-    sqlite_fingerprint, table_columns, table_exists, ParsedEvent, ParsedSession, ScanSummary,
+    content_text, file_needs_indexing, fingerprint_changed, mark_file_indexed,
+    mark_fingerprint_indexed, mark_fingerprint_status, open_external_sqlite_readonly,
+    persist_parsed_session, sqlite_fingerprint, table_columns, table_exists, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
 pub fn index_dsh_dir(conn: &mut Connection, root: &Path, summary: &mut ScanSummary) -> Result<()> {
@@ -70,7 +71,7 @@ fn index_dsh_path(conn: &mut Connection, path: &Path, summary: &mut ScanSummary)
     }
     let key = path.to_string_lossy().to_string();
     match index_dsh_jsonl_file(conn, path, summary) {
-        Ok(0) if size > 0 => {
+        Ok(false) if size > 0 => {
             let message = format!(
                 "unsupported dsh record format: {} produced 0 events",
                 path.display()
@@ -193,8 +194,6 @@ fn index_dsh_sqlite(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
             )
             .unwrap_or_else(|| "default".to_string());
             let seq = seq_by_session.entry(sid.clone()).or_insert(0);
-            *seq += 1;
-            let ev_seq = *seq;
             let role_raw = get_text(row, &col_names, &["role", "type", "kind"]).unwrap_or_default();
             let content_raw = get_text(
                 row,
@@ -203,6 +202,15 @@ fn index_dsh_sqlite(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
             )
             .unwrap_or_default();
             let (role, text) = normalize_role_content(&role_raw, &content_raw);
+            let thinking = serde_json::from_str::<Value>(&content_raw)
+                .map(|v| thinking_text(&v))
+                .unwrap_or_default();
+            if !thinking.is_empty() {
+                *seq += 1;
+            }
+            let thinking_seq = *seq;
+            *seq += 1;
+            let ev_seq = *seq;
             let mut ev = ParsedEvent::new(
                 ev_seq,
                 &role,
@@ -211,7 +219,7 @@ fn index_dsh_sqlite(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                 } else {
                     "message"
                 },
-                text.chars().take(16_000).collect::<String>(),
+                text,
             );
             ev.timestamp = get_text(
                 row,
@@ -254,6 +262,12 @@ fn index_dsh_sqlite(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                 s.file_path = Some(key.clone());
                 s
             });
+            if !thinking.is_empty() {
+                let mut tev = ParsedEvent::new(thinking_seq, "assistant", "thinking", thinking);
+                tev.timestamp = ev.timestamp.clone();
+                tev.model = ev.model.clone();
+                entry.events.push(tev);
+            }
             entry.events.push(ev);
             any = true;
         }
@@ -292,15 +306,34 @@ struct DshToolCall {
     call_id: Option<String>,
 }
 
+/// Returns whether the format is known. A session without messages is.
 fn index_dsh_jsonl_file(
     conn: &mut Connection,
     path: &Path,
     summary: &mut ScanSummary,
-) -> Result<usize> {
+) -> Result<bool> {
     let values = read_dsh_values(path)?;
     if values.is_empty() {
-        return Ok(0);
+        return Ok(false);
     }
+    let header = values.iter().find(|v| v["type"] == "session");
+    let header_id = header
+        .and_then(|h| h["id"].as_str())
+        .filter(|id| !id.trim().is_empty());
+    let parent = header
+        .and_then(|h| h["parentSession"].as_str())
+        .filter(|id| !id.trim().is_empty());
+    let kind = match header {
+        Some(h) if h["origin"] == "subagent" => "subagent",
+        _ => "fork",
+    };
+    // A fork starts with a copy of its parent. The parent already counts the
+    // tokens of that part.
+    let copied = values
+        .iter()
+        .position(|v| v["type"] == "session/end-seed" && v["data"]["inherited"] == true)
+        .filter(|_| parent.is_some())
+        .unwrap_or(0);
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -313,15 +346,26 @@ fn index_dsh_jsonl_file(
     let mut primary_model: Option<String> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
     let mut seq = 0i64;
+    // A call is in the reply and in a record of its own.
+    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut seen_results: HashSet<String> = HashSet::new();
 
-    for val in &values {
+    for (index, val) in values.iter().enumerate() {
+        let record = val["type"].as_str().unwrap_or("");
+        // Pieces of a reply while it streams, and replies that failed and were
+        // asked for again. The complete reply has a record of its own.
+        if record.ends_with("-chunks") || matches!(record, "assistant/chunk" | "assistant/attempt")
+        {
+            continue;
+        }
         let nodes = collect_dsh_nodes(val);
         if nodes.is_empty() {
             continue;
         }
 
-        if let Some(sid) = find_dsh_session_id(&nodes) {
-            session_id = sid;
+        match header_id {
+            Some(id) => session_id = id.to_string(),
+            None => session_id = find_dsh_session_id(&nodes).unwrap_or(session_id),
         }
         if cwd.is_none() {
             cwd = find_dsh_string(
@@ -358,10 +402,45 @@ fn index_dsh_jsonl_file(
         }
 
         let content = find_dsh_content(&nodes);
-        let (in_tok, out_tok, cache_r, cache_w) = find_dsh_usage(&nodes);
+        let usage = if index < copied {
+            (0, 0, 0, 0)
+        } else {
+            find_dsh_usage(&nodes)
+        };
         let mut tool_calls = collect_dsh_tool_calls(&nodes);
 
-        let Some((role, event_type)) = classify_dsh_record(&nodes, !tool_calls.is_empty()) else {
+        // Calls that a script made from inside another tool.
+        if record.starts_with("tool/code-dispatch") {
+            let data = &val["data"];
+            let start = record.ends_with("-start");
+            let mut ev = if start {
+                let args = value_to_text(&data["arguments"]);
+                ParsedEvent::new(seq + 1, "assistant", "tool_use", args)
+            } else {
+                let output = content_text(&data["content"]);
+                ParsedEvent::new(seq + 1, "tool", "tool_result", output)
+            };
+            let id = data["subCallId"].as_str().map(str::to_string);
+            if start {
+                ev.tool_name = Some(data["name"].as_str().unwrap_or("tool").to_string());
+                ev.tool_call_id = id;
+            } else {
+                ev.tool_result_for = id;
+                ev.is_error = data["isError"] == true;
+            }
+            ev.timestamp = record_ts;
+            seq += 1;
+            events.push(ev);
+            continue;
+        }
+
+        let classified = match record {
+            // The message inside has the role of a user.
+            "tool/result" => Some(("tool".to_string(), "tool_result".to_string())),
+            "compaction/summary" => Some(("assistant".to_string(), "usage".to_string())),
+            _ => classify_dsh_record(&nodes, !tool_calls.is_empty()),
+        };
+        let Some((role, event_type)) = classified else {
             continue;
         };
 
@@ -389,13 +468,11 @@ fn index_dsh_jsonl_file(
                 });
             }
             for tc in tool_calls {
+                if !is_new(&mut seen_calls, &tc.call_id) {
+                    continue;
+                }
                 seq += 1;
-                let mut tev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "tool_use",
-                    tc.args.chars().take(4_000).collect::<String>(),
-                );
+                let mut tev = ParsedEvent::new(seq, "assistant", "tool_use", tc.args);
                 tev.timestamp = record_ts.clone();
                 tev.model = model.clone();
                 tev.tool_name = Some(tc.name);
@@ -409,58 +486,109 @@ fn index_dsh_jsonl_file(
         let ev_err = find_dsh_is_error(&nodes);
         let result_call_id = find_dsh_call_id(&nodes, event_type == "tool_result");
 
-        if !content.trim().is_empty() || tool_calls.is_empty() {
+        let thinking = nodes
+            .iter()
+            .flat_map(|node| [&node["content"], &node["parts"]])
+            .map(thinking_text)
+            .find(|text| !text.is_empty());
+        let has_thinking = thinking.is_some();
+        if let Some(text) = thinking {
             seq += 1;
-            let mut ev = ParsedEvent::new(
-                seq,
-                &role,
-                &event_type,
-                content.chars().take(16_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(seq, "assistant", "thinking", text);
             ev.timestamp = ev_ts.clone();
             ev.model = model.clone();
-            ev.input_tokens = in_tok;
-            ev.output_tokens = out_tok;
-            ev.cache_read_tokens = cache_r;
-            ev.cache_write_tokens = cache_w;
+            events.push(ev);
+        }
+
+        if event_type == "tool_result" && !is_new(&mut seen_results, &result_call_id) {
+            // A shorter copy, written when DSH makes the prompt smaller.
+            if val["surfaceOp"].is_object() {
+                continue;
+            }
+        }
+        let first = events.len();
+        if !content.trim().is_empty() || (tool_calls.is_empty() && !has_thinking) {
+            seq += 1;
+            let mut ev = ParsedEvent::new(seq, &role, &event_type, content);
+            ev.timestamp = ev_ts.clone();
+            ev.model = model.clone();
             ev.is_error = ev_err;
             if event_type == "tool_result" {
-                ev.tool_result_for = result_call_id.clone();
+                if ev.content.is_empty() {
+                    ev.content = content_text(&val["data"]["error"]["message"]);
+                }
+                ev.tool_result_for = result_call_id;
             }
             events.push(ev);
         }
 
         for tc in tool_calls {
+            if !is_new(&mut seen_calls, &tc.call_id) {
+                continue;
+            }
             seq += 1;
-            let mut tev = ParsedEvent::new(
-                seq,
-                "assistant",
-                "tool_use",
-                tc.args.chars().take(4_000).collect::<String>(),
-            );
+            let mut tev = ParsedEvent::new(seq, "assistant", "tool_use", tc.args);
             tev.timestamp = ev_ts.clone();
             tev.model = model.clone();
             tev.tool_name = Some(tc.name);
             tev.tool_call_id = tc.call_id;
             events.push(tev);
         }
+
+        if usage != (0, 0, 0, 0) {
+            if events.len() == first {
+                seq += 1;
+                let mut ev = ParsedEvent::new(seq, "assistant", "usage", "");
+                ev.timestamp = ev_ts;
+                ev.model = model;
+                events.push(ev);
+            }
+            let ev = &mut events[first];
+            (
+                ev.input_tokens,
+                ev.output_tokens,
+                ev.cache_read_tokens,
+                ev.cache_write_tokens,
+            ) = usage;
+        }
     }
 
     if events.is_empty() {
-        return Ok(0);
+        return Ok(header.is_some());
     }
-    let event_count = events.len();
 
     let mut session = ParsedSession::new(format!("dsh:{session_id}"), "deepseek_dsh");
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title;
     session.cwd = cwd;
+    session.parent = parent.map(|id| (format!("dsh:{id}"), kind));
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;
     session.events = events;
     persist_parsed_session(conn, session, summary)?;
-    Ok(event_count)
+    Ok(true)
+}
+
+/// Remembers a call id. A call without one is always new.
+fn is_new(seen: &mut HashSet<String>, id: &Option<String>) -> bool {
+    id.as_ref().is_none_or(|id| seen.insert(id.clone()))
+}
+
+fn is_thinking(block: &Value) -> bool {
+    matches!(block["type"].as_str(), Some("thinking" | "reasoning"))
+        || block["thinking"].is_string()
+}
+
+/// The thinking in a list of content blocks.
+fn thinking_text(content: &Value) -> String {
+    let blocks = content.as_array().into_iter().flatten();
+    blocks
+        .filter(|block| is_thinking(block))
+        .filter_map(|block| block["thinking"].as_str().or(block["text"].as_str()))
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn collect_dsh_nodes(val: &Value) -> Vec<&Value> {
@@ -1022,12 +1150,12 @@ fn classify_dsh_record(nodes: &[&Value], has_tool_calls: bool) -> Option<(String
             || t.contains("model_response")
             || t.contains("model_message")
             || t.contains("ai_message")
-            || matches!(
-                t.as_str(),
-                "completion" | "response" | "reasoning" | "thinking"
-            )
+            || matches!(t.as_str(), "completion" | "response")
         {
             return Some(("assistant".to_string(), "message".to_string()));
+        }
+        if matches!(t.as_str(), "reasoning" | "thinking") {
+            return Some(("assistant".to_string(), "thinking".to_string()));
         }
         if t.contains("system") || t == "developer" {
             return Some(("system".to_string(), "message".to_string()));
@@ -1111,11 +1239,11 @@ fn extract_content(content: Option<&Value>) -> String {
                 if !s.is_empty() {
                     parts.push(s.to_string());
                 }
+            } else if is_thinking(item) {
+                continue;
+            } else if item["type"] == "image" {
+                parts.push(content_text(item));
             } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                if !t.is_empty() {
-                    parts.push(t.to_string());
-                }
-            } else if let Some(t) = item.get("thinking").and_then(|v| v.as_str()) {
                 if !t.is_empty() {
                     parts.push(t.to_string());
                 }

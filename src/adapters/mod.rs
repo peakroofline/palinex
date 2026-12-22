@@ -7,42 +7,45 @@ pub mod codex_usage;
 pub mod copilot_cli;
 pub mod cursor;
 pub mod deepseek_dsh;
+#[cfg(test)]
+mod full_index_tests;
 pub mod gemini;
 pub mod hermes;
 pub mod mistral_vibe;
 pub mod opencode;
 pub mod pi;
+mod store;
+mod text;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::config::AppConfig;
 use crate::discovery::{
-    discover_sources, normalize_project_root, upsert_project_for_cwd, upsert_sources,
+    discover_sources, normalize_project_root, read_git_head, upsert_project_for_cwd, upsert_sources,
 };
 use crate::pricing;
 use crate::provenance;
 
-pub const PARSER_VERSION: i64 = 5;
+pub use text::{content_text, message_text};
+
+pub const PARSER_VERSION: i64 = 9;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
 
 /// Parser version recorded in `file_index` for a given source. All sources
-/// currently share [`PARSER_VERSION`]; source-specific overrides can be added
-/// here later without breaking existing callers.
-pub fn source_parser_version(source_name: &str) -> i64 {
-    match source_name {
-        // 7: a response copied into a resumed session is counted once; Cursor
-        // bubbles read ISO dates and ignore monotonic timing values.
-        "claude_code" | "cursor" => 7,
-        // 8: usage is read the way T3 Code reads it.
-        "codex_cli" | "opencode" | "antigravity" | "gemini_cli" => 8,
-        _ => PARSER_VERSION,
-    }
+/// share [`PARSER_VERSION`]; add a source here when only its reader changes.
+/// 7: a response copied into a resumed session is counted once; Cursor bubbles
+/// read ISO dates and ignore monotonic timing values.
+/// 8: usage is read the way T3 Code reads it.
+/// 9: full text, thinking, and links to parent sessions, git and tool results.
+pub fn source_parser_version(_source_name: &str) -> i64 {
+    PARSER_VERSION
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -86,8 +89,11 @@ pub struct ParsedEvent {
     pub seq: i64,
     pub timestamp: Option<String>,
     pub role: String,
+    /// `message`, `thinking`, `tool_use`, `tool_result`, or `usage` for tokens
+    /// that belong to no text.
     pub event_type: String,
     pub model: Option<String>,
+    /// The full text. Saving a session cuts the preview from it.
     pub content: String,
     pub tool_name: Option<String>,
     /// Source-provided (or structural same-object) identifier for a tool call.
@@ -151,6 +157,13 @@ pub struct ParsedSession {
     pub primary_model: Option<String>,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// The session that started this one, and how: `subagent` or `fork`.
+    pub parent: Option<(String, &'static str)>,
+    pub git_branch: Option<String>,
+    pub git_commit: Option<String>,
+    /// Why there is no project, when the reader knows more than that the log
+    /// has no folder.
+    pub project_missing_reason: Option<&'static str>,
     pub events: Vec<ParsedEvent>,
 }
 
@@ -165,6 +178,10 @@ impl ParsedSession {
             primary_model: None,
             started_at: None,
             ended_at: None,
+            parent: None,
+            git_branch: None,
+            git_commit: None,
+            project_missing_reason: None,
             events: Vec::new(),
         }
     }
@@ -261,13 +278,105 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     Ok(summary)
 }
 
+/// Numeric Unix times become ISO dates, like all other stored times.
+fn iso_time(raw: String) -> String {
+    let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+    if digits < 9 || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return raw;
+    }
+    let Ok(number) = raw.parse::<f64>() else {
+        return raw;
+    };
+    let seconds = if number >= 1e12 {
+        number / 1000.0
+    } else {
+        number
+    };
+    match chrono::DateTime::from_timestamp(seconds as i64, 0) {
+        Some(time) => time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        None => raw,
+    }
+}
+
+/// Branch and commit of a session, and where they come from. The log wins.
+/// Without it, Palinex reads the repository, but only while the session is
+/// live, because an old session may have used another branch.
+fn session_git(
+    conn: &Connection,
+    session: &ParsedSession,
+    cwd: Option<&str>,
+    ended_at: Option<&str>,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    const LIVE_MINUTES: i64 = 10;
+    let (branch, commit) = (session.git_branch.clone(), session.git_commit.clone());
+    if branch.is_some() || commit.is_some() {
+        return Ok((branch, commit, Some("logged".to_string())));
+    }
+    let known = conn
+        .query_row(
+            "SELECT git_branch, git_commit, git_source FROM sessions
+             WHERE id = ?1 AND git_source IS NOT NULL",
+            params![session.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let live = ended_at
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| (Utc::now() - t.to_utc()).num_minutes().abs() < LIVE_MINUTES);
+    let head = cwd
+        .filter(|_| live)
+        .and_then(|cwd| read_git_head(Path::new(cwd)));
+    Ok(match head {
+        Some((branch, commit)) => (branch, commit, Some("observed".to_string())),
+        None => (None, None, None),
+    })
+}
+
+/// Save a session. Events that did not change since the last scan are left
+/// alone and keep their ids.
 pub fn persist_parsed_session(
     conn: &mut Connection,
-    session: ParsedSession,
+    mut session: ParsedSession,
     summary: &mut ScanSummary,
 ) -> Result<()> {
     if session.events.is_empty() {
         return Ok(());
+    }
+    session.started_at = session.started_at.map(iso_time);
+    session.ended_at = session.ended_at.map(iso_time);
+    for ev in &mut session.events {
+        ev.timestamp = ev.timestamp.take().map(iso_time);
+        if let Cow::Owned(clean) = text::without_binary(&ev.content) {
+            ev.content = clean;
+        }
+    }
+    let explicit_cwd = session
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    // Cut arguments are not valid JSON, so this needs the full text.
+    let inferred_cwd = match explicit_cwd {
+        Some(_) => None,
+        None => infer_cwd_from_events(&session.events),
+    };
+    // From here on `content` is the preview. `bodies` has the full text where
+    // the preview is shorter.
+    let mut full_lens = Vec::with_capacity(session.events.len());
+    let mut bodies: Vec<Option<String>> = Vec::with_capacity(session.events.len());
+    for ev in &mut session.events {
+        full_lens.push(ev.content.chars().count() as i64);
+        let preview = text::preview(&ev.event_type, &ev.content);
+        bodies.push(if preview.len() == ev.content.len() {
+            None
+        } else {
+            let preview = preview.into_owned();
+            Some(std::mem::replace(&mut ev.content, preview))
+        });
     }
 
     let mut user_turns = 0i64;
@@ -390,18 +499,9 @@ pub fn persist_parsed_session(
         }
     }
 
-    let explicit_cwd = session
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
     let (resolved_cwd, project_provenance, project_confidence) = if let Some(cwd) = explicit_cwd {
-        (
-            Some(cwd.to_string()),
-            Some("explicit_cwd".to_string()),
-            1.0f64,
-        )
-    } else if let Some((inferred, confidence)) = infer_cwd_from_events(&session.events) {
+        (Some(cwd), Some("explicit_cwd".to_string()), 1.0f64)
+    } else if let Some((inferred, confidence)) = inferred_cwd {
         (
             Some(inferred),
             Some("inferred_tool_paths".to_string()),
@@ -419,6 +519,13 @@ pub fn persist_parsed_session(
         Some(c) => upsert_project_for_cwd(conn, c)?,
         None => None,
     };
+    let missing_reason = match project_id {
+        Some(_) => None,
+        None => Some(session.project_missing_reason.unwrap_or("no_folder_in_log")),
+    };
+    let (git_branch, git_commit, git_source) =
+        session_git(conn, &session, resolved_cwd.as_deref(), ended_at.as_deref())?;
+    let (parent_id, parent_kind) = session.parent.clone().unzip();
 
     let title = session
         .title
@@ -430,33 +537,20 @@ pub fn persist_parsed_session(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Map explicit/structural tool-call identifiers to their tool_use event so
-    // failed tool results can update the matching tool_calls row. Results with
-    // no matching identifier are left unattributed.
-    let mut tool_call_seq_by_id: HashMap<String, i64> = HashMap::new();
-    for ev in &session.events {
-        if ev.event_type == "tool_use" && ev.tool_name.is_some() {
-            if let Some(ref id) = ev.tool_call_id {
-                if !id.trim().is_empty() {
-                    tool_call_seq_by_id.entry(id.clone()).or_insert(ev.seq);
-                }
-            }
-        }
-    }
-
     let tx = conn.transaction()?;
-    tx.execute(
-        "DELETE FROM events WHERE session_id = ?1",
-        params![session.id],
-    )?;
-    tx.execute(
-        "DELETE FROM tool_calls WHERE session_id = ?1",
-        params![session.id],
-    )?;
-    tx.execute(
-        "DELETE FROM model_usage WHERE session_id = ?1",
-        params![session.id],
-    )?;
+    let known_usage: Option<(String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT primary_model, started_at, ended_at FROM sessions WHERE id = ?1",
+            params![session.id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get(1)?,
+                    r.get(2)?,
+                ))
+            },
+        )
+        .optional()?;
 
     tx.execute(
         "INSERT INTO sessions (
@@ -464,13 +558,15 @@ pub fn persist_parsed_session(
             started_at, ended_at, message_count, user_turns, assistant_turns,
             tool_call_count, input_tokens, output_tokens, cache_read_tokens,
             cache_write_tokens, estimated_cost_usd, correction_signals, error_signals,
-            project_provenance, project_confidence
+            project_provenance, project_confidence, project_missing_reason,
+            parent_session_id, parent_kind, git_branch, git_commit, git_source
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16,
             ?17, ?18, ?19, ?20,
-            ?21, ?22
+            ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27, ?28
          )
          ON CONFLICT(id) DO UPDATE SET
             source_name = excluded.source_name,
@@ -493,7 +589,13 @@ pub fn persist_parsed_session(
             correction_signals = excluded.correction_signals,
             error_signals = excluded.error_signals,
             project_provenance = excluded.project_provenance,
-            project_confidence = excluded.project_confidence",
+            project_confidence = excluded.project_confidence,
+            project_missing_reason = excluded.project_missing_reason,
+            parent_session_id = excluded.parent_session_id,
+            parent_kind = excluded.parent_kind,
+            git_branch = excluded.git_branch,
+            git_commit = excluded.git_commit,
+            git_source = excluded.git_source",
         params![
             session.id,
             session.source_name,
@@ -520,97 +622,63 @@ pub fn persist_parsed_session(
             correction_signals,
             error_signals,
             project_provenance,
-            project_confidence
+            project_confidence,
+            missing_reason,
+            parent_id,
+            parent_kind,
+            git_branch,
+            git_commit,
+            git_source
         ],
     )?;
 
-    let mut event_ids: Vec<i64> = Vec::with_capacity(session.events.len());
-    for (idx, ev) in session.events.iter().enumerate() {
-        let bounded_content = truncate_event_content(&ev.content);
-        let event_model = normalized_event_models.get(idx).and_then(|m| m.clone());
-        tx.execute(
-            "INSERT INTO events (
-                session_id, seq, timestamp, role, event_type, model, content,
-                tool_name, is_error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                cache_write_1h_tokens, rate_model, speed, reported_cost_usd, cost_usd
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-            params![
-                session.id,
-                ev.seq,
-                ev.timestamp,
-                ev.role,
-                ev.event_type,
-                event_model,
-                bounded_content,
-                ev.tool_name,
-                if ev.is_error { 1 } else { 0 },
-                ev.input_tokens,
-                ev.output_tokens,
-                ev.cache_read_tokens,
-                ev.cache_write_tokens,
-                ev.cache_write_1h_tokens,
-                ev.rate_model,
-                ev.speed,
-                ev.reported_cost_usd,
-                event_costs[idx]
-            ],
-        )?;
-        event_ids.push(tx.last_insert_rowid());
-        if ev.event_type == "tool_use" {
-            if let Some(ref tool) = ev.tool_name {
-                tx.execute(
-                    "INSERT INTO tool_calls (session_id, event_seq, tool_name, is_error, timestamp)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        session.id,
-                        ev.seq,
-                        tool,
-                        if ev.is_error { 1 } else { 0 },
-                        ev.timestamp
-                    ],
-                )?;
-            }
-        }
-    }
+    let new_events: Vec<store::NewEvent<'_>> = session
+        .events
+        .iter()
+        .enumerate()
+        .map(|(idx, event)| store::NewEvent {
+            event,
+            body: bodies[idx].as_deref(),
+            full_len: full_lens[idx],
+            model: normalized_event_models[idx].as_deref(),
+            cost: event_costs[idx],
+        })
+        .collect();
+    let (event_ids, wrote) = store::write_events(&tx, &session.id, &new_events)?;
+    store::write_tool_calls(&tx, &session.id, &session.events)?;
 
-    for ev in &session.events {
-        if ev.event_type == "tool_result" && ev.is_error {
-            if let Some(ref id) = ev.tool_result_for {
-                if let Some(call_seq) = tool_call_seq_by_id.get(id) {
-                    tx.execute(
-                        "UPDATE tool_calls SET is_error = 1
-                         WHERE session_id = ?1 AND event_seq = ?2",
-                        params![session.id, call_seq],
-                    )?;
-                }
-            }
-        }
-    }
-
-    for ((model, day), (in_t, out_t, cr, cw, turns, cw_1h, cost, priced)) in usage_by_model_day {
+    // The days and models of usage also depend on these session values.
+    if wrote || known_usage != Some((model_value, started_at, ended_at)) {
         tx.execute(
-            "INSERT INTO model_usage (
-                session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
-                cache_write_tokens, turns, estimated_cost_usd, pricing_source,
-                pricing_version, pricing_status, pricing_coverage, cache_write_1h_tokens
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                session.id,
-                model,
-                day,
-                in_t,
-                out_t,
-                cr,
-                cw,
-                turns,
-                cost,
-                pricing::USAGE_PRICING_SOURCE,
-                pricing::usage_pricing_version(),
-                pricing::usage_status(priced),
-                if priced { 1.0 } else { 0.0 },
-                cw_1h
-            ],
+            "DELETE FROM model_usage WHERE session_id = ?1",
+            params![session.id],
         )?;
+        for ((model, day), (in_t, out_t, cr, cw, turns, cw_1h, cost, priced)) in usage_by_model_day
+        {
+            tx.execute(
+                "INSERT INTO model_usage (
+                    session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, turns, estimated_cost_usd, pricing_source,
+                    pricing_version, pricing_status, pricing_coverage, cache_write_1h_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    session.id,
+                    model,
+                    day,
+                    in_t,
+                    out_t,
+                    cr,
+                    cw,
+                    turns,
+                    cost,
+                    pricing::USAGE_PRICING_SOURCE,
+                    pricing::usage_pricing_version(),
+                    pricing::usage_status(priced),
+                    if priced { 1.0 } else { 0.0 },
+                    cw_1h
+                ],
+            )?;
+        }
     }
 
     provenance::write_session_provenance(
@@ -728,6 +796,11 @@ pub fn mark_fingerprint_status(
         ],
     )?;
     Ok(())
+}
+
+/// Key in `file_index` for one session inside a database that holds many.
+pub fn session_key(database: &str, id: &str) -> String {
+    format!("{database}#{id}")
 }
 
 /// Fingerprint a SQLite database including its WAL sidecar so live writes are noticed.
@@ -899,11 +972,17 @@ fn collect_tool_paths(value: &serde_json::Value, out: &mut Vec<String>) {
                     "root",
                     "project_root",
                     "projectroot",
+                    "absolutepath",
+                    "directorypath",
+                    "searchpath",
+                    "searchdirectory",
                 ]
                 .contains(&lower.as_str())
                 {
                     if let Some(s) = val.as_str() {
-                        out.push(s.to_string());
+                        // Antigravity writes each argument as JSON in a string.
+                        let quoted = s.starts_with('"').then(|| serde_json::from_str(s).ok());
+                        out.push(quoted.flatten().unwrap_or_else(|| s.to_string()));
                     }
                 }
                 collect_tool_paths(val, out);
@@ -1101,7 +1180,9 @@ pub fn recompute_project_attributions(conn: &mut Connection) -> Result<Attributi
             summary.changed += 1;
             conn.execute(
                 "UPDATE sessions
-                 SET project_id = ?1, project_provenance = ?2, project_confidence = ?3, cwd = ?4
+                 SET project_id = ?1, project_provenance = ?2, project_confidence = ?3, cwd = ?4,
+                     project_missing_reason = CASE WHEN ?1 IS NULL
+                         THEN COALESCE(project_missing_reason, 'no_folder_in_log') END
                  WHERE id = ?5",
                 params![project_id, provenance, confidence, new_cwd, id],
             )?;
@@ -1167,6 +1248,8 @@ pub mod test_support {
              ALTER TABLE events ADD COLUMN cost_usd REAL;",
         )
         .expect("apply session attribution and pricing columns");
+        conn.execute_batch(include_str!("../../migrations/019_full_index.sql"))
+            .expect("apply full index schema");
         conn
     }
 

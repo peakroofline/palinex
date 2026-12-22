@@ -332,9 +332,9 @@ Sensitive fixture preview (redacted; blocked by default):
 
 - Task segmentation and deterministic category labels are heuristics; semantic pass
   enriches categories/claims but task boundaries are not independently validated.
-- `events` lacks `tool_call_id`, so tool result pairing is FIFO within a task range.
-- Tool outputs/messages are already truncated by adapters; evidence cannot recover
-  lost content.
+- Tool result pairing is FIFO within a task range. It does not use `events.tool_call_id` yet.
+- Evidence uses the preview in `events.content`. It does not read the full text in
+  `event_bodies` yet.
 - Cross-task relationships are bounded candidate links (degree ≤ 3), not merged tasks;
   transitive clusters can still exist as candidate graph components.
 - Semantic findings marked `inferred`/`model` require human review; confidence is a

@@ -19,15 +19,16 @@ pub fn evidence_fingerprint(conn: &Connection, project_id: i64, scope: &str) -> 
     let sql = format!(
         "SELECT COUNT(*), COALESCE(MAX(s.ended_at),''),
                 COALESCE(SUM((SELECT COUNT(*) FROM events e WHERE e.session_id = s.id)),0),
-                COALESCE(MAX((SELECT MAX(e.id) FROM events e WHERE e.session_id = s.id)),0)
+                COALESCE(MAX((SELECT MAX(e.id) FROM events e WHERE e.session_id = s.id)),0),
+                COALESCE(SUM(s.input_tokens + s.output_tokens),0)
          FROM sessions s WHERE {scope}"
     );
-    let (sessions, ended, events, max_event): (i64, String, i64, i64) =
-        conn.query_row(&sql, params![project_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    let (sessions, ended, events, max_event, tokens): (i64, String, i64, i64, i64) = conn
+        .query_row(&sql, params![project_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
     Ok(format!(
-        "{}/{RULES}|{sessions}|{ended}|{events}|{max_event}",
+        "{}/{RULES}|{sessions}|{ended}|{events}|{max_event}|{tokens}",
         env!("CARGO_PKG_VERSION")
     ))
 }

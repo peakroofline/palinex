@@ -7,8 +7,8 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
-    file_needs_indexing, mark_file_indexed, normalize_model_name, persist_parsed_session,
-    ParsedEvent, ParsedSession, ScanSummary,
+    content_text, file_needs_indexing, mark_file_indexed, message_text, normalize_model_name,
+    persist_parsed_session, ParsedEvent, ParsedSession, ScanSummary,
 };
 
 pub fn index_claude_dir(
@@ -78,6 +78,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     let mut parent_session_id: Option<String> = None;
     let mut title: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut git_branch: Option<String> = None;
     let mut started_at: Option<String> = None;
     let mut ended_at: Option<String> = None;
     let mut primary_model: Option<String> = None;
@@ -115,6 +116,14 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                 if !c.trim().is_empty() {
                     cwd = Some(c.trim().to_string());
                 }
+            }
+        }
+
+        // Every record has the branch of that moment. The last one is where
+        // the work ended. `HEAD` means that no branch was checked out.
+        if let Some(branch) = val["gitBranch"].as_str() {
+            if !branch.is_empty() && branch != "HEAD" {
+                git_branch = Some(branch.to_string());
             }
         }
 
@@ -235,7 +244,12 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
         }
 
-        let (text_content, tool_uses, tool_results) = extract_claude_content(msg.get("content"));
+        let ClaudeContent {
+            text: text_content,
+            thinking,
+            tools: tool_uses,
+            results: tool_results,
+        } = extract_claude_content(&msg["content"]);
         let has_tool_uses = !tool_uses.is_empty();
         let has_tool_results = !tool_results.is_empty();
 
@@ -247,14 +261,20 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         }
 
         if rec_type == "assistant" {
-            if !text_content.trim().is_empty() || (!has_tool_uses && !has_tool_results) {
+            let has_thinking = thinking.is_some();
+            if let Some(thinking) = thinking {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "message",
-                    text_content.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking);
+                ev.timestamp = ts.clone();
+                ev.model = model.clone();
+                events.push(ev);
+                event_usage_slot.push(Some(usage_slot));
+            }
+            if !text_content.trim().is_empty()
+                || (!has_tool_uses && !has_tool_results && !has_thinking)
+            {
+                seq += 1;
+                let mut ev = ParsedEvent::new(seq, "assistant", "message", text_content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 events.push(ev);
@@ -262,12 +282,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
             for tool in tool_uses {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "tool_use",
-                    tool.args.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", tool.args);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_name = Some(tool.name);
@@ -277,12 +292,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
             for result in tool_results {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "tool_result",
-                    result.content.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "tool_result", result.content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_result_for = result.tool_use_id;
@@ -293,12 +303,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         } else {
             for result in tool_results {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "user",
-                    "tool_result",
-                    result.content.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "user", "tool_result", result.content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_result_for = result.tool_use_id;
@@ -308,12 +313,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
             if !text_content.trim().is_empty() || (!has_tool_results && !has_tool_uses) {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "user",
-                    "message",
-                    text_content.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "user", "message", text_content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 events.push(ev);
@@ -321,12 +321,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
             for tool in tool_uses {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "tool_use",
-                    tool.args.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", tool.args);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_name = Some(tool.name);
@@ -419,6 +414,10 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;
+    session.git_branch = git_branch;
+    if is_subagent {
+        session.parent = parent_session_id.map(|sid| (format!("claude:{sid}"), "subagent"));
+    }
     session.events = events;
 
     persist_parsed_session(conn, session, summary)
@@ -463,82 +462,60 @@ struct ClaudeToolResult {
     content: String,
 }
 
-fn extract_claude_content(
-    content: Option<&Value>,
-) -> (String, Vec<ClaudeToolUse>, Vec<ClaudeToolResult>) {
-    let mut text_parts = Vec::new();
-    let mut tools = Vec::new();
-    let mut results = Vec::new();
+#[derive(Default)]
+struct ClaudeContent {
+    text: String,
+    /// Present, but empty, when Claude Code did not save the thinking text.
+    thinking: Option<String>,
+    tools: Vec<ClaudeToolUse>,
+    results: Vec<ClaudeToolResult>,
+}
 
-    let Some(c) = content else {
-        return (String::new(), tools, results);
+fn extract_claude_content(content: &Value) -> ClaudeContent {
+    let Value::Array(blocks) = content else {
+        return ClaudeContent {
+            text: content.as_str().unwrap_or_default().to_string(),
+            ..Default::default()
+        };
     };
-
-    if let Some(s) = c.as_str() {
-        return (s.to_string(), tools, results);
-    }
-
-    if let Some(arr) = c.as_array() {
-        for block in arr {
-            let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match btype {
-                "text" => {
-                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                        text_parts.push(t.to_string());
-                    }
+    let id = |block: &Value, keys: [&str; 2]| {
+        keys.iter()
+            .find_map(|key| block[*key].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut out = ClaudeContent::default();
+    let mut text = Vec::new();
+    for block in blocks {
+        match block["type"].as_str().unwrap_or("") {
+            "text" | "image" | "document" => text.push(block.clone()),
+            "thinking" | "redacted_thinking" => {
+                let part = block["thinking"].as_str().unwrap_or_default();
+                let all = out.thinking.get_or_insert_default();
+                if !all.is_empty() && !part.is_empty() {
+                    all.push('\n');
                 }
-                "tool_use" => {
-                    let name = block
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    let id = block
-                        .get("id")
-                        .or_else(|| block.get("tool_use_id"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    let args = block
-                        .get("input")
-                        .or_else(|| block.get("arguments"))
-                        .map(value_to_text)
-                        .unwrap_or_default();
-                    tools.push(ClaudeToolUse { id, name, args });
-                }
-                "tool_result" => {
-                    let is_error = block
-                        .get("is_error")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let tool_use_id = block
-                        .get("tool_use_id")
-                        .or_else(|| block.get("toolUseId"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    let content = match block.get("content") {
-                        Some(Value::String(s)) => s.chars().take(1000).collect(),
-                        Some(Value::Array(arr)) => arr
-                            .iter()
-                            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Some(other) => value_to_text(other).chars().take(1000).collect(),
-                        None => String::new(),
-                    };
-                    results.push(ClaudeToolResult {
-                        tool_use_id,
-                        is_error,
-                        content,
-                    });
-                }
-                _ => {}
+                all.push_str(part);
             }
+            "tool_use" | "server_tool_use" => out.tools.push(ClaudeToolUse {
+                id: id(block, ["id", "tool_use_id"]),
+                name: block["name"].as_str().unwrap_or("tool").to_string(),
+                args: block
+                    .get("input")
+                    .or_else(|| block.get("arguments"))
+                    .map(value_to_text)
+                    .unwrap_or_default(),
+            }),
+            kind if kind.ends_with("tool_result") => out.results.push(ClaudeToolResult {
+                tool_use_id: id(block, ["tool_use_id", "toolUseId"]),
+                is_error: block["is_error"].as_bool().unwrap_or(false),
+                content: content_text(&block["content"]),
+            }),
+            _ => {}
         }
     }
-
-    (text_parts.join("\n"), tools, results)
+    out.text = message_text(&Value::Array(text));
+    out
 }
 
 fn value_to_text(v: &Value) -> String {

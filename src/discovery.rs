@@ -408,6 +408,40 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Branch and commit that a folder has checked out now. Reads the files of
+/// git, because starting `git` for each session is slow.
+pub fn read_git_head(folder: &Path) -> Option<(Option<String>, Option<String>)> {
+    let root = folder.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dotgit = root.join(".git");
+    let gitdir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        root.join(text.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let Some(name) = head.trim().strip_prefix("ref: ") else {
+        return Some((None, Some(head.trim().to_string())));
+    };
+    // A worktree keeps its branches in the main repository.
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(path) => gitdir.join(path.trim()),
+        Err(_) => gitdir,
+    };
+    let commit = std::fs::read_to_string(common.join(name))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .or_else(|| {
+            let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+            packed
+                .lines()
+                .find_map(|line| line.strip_suffix(name)?.strip_suffix(' '))
+                .map(str::to_string)
+        });
+    let branch = name.strip_prefix("refs/heads/").unwrap_or(name);
+    Some((Some(branch.to_string()), commit))
+}
+
 fn resolve_worktree_root(root: &Path) -> Option<PathBuf> {
     let dotgit = root.join(".git");
     if dotgit.is_dir() {
@@ -787,6 +821,47 @@ fn inspect_manifests(root: &Path) -> (Option<String>, Vec<String>, bool, bool) {
 mod tests {
     use super::*;
     use crate::adapters::test_support::memory_db;
+
+    #[test]
+    fn reads_the_checked_out_branch_and_commit() {
+        let base = std::env::temp_dir().join(format!("palinex_git_head_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = |path: &str, text: &str| {
+            let path = base.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let head = |branch: Option<&str>, commit: Option<&str>| {
+            Some((branch.map(str::to_string), commit.map(str::to_string)))
+        };
+        write("repo/.git/HEAD", "ref: refs/heads/feature/x\n");
+        write("repo/.git/refs/heads/feature/x", "aaa\n");
+        write("repo/sub/file", "");
+        let repo = base.join("repo");
+        assert_eq!(
+            read_git_head(&repo.join("sub")),
+            head(Some("feature/x"), Some("aaa"))
+        );
+
+        write("repo/.git/HEAD", "ref: refs/heads/main\n");
+        write(
+            "repo/.git/packed-refs",
+            "# pack-refs\nbbb refs/heads/main\n",
+        );
+        assert_eq!(read_git_head(&repo), head(Some("main"), Some("bbb")));
+
+        write("repo/.git/HEAD", "ccc\n");
+        assert_eq!(read_git_head(&repo), head(None, Some("ccc")));
+
+        write("tree/.git", "gitdir: ../repo/.git/worktrees/tree\n");
+        write("repo/.git/worktrees/tree/HEAD", "ref: refs/heads/main\n");
+        write("repo/.git/worktrees/tree/commondir", "../..\n");
+        assert_eq!(
+            read_git_head(&base.join("tree")),
+            head(Some("main"), Some("bbb"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn normalizes_project_root_and_avoids_duplicate_paths() {

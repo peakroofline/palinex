@@ -1,15 +1,16 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
-    file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent, ParsedSession,
-    ScanSummary,
+    content_text, file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
 pub fn index_gemini_dir(
@@ -17,6 +18,7 @@ pub fn index_gemini_dir(
     root: &Path,
     summary: &mut ScanSummary,
 ) -> Result<()> {
+    let mut folders: Option<HashMap<String, String>> = None;
     for entry in WalkDir::new(root)
         .max_depth(6)
         .into_iter()
@@ -43,7 +45,11 @@ pub fn index_gemini_dir(
             continue;
         }
 
-        if let Err(e) = index_gemini_file(conn, path, summary) {
+        let folders = match &mut folders {
+            Some(folders) => folders,
+            none => none.insert(folder_hashes(conn, root)?),
+        };
+        if let Err(e) = index_gemini_file(conn, path, folders, summary) {
             summary.errors.push(format!("{}: {}", path.display(), e));
             continue;
         }
@@ -54,7 +60,48 @@ pub fn index_gemini_dir(
     Ok(())
 }
 
-fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) -> Result<()> {
+/// Gemini names the folder of a project after the SHA-256 of its path. This
+/// finds the path among the folders that Palinex or Gemini already know.
+fn folder_hashes(conn: &Connection, root: &Path) -> Result<HashMap<String, String>> {
+    let mut known: Vec<String> = conn
+        .prepare(
+            "SELECT root_path FROM projects WHERE root_path IS NOT NULL
+             UNION SELECT cwd FROM sessions WHERE cwd IS NOT NULL",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let home = root.parent().unwrap_or(root);
+    for (file, list) in [("projects.json", "/projects"), ("trustedFolders.json", "")] {
+        let text = std::fs::read(home.join(file)).unwrap_or_default();
+        let json: Value = serde_json::from_slice(&text).unwrap_or_default();
+        if let Some(folders) = json.pointer(list).and_then(Value::as_object) {
+            known.extend(folders.keys().cloned());
+        }
+    }
+    let mut hashes = HashMap::new();
+    for folder in known {
+        for spelling in [folder.replace('/', "\\"), folder.replace('\\', "/")] {
+            let hash = Sha256::digest(spelling.as_bytes());
+            let hash = hash.iter().map(|b| format!("{b:02x}")).collect();
+            hashes.insert(hash, folder.clone());
+        }
+    }
+    Ok(hashes)
+}
+
+/// The hash in the path of a log, when its folder is named after one.
+fn folder_hash(path: &Path) -> Option<&str> {
+    path.ancestors()
+        .filter_map(|p| p.file_name()?.to_str())
+        .find(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn index_gemini_file(
+    conn: &mut Connection,
+    path: &Path,
+    folders: &HashMap<String, String>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
     let values = read_values(path)?;
     if values.is_empty() {
         return Ok(());
@@ -135,6 +182,7 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                 "user" => "user",
                 "gemini" | "model" | "assistant" => "assistant",
                 "tool" | "tool_result" => "tool",
+                "info" | "warning" | "error" => "system",
                 _ => "assistant",
             };
             let text = extract_text(msg.get("content"));
@@ -195,18 +243,28 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             let in_tok = (count("input") - cached).max(0) + count("tool");
             let out_tok = count("output") + count("thoughts");
 
+            let thoughts = msg["thoughts"].as_array().into_iter().flatten();
+            let thinking = thoughts
+                .flat_map(|t| [&t["subject"], &t["description"]])
+                .filter_map(|t| t.as_str().filter(|t| !t.trim().is_empty()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !thinking.is_empty() {
+                seq += 1;
+                let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking);
+                ev.timestamp = ts.clone();
+                ev.model = model.clone();
+                events.push(ev);
+            }
+
             seq += 1;
-            let mut ev = ParsedEvent::new(
-                seq,
-                role,
-                "message",
-                text.chars().take(16_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(seq, role, "message", text);
             ev.timestamp = ts.clone();
             ev.model = model.clone();
             ev.input_tokens = in_tok;
             ev.output_tokens = out_tok;
             ev.cache_read_tokens = cached;
+            ev.is_error = raw_type == "error";
             events.push(ev);
 
             if let Some(tool_calls) = msg.get("toolCalls").and_then(|v| v.as_array()) {
@@ -218,7 +276,7 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                         .to_string();
                     let args = tc.get("args").map(value_to_text).unwrap_or_default();
                     let status = tc.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    let result = tc.get("result").map(value_to_text).unwrap_or_default();
+                    let result = result_text(&tc["result"]);
                     // The result/status lives in the same toolCalls object, so the
                     // association is structural; use a source id when available.
                     let call_id = tc
@@ -231,12 +289,7 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                         .unwrap_or_else(|| format!("gemini:call:{}", seq + 1));
 
                     seq += 1;
-                    let mut use_ev = ParsedEvent::new(
-                        seq,
-                        "assistant",
-                        "tool_use",
-                        args.chars().take(4_000).collect::<String>(),
-                    );
+                    let mut use_ev = ParsedEvent::new(seq, "assistant", "tool_use", args);
                     use_ev.timestamp = ts.clone();
                     use_ev.model = model.clone();
                     use_ev.tool_name = Some(name);
@@ -246,12 +299,7 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                     if tc.get("result").is_some() || !status.is_empty() {
                         seq += 1;
                         let is_error = !status.is_empty() && status != "success";
-                        let mut res_ev = ParsedEvent::new(
-                            seq,
-                            "tool",
-                            "tool_result",
-                            result.chars().take(4_000).collect::<String>(),
-                        );
+                        let mut res_ev = ParsedEvent::new(seq, "tool", "tool_result", result);
                         res_ev.timestamp = ts.clone();
                         res_ev.model = model.clone();
                         res_ev.tool_result_for = Some(call_id);
@@ -270,11 +318,16 @@ fn index_gemini_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     if cwd.is_none() {
         cwd = find_project_root(path);
     }
+    let hash = folder_hash(path);
+    if cwd.is_none() {
+        cwd = hash.and_then(|hash| folders.get(hash).cloned());
+    }
 
     let mut session = ParsedSession::new(format!("gemini:{session_id}"), "gemini_cli");
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title;
     session.cwd = cwd;
+    session.project_missing_reason = hash.map(|_| "unknown_folder_hash");
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;
@@ -306,6 +359,24 @@ fn read_values(path: &Path) -> Result<Vec<Value>> {
     }
 }
 
+/// The output of a tool, without the envelope of the Gemini API.
+fn result_text(result: &Value) -> String {
+    let parts = match result {
+        Value::Array(parts) => &parts[..],
+        one => std::slice::from_ref(one),
+    };
+    let texts = parts.iter().map(|part| {
+        let response = &part["functionResponse"]["response"];
+        match (&response["output"], &response["error"]) {
+            (Value::Null, Value::Null) => content_text(part),
+            (Value::Null, error) => content_text(error),
+            (output, _) => content_text(output),
+        }
+    });
+    let texts: Vec<String> = texts.filter(|text| !text.is_empty()).collect();
+    texts.join("\n")
+}
+
 fn extract_text(content: Option<&Value>) -> String {
     let Some(c) = content else {
         return String::new();
@@ -320,6 +391,8 @@ fn extract_text(content: Option<&Value>) -> String {
                 parts.push(s.to_string());
             } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                 parts.push(t.to_string());
+            } else if item["inlineData"].is_object() {
+                parts.push(content_text(item));
             }
         }
         return parts.join("\n");

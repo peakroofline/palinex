@@ -17,8 +17,8 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use super::{
-    fingerprint_changed, mark_fingerprint_indexed, persist_parsed_session, ParsedEvent,
-    ParsedSession, ScanSummary,
+    content_text, fingerprint_changed, mark_fingerprint_indexed, persist_parsed_session,
+    ParsedEvent, ParsedSession, ScanSummary,
 };
 
 const SOURCE: &str = "mistral_vibe";
@@ -220,6 +220,9 @@ fn read_session(folder: &Path) -> Result<ParsedSession> {
         .or_else(|| Some(format!("Mistral Vibe {id}")));
     session.cwd = info["cwd"].as_str().map(str::to_string);
     session.primary_model = model.clone();
+    session.parent = runtime["identity"]["parent_session_id"]
+        .as_str()
+        .map(|parent| (format!("vibe:{parent}"), "subagent"));
 
     let changes: Vec<(i64, String)> = conversation
         .entries
@@ -299,8 +302,7 @@ fn request_times(conversation: &Conversation, total: Option<Counts>) -> Vec<(i64
     all
 }
 
-fn new_event(time: i64, role: &str, kind: &str, text: &str, limit: usize) -> ParsedEvent {
-    let text: String = text.chars().take(limit).collect();
+fn new_event(time: i64, role: &str, kind: &str, text: &str) -> ParsedEvent {
     let mut event = ParsedEvent::new(0, role, kind, text);
     event.timestamp = DateTime::from_timestamp_millis(time)
         .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true));
@@ -323,7 +325,13 @@ fn events(
                     _ => ("assistant", text.as_str()),
                 };
                 if !text.trim().is_empty() {
-                    out.push((time, new_event(time, role, "message", text, 16_000)));
+                    out.push((time, new_event(time, role, "message", text)));
+                }
+            }
+            Some("reasoning") => {
+                let text = entry["text"].as_str().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    out.push((time, new_event(time, "assistant", "thinking", text)));
                 }
             }
             Some("effect") => {
@@ -331,14 +339,14 @@ fn events(
                 let name = detail["toolName"].as_str().or(detail["kind"].as_str());
                 let id = entry["id"].as_str().map(str::to_string);
                 let input = detail["input"].to_string();
-                let mut call = new_event(time, "assistant", "tool_use", &input, 4_000);
+                let mut call = new_event(time, "assistant", "tool_use", &input);
                 call.tool_name = Some(name.unwrap_or("tool").to_string());
                 call.tool_call_id = id.clone();
                 out.push((time, call));
 
                 let end = entry["updatedAt"].as_i64().unwrap_or(time).max(time);
                 let output = output_text(&state["output"]);
-                let mut result = new_event(end, "tool", "tool_result", &output, 4_000);
+                let mut result = new_event(end, "tool", "tool_result", &output);
                 result.tool_result_for = id;
                 result.is_error = state["status"] == "failed";
                 out.push((end, result));
@@ -348,11 +356,12 @@ fn events(
     }
 
     for (time, [input, cached, written, output]) in requests {
-        let reply = out
-            .iter()
-            .position(|(at, e)| at == time && e.role == "assistant" && !e.has_tokens());
+        let reply = out.iter().position(|(at, e)| {
+            let reply = e.role == "assistant" && e.event_type != "thinking";
+            at == time && reply && !e.has_tokens()
+        });
         let index = reply.unwrap_or_else(|| {
-            out.push((*time, new_event(*time, "assistant", "usage", "", 0)));
+            out.push((*time, new_event(*time, "assistant", "usage", "")));
             out.len() - 1
         });
         let event = &mut out[index].1;
@@ -385,7 +394,7 @@ fn plain_text(content: &Value) -> String {
 }
 
 fn output_text(output: &Value) -> String {
-    let text = plain_text(&output["content"]);
+    let text = content_text(&output["content"]);
     if !text.is_empty() {
         return text;
     }

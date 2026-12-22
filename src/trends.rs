@@ -376,7 +376,7 @@ fn refresh_sessions(conn: &Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let current: Vec<(String, String)> = conn
-        .prepare("SELECT session_id, COUNT(*), MAX(seq) FROM main.events GROUP BY session_id")?
+        .prepare("SELECT session_id, COUNT(*), MAX(id) FROM main.events GROUP BY session_id")?
         .query_map([], |r| {
             let stamp = format!("{RULES}|{}|{}", r.get::<_, i64>(1)?, r.get::<_, i64>(2)?);
             Ok((r.get(0)?, stamp))

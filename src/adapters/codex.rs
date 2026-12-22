@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -9,8 +9,8 @@ use walkdir::WalkDir;
 
 use super::{
     codex_usage::{self, Request},
-    file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent, ParsedSession,
-    ScanSummary,
+    content_text, file_needs_indexing, mark_file_indexed, message_text, persist_parsed_session,
+    ParsedEvent, ParsedSession, ScanSummary,
 };
 
 pub fn index_codex_dir(
@@ -25,16 +25,20 @@ pub fn index_codex_dir(
         .filter(|_| root.ends_with("sessions"))
         .map(|home| home.join("archived_sessions"))
         .filter(|archive| archive.is_dir());
-    let mut seen = HashSet::new();
-    for entry in std::iter::once(root.to_path_buf())
+    let files: Vec<_> = std::iter::once(root.to_path_buf())
         .chain(archive)
         .flat_map(|folder| WalkDir::new(folder).max_depth(5).sort_by_file_name())
         .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        let Some(name) = session_name(path).filter(|_| path.is_file()) else {
-            continue;
-        };
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| Some((session_name(e.path())?, e.into_path())))
+        .collect();
+    // Logs name another session by its thread id, the end of its file name.
+    let threads: HashMap<&str, &str> = files
+        .iter()
+        .filter_map(|(name, _)| Some((name.get(name.len().checked_sub(36)?..)?, name.as_str())))
+        .collect();
+    let mut seen = HashSet::new();
+    for (name, path) in &files {
         // While a log is moved or compressed, both copies exist.
         if !seen.insert(name) {
             continue;
@@ -49,7 +53,7 @@ pub fn index_codex_dir(
             continue;
         }
 
-        if let Err(e) = index_codex_file(conn, path, summary) {
+        if let Err(e) = index_codex_file(conn, path, &threads, summary) {
             summary.errors.push(format!("{}: {}", path.display(), e));
             continue;
         }
@@ -89,7 +93,23 @@ fn attach_usage(events: &mut Vec<ParsedEvent>, seq: i64, timestamp: &str, reques
     event.speed = request.speed.map(str::to_string);
 }
 
-fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) -> Result<()> {
+/// The session that started this one. A subagent of a forked session names
+/// both; the thread that started it is the closer link.
+fn parent(meta: &Value, threads: &HashMap<&str, &str>) -> Option<(String, &'static str)> {
+    let (id, kind) = match meta["parent_thread_id"].as_str() {
+        Some(id) => (id, "subagent"),
+        None => (meta["forked_from_id"].as_str()?, "fork"),
+    };
+    let name = threads.get(id).copied().unwrap_or(id);
+    Some((format!("codex:{name}"), kind))
+}
+
+fn index_codex_file(
+    conn: &mut Connection,
+    path: &Path,
+    threads: &HashMap<&str, &str>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
     let file = File::open(path)?;
     let reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "zst") {
         Box::new(BufReader::new(zstd::Decoder::new(file)?))
@@ -99,7 +119,8 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
 
     let file_stem = session_name(path).unwrap_or_else(|| "unknown".to_string());
 
-    let session_id = format!("codex:{file_stem}");
+    let mut session = ParsedSession::new(format!("codex:{file_stem}"), "codex_cli");
+    let mut has_meta = false;
     let mut title: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut started_at: Option<String> = None;
@@ -137,6 +158,13 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
         let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = val.get("payload").unwrap_or(&val);
 
+        // A fork also has the start record of the session it came from.
+        if rec_type == "session_meta" && !std::mem::replace(&mut has_meta, true) {
+            let git = |key: &str| payload["git"][key].as_str().map(str::to_string);
+            session.git_branch = git("branch");
+            session.git_commit = git("commit_hash");
+            session.parent = parent(payload, threads);
+        }
         if rec_type == "session_meta" || rec_type == "turn_context" {
             if cwd.is_none() {
                 if let Some(c) = payload.get("cwd").and_then(|v| v.as_str()) {
@@ -153,13 +181,13 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
 
         if rec_type == "response_item" {
             let ptype = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if ptype == "message" {
+            if ptype == "message" || ptype == "agent_message" {
                 let role = payload
                     .get("role")
                     .and_then(|v| v.as_str())
                     .unwrap_or("assistant")
                     .to_string();
-                let text = extract_codex_text(payload.get("content"));
+                let text = message_text(&payload["content"]);
                 if role == "user" && title.is_none() && !text.trim().is_empty() {
                     title = Some(
                         text.lines()
@@ -170,27 +198,40 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                             .collect(),
                     );
                 }
-                let mut ev = ParsedEvent::new(
-                    (idx + 1) as i64,
-                    &role,
-                    "message",
-                    text.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new((idx + 1) as i64, &role, "message", text);
                 ev.timestamp = ts;
                 ev.model = primary_model.clone();
                 events.push(ev);
-            } else if ptype == "function_call" || ptype == "custom_tool_call" {
-                let tname = payload
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
+            } else if ptype == "reasoning" {
+                // Most reasoning is encrypted. Some models add a summary.
+                let text = [&payload["summary"], &payload["content"]]
+                    .map(content_text)
+                    .join("\n");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let mut ev =
+                    ParsedEvent::new((idx + 1) as i64, "assistant", "thinking", text.trim());
+                ev.timestamp = ts;
+                ev.model = primary_model.clone();
+                events.push(ev);
+            } else if matches!(
+                ptype,
+                "function_call" | "custom_tool_call" | "tool_search_call" | "web_search_call"
+            ) {
+                // Searches have no name; their type says what they are.
+                let tname = payload["name"]
+                    .as_str()
+                    .unwrap_or(ptype.trim_end_matches("_call"))
                     .to_string();
-                let args = payload
-                    .get("arguments")
-                    .or_else(|| payload.get("input"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let args = ["arguments", "input", "action"]
+                    .iter()
+                    .find_map(|key| payload.get(*key))
+                    .map(|args| match args {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
                 let call_id = payload
                     .get("call_id")
                     .or_else(|| payload.get("callId"))
@@ -198,20 +239,19 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
-                let mut ev = ParsedEvent::new(
-                    (idx + 1) as i64,
-                    "assistant",
-                    "tool_use",
-                    args.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new((idx + 1) as i64, "assistant", "tool_use", args);
                 ev.timestamp = ts;
                 ev.model = primary_model.clone();
                 ev.tool_name = Some(tname);
                 ev.tool_call_id = call_id;
                 events.push(ev);
-            } else if ptype == "function_call_output" || ptype == "custom_tool_call_output" {
-                let out_str = payload.get("output").and_then(|v| v.as_str()).unwrap_or("");
-                let is_err = codex_output_is_error(payload, out_str);
+            } else if matches!(
+                ptype,
+                "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+            ) {
+                let output = payload.get("output").unwrap_or(&payload["tools"]);
+                let out_str = content_text(output);
+                let is_err = codex_output_is_error(payload, &out_str);
                 let call_id = payload
                     .get("call_id")
                     .or_else(|| payload.get("callId"))
@@ -219,12 +259,7 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
-                let mut ev = ParsedEvent::new(
-                    (idx + 1) as i64,
-                    "tool",
-                    "tool_result",
-                    out_str.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new((idx + 1) as i64, "tool", "tool_result", out_str);
                 ev.timestamp = ts;
                 ev.model = primary_model.clone();
                 ev.tool_result_for = call_id;
@@ -238,7 +273,6 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
         return Ok(());
     }
 
-    let mut session = ParsedSession::new(session_id, "codex_cli");
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title.or_else(|| Some(format!("Codex {file_stem}")));
     session.cwd = cwd;
@@ -286,24 +320,6 @@ fn codex_output_is_error(payload: &Value, output: &str) -> bool {
         }
     }
     false
-}
-
-fn extract_codex_text(content: Option<&Value>) -> String {
-    let Some(c) = content else {
-        return String::new();
-    };
-    if let Some(s) = c.as_str() {
-        return s.to_string();
-    }
-    let mut parts = Vec::new();
-    if let Some(arr) = c.as_array() {
-        for item in arr {
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                parts.push(t.to_string());
-            }
-        }
-    }
-    parts.join("\n")
 }
 
 #[cfg(test)]

@@ -109,7 +109,7 @@ Palinex opens agent databases read-only. It keeps its own database in your app d
 
 Each agent records the tokens of each request: new input, cached input, cache writes and output. Palinex prices each request with the [LiteLLM](https://github.com/BerriAI/litellm) price list. If the agent recorded a cost, Palinex uses that cost.
 
-The result is an estimate at API list prices. It is not your bill, and subscriptions are not included. A model that is not on the price list counts as $0, and its tokens show as unpriced. Copilot CLI and Hermes do not record token counts, so their usage shows as zero.
+The result is an estimate at API list prices. It is not your bill, and subscriptions are not included. A model that is not on the price list counts as $0, and its tokens show as unpriced. Hermes, and Copilot CLI for input tokens, record only a total for each session. A Copilot CLI session that did not close normally shows only its output tokens.
 
 ## Optional keys
 
