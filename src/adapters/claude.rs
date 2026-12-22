@@ -1,14 +1,17 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
-    content_text, file_needs_indexing, mark_file_indexed, message_text, normalize_model_name,
-    persist_parsed_session, ParsedEvent, ParsedSession, ScanSummary,
+    content_text, file_needs_indexing,
+    growing::{self, Checkpoint, Lines},
+    mark_file_indexed, message_text, normalize_model_name, persist_session_from, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
 pub fn index_claude_dir(
@@ -22,23 +25,34 @@ pub fn index_claude_dir(
             continue;
         }
 
-        let (needs, size, mtime) = match file_needs_indexing(conn, path) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if !needs {
-            summary.files_skipped += 1;
-            continue;
-        }
-
-        if let Err(e) = index_claude_file(conn, path, summary) {
-            summary.errors.push(format!("{}: {}", path.display(), e));
-            continue;
-        }
-
-        mark_file_indexed(conn, path, "claude_code", size, mtime)?;
-        summary.files_scanned += 1;
+        index_claude_log(conn, path, &mut None, summary)?;
     }
+    Ok(())
+}
+
+/// Read one log, if it changed. `point` is where the last read of a large log
+/// ended its earlier part, and gets the place for the next read.
+pub fn index_claude_log(
+    conn: &mut Connection,
+    path: &Path,
+    point: &mut Option<Checkpoint<LogState>>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    let Ok((needs, size, mtime)) = file_needs_indexing(conn, path) else {
+        return Ok(());
+    };
+    if !needs {
+        summary.files_skipped += 1;
+        return Ok(());
+    }
+
+    if let Err(e) = index_claude_file(conn, path, point, summary) {
+        summary.errors.push(format!("{}: {}", path.display(), e));
+        return Ok(());
+    }
+
+    mark_file_indexed(conn, path, "claude_code", size, mtime)?;
+    summary.files_scanned += 1;
     Ok(())
 }
 
@@ -65,9 +79,46 @@ struct UsageAggregate {
     timestamp: Option<String>,
 }
 
-fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) -> Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+/// What the reader knows at a line, except usage.
+#[derive(Clone, Default)]
+pub struct LogState {
+    parent_session_id: Option<String>,
+    title: Option<String>,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    primary_model: Option<String>,
+    seq: i64,
+}
+
+/// A line with text from the user, and not only the result of a tool.
+fn is_user_message(line: &Value) -> bool {
+    line["type"] == "user"
+        && match &line["message"]["content"] {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Array(blocks) => {
+                blocks.iter().any(|b| b["type"] == "text")
+                    && blocks.iter().all(|b| b["type"] != "tool_result")
+            }
+            _ => false,
+        }
+}
+
+fn index_claude_file(
+    conn: &mut Connection,
+    path: &Path,
+    point: &mut Option<Checkpoint<LogState>>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    let earlier = point.take();
+    let opened = earlier.and_then(|p| p.open(conn, path).map(|file| (p, file)));
+    let (earlier, file) = match opened {
+        Some((point, file)) => (Some(point), file),
+        None => (None, File::open(path)?),
+    };
+    let (offset, line) = earlier.as_ref().map_or((0, 0), |p| (p.offset(), p.lines));
+    let mut lines = Lines::new(BufReader::new(file), offset, line);
 
     let file_stem = path
         .file_stem()
@@ -75,46 +126,49 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         .unwrap_or_else(|| "unknown".to_string());
     let is_subagent = is_claude_subagent_path(path);
 
-    let mut parent_session_id: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut git_branch: Option<String> = None;
-    let mut started_at: Option<String> = None;
-    let mut ended_at: Option<String> = None;
-    let mut primary_model: Option<String> = None;
+    let mut state = match &earlier {
+        Some(point) => point.state.clone(),
+        None => LogState::default(),
+    };
+    // The place of the last user message, with the number of events and of
+    // responses before it.
+    let mut last_user: Option<((u64, usize), LogState, usize, usize)> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
     let mut event_usage_slot: Vec<Option<usize>> = Vec::new();
-    let mut usage_slots: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut usage_slots: HashMap<String, usize> = HashMap::new();
     let mut usage_aggregates: Vec<UsageAggregate> = Vec::new();
-    let mut seq = 0i64;
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else { continue };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    while let Some((place, val)) = lines.next_json() {
+        if is_user_message(&val) {
+            last_user = Some((place, state.clone(), events.len(), usage_aggregates.len()));
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+        let LogState {
+            parent_session_id,
+            title,
+            cwd,
+            git_branch,
+            started_at,
+            ended_at,
+            primary_model,
+            seq,
+        } = &mut state;
 
         if let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()) {
             if !sid.is_empty() {
-                parent_session_id = Some(sid.to_string());
+                *parent_session_id = Some(sid.to_string());
             }
         }
         if title.is_none() {
             if let Some(t) = val.get("customTitle").and_then(|v| v.as_str()) {
                 if !t.trim().is_empty() {
-                    title = Some(t.trim().to_string());
+                    *title = Some(t.trim().to_string());
                 }
             }
         }
         if cwd.is_none() {
             if let Some(c) = val.get("cwd").and_then(|v| v.as_str()) {
                 if !c.trim().is_empty() {
-                    cwd = Some(c.trim().to_string());
+                    *cwd = Some(c.trim().to_string());
                 }
             }
         }
@@ -123,7 +177,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         // the work ended. `HEAD` means that no branch was checked out.
         if let Some(branch) = val["gitBranch"].as_str() {
             if !branch.is_empty() && branch != "HEAD" {
-                git_branch = Some(branch.to_string());
+                *git_branch = Some(branch.to_string());
             }
         }
 
@@ -133,9 +187,9 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             .map(|s| s.to_string());
         if let Some(ref t) = ts {
             if started_at.is_none() {
-                started_at = Some(t.clone());
+                *started_at = Some(t.clone());
             }
-            ended_at = Some(t.clone());
+            *ended_at = Some(t.clone());
         }
 
         let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -150,7 +204,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             .and_then(normalize_model_name);
         if primary_model.is_none() {
             if let Some(ref m) = model {
-                primary_model = Some(m.clone());
+                *primary_model = Some(m.clone());
             }
         }
 
@@ -195,10 +249,24 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             (Some(id), Some(req)) => format!("pair:{id}\u{1f}{req}"),
             (Some(id), None) => format!("id:{id}"),
             (None, Some(req)) => format!("req:{req}"),
-            (None, None) => format!("line:{line_idx}"),
+            (None, None) => format!("line:{}", place.1),
         };
         let usage_slot = match usage_slots.get(&usage_key).copied() {
-            Some(slot) => slot,
+            Some(slot) => {
+                // This response started before the user message, so the
+                // message is no place to continue from.
+                if last_user.as_ref().is_some_and(|u| slot < u.3) {
+                    last_user = None;
+                }
+                slot
+            }
+            None if earlier
+                .as_ref()
+                .is_some_and(|p| p.seen.contains(&growing::hash(&usage_key))) =>
+            {
+                // Its first part was not read this time.
+                return index_claude_file(conn, path, point, summary);
+            }
             None => {
                 let slot = usage_aggregates.len();
                 usage_slots.insert(usage_key, slot);
@@ -256,15 +324,15 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         if rec_type == "user" && title.is_none() && !text_content.trim().is_empty() {
             let first_line = text_content.lines().next().unwrap_or("").trim();
             if !first_line.is_empty() {
-                title = Some(first_line.chars().take(120).collect());
+                *title = Some(first_line.chars().take(120).collect());
             }
         }
 
         if rec_type == "assistant" {
             let has_thinking = thinking.is_some();
             if let Some(thinking) = thinking {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "assistant", "thinking", thinking);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 events.push(ev);
@@ -273,16 +341,16 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             if !text_content.trim().is_empty()
                 || (!has_tool_uses && !has_tool_results && !has_thinking)
             {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "assistant", "message", text_content);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "assistant", "message", text_content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 events.push(ev);
                 event_usage_slot.push(Some(usage_slot));
             }
             for tool in tool_uses {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", tool.args);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "assistant", "tool_use", tool.args);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_name = Some(tool.name);
@@ -291,8 +359,8 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                 event_usage_slot.push(Some(usage_slot));
             }
             for result in tool_results {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "assistant", "tool_result", result.content);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "assistant", "tool_result", result.content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_result_for = result.tool_use_id;
@@ -302,8 +370,8 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             }
         } else {
             for result in tool_results {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "user", "tool_result", result.content);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "user", "tool_result", result.content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_result_for = result.tool_use_id;
@@ -312,16 +380,16 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
                 event_usage_slot.push(Some(usage_slot));
             }
             if !text_content.trim().is_empty() || (!has_tool_results && !has_tool_uses) {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "user", "message", text_content);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "user", "message", text_content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 events.push(ev);
                 event_usage_slot.push(Some(usage_slot));
             }
             for tool in tool_uses {
-                seq += 1;
-                let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", tool.args);
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "assistant", "tool_use", tool.args);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_name = Some(tool.name);
@@ -335,6 +403,16 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     if events.is_empty() {
         return Ok(());
     }
+    let LogState {
+        parent_session_id,
+        title,
+        mut cwd,
+        git_branch,
+        started_at,
+        ended_at,
+        primary_model,
+        ..
+    } = state;
 
     // Subagent transcripts share their parent `sessionId`; give each one a
     // distinct id so subagent telemetry never overwrites the parent session.
@@ -357,7 +435,10 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
             response_keys[*slot] = Some(key);
         }
     }
-    let claimed_elsewhere = claim_responses(conn, &session_id, &response_keys)?;
+    let claimed_elsewhere = match earlier {
+        Some(_) => claim_more_responses(conn, &session_id, &response_keys)?,
+        None => claim_responses(conn, &session_id, &response_keys)?,
+    };
 
     // Emit the deduplicated max usage once per unique response key, on the
     // first event attributed to that key. All later events of the same
@@ -401,7 +482,7 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
         }
     }
 
-    let mut session = ParsedSession::new(session_id, "claude_code");
+    let mut session = ParsedSession::new(session_id.as_str(), "claude_code");
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title.or_else(|| {
         Some(if is_subagent {
@@ -420,7 +501,46 @@ fn index_claude_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumma
     }
     session.events = events;
 
-    persist_parsed_session(conn, session, summary)
+    let split = last_user.as_ref().map(|u| u.2);
+    let next = persist_session_from(
+        conn,
+        session,
+        earlier.as_ref().map(|p| &p.earlier),
+        split,
+        summary,
+    )?;
+    *point = match (last_user, next) {
+        (Some((place, state, _, slots)), Some(next)) => {
+            let mut seen: HashSet<u64> = earlier.map(|p| p.seen).unwrap_or_default();
+            let before = usage_slots.iter().filter(|(_, slot)| **slot < slots);
+            seen.extend(before.map(|(key, _)| growing::hash(key)));
+            Checkpoint::new(path, &session_id, place, state, next, seen)
+        }
+        _ => earlier,
+    };
+    Ok(())
+}
+
+/// Like `claim_responses`, for responses added to a session. The ones it owns
+/// already stay.
+fn claim_more_responses(
+    conn: &Connection,
+    session_id: &str,
+    response_keys: &[Option<&str>],
+) -> Result<Vec<bool>> {
+    let mut claim = conn.prepare_cached(
+        "INSERT OR IGNORE INTO claude_usage_owners (response_key, session_id) VALUES (?1, ?2)",
+    )?;
+    let mut owner =
+        conn.prepare_cached("SELECT session_id FROM claude_usage_owners WHERE response_key = ?1")?;
+    let mut taken = vec![false; response_keys.len()];
+    for (slot, key) in response_keys.iter().enumerate() {
+        if let Some(key) = key {
+            claim.execute([*key, session_id])?;
+            taken[slot] = owner.query_row([*key], |r| r.get::<_, String>(0))? != session_id;
+        }
+    }
+    Ok(taken)
 }
 
 /// Record this session as the owner of each response that has no owner yet.
@@ -701,6 +821,7 @@ mod tests {
             index_claude_file(
                 &mut conn,
                 &dir.join(format!("{name}.jsonl")),
+                &mut None,
                 &mut ScanSummary::default(),
             )
             .unwrap();

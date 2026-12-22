@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -561,4 +562,140 @@ fn the_demo_shows_only_synthetic_data() {
     assert_eq!(overview["total_sessions"], 42);
     let hits = server.json("/api/search?q=zebra");
     assert!(hits.as_array().unwrap().is_empty(), "{hits}");
+}
+
+// ---- the engine ----
+
+impl Server {
+    /// The status line of a request with these headers.
+    fn status(&self, method: &str, path: &str, headers: &str) -> String {
+        let mut stream = TcpStream::connect(&self.address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line.trim().to_string()
+    }
+
+    fn wait_for_first_check(&self) {
+        for _ in 0..200 {
+            let status = self.json("/api/status");
+            if !status["background_scan"]["last_completed_at"].is_null() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the first check did not end: {}", self.json("/api/status"));
+    }
+}
+
+fn claude_message(session: &str, id: &str, text: &str) -> String {
+    let message = json!({"type": "assistant", "sessionId": session, "cwd": "/work/demo",
+        "requestId": format!("req-{id}"), "timestamp": "2026-01-05T10:05:00.000Z",
+        "message": {"id": id, "role": "assistant", "model": "claude-opus-5-5",
+                    "content": [{"type": "text", "text": text}],
+                    "usage": {"input_tokens": 1, "output_tokens": 2}}});
+    format!("{message}\n")
+}
+
+#[test]
+fn a_new_message_appears_without_a_scan() {
+    let home = Home::new("live");
+    claude_code(&home);
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    let known = server.json("/api/changes")["number"].as_i64().unwrap();
+
+    let log = home.path(".claude/projects/-work-demo/b.jsonl");
+    let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    // The file stays open, as some agents keep it.
+    file.write_all(claude_message("b", "live-1", "A quokka arrived").as_bytes())
+        .unwrap();
+    file.flush().unwrap();
+    let written = Instant::now();
+    let mut number = known;
+    while server.json("/api/search?q=quokka") == json!([]) {
+        assert!(written.elapsed() < Duration::from_secs(20), "no new data");
+        number = server.json(&format!("/api/changes?after={number}"))["number"]
+            .as_i64()
+            .unwrap();
+    }
+    assert!(number > known);
+
+    // A new session needs no scan either.
+    home.write(
+        ".claude/projects/-work-demo/c.jsonl",
+        claude_message("c", "live-2", "A numbat arrived"),
+    );
+    let written = Instant::now();
+    while server.json("/api/search?q=numbat") == json!([]) {
+        assert!(written.elapsed() < Duration::from_secs(20), "no new data");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn agents_that_start_together_cause_one_scan() {
+    let home = Home::new("one_scan");
+    claude_code(&home);
+    let scans = || {
+        let children: Vec<Child> = (0..5)
+            .map(|_| {
+                let mut scan = home.palinex(&["scan", "--background"]);
+                scan.stdout(Stdio::piped()).stderr(Stdio::null());
+                scan.spawn().unwrap()
+            })
+            .collect();
+        let outputs = children.into_iter().map(|c| c.wait_with_output().unwrap());
+        outputs
+            .filter(|o| {
+                assert!(o.status.success());
+                String::from_utf8_lossy(&o.stdout).contains("session(s)")
+            })
+            .count()
+    };
+    assert_eq!(scans(), 1);
+
+    let _ = std::fs::remove_file(home.database());
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    assert_eq!(scans(), 0);
+}
+
+#[test]
+fn one_engine_serves_a_database() {
+    let home = Home::new("one_engine");
+    claude_code(&home);
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    let address = &server.address;
+
+    let second = home.palinex(&["--no-open"]).output().unwrap();
+    let text = String::from_utf8_lossy(&second.stdout).into_owned();
+    assert!(second.status.success(), "{text}");
+    assert!(
+        text.contains(&format!("already open at http://{address}")),
+        "{text}"
+    );
+
+    // The open engine does the scan of the command.
+    let text = home.scan();
+    assert!(text.contains(address.as_str()), "{text}");
+    assert!(text.contains("0 session(s), 0 event(s)"), "{text}");
+
+    let host = format!("Host: {address}\r\n");
+    let port = address.rsplit_once(':').unwrap().1;
+    let refused = "HTTP/1.1 403 Forbidden";
+    let other_name = format!("Host: attacker.example:{port}\r\n");
+    assert_eq!(server.status("GET", "/api/status", &other_name), refused);
+    let other_site = format!("{host}Origin: https://attacker.example\r\n");
+    assert_eq!(server.status("POST", "/api/scan", &other_site), refused);
+    let own_page = format!("{host}Origin: http://{address}\r\n");
+    assert_eq!(
+        server.status("POST", "/api/scan", &own_page),
+        "HTTP/1.1 200 OK"
+    );
 }

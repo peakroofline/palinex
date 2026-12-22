@@ -42,6 +42,12 @@ impl Database {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create db directory {}", parent.display()))?;
         }
+        // Several agents can start `palinex mcp` together after an update. One
+        // of them changes the schema, and the others wait for it.
+        let setup = std::fs::File::create(path.with_extension("setup")).ok();
+        if let Some(file) = &setup {
+            let _ = file.lock();
+        }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
         apply_connection_pragmas(&conn, false)?;
