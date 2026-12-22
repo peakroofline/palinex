@@ -206,6 +206,9 @@ pub struct SessionsQuery {
     pub to: Option<String>,
     pub q: Option<String>,
     pub sort: Option<String>,
+    /// 1 leaves out subagents, which their parent then shows.
+    pub nest: Option<u8>,
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,6 +331,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions", get(api_sessions))
         .route("/api/sessions/{id}", get(api_session_detail))
         .route("/api/events/{id}/session", get(api_event_session))
+        .route("/api/events/{id}/body", get(api_event_body))
         .route("/api/search", get(api_search))
         .route("/api/work/search", get(api_work_search))
         .route("/api/work/filters", get(api_work_filters))
@@ -387,6 +391,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(project_intel::routes())
         .merge(crate::raven::routes())
         .merge(crate::fireworks_settings::routes())
+        .merge(crate::price_list::routes())
         .fallback(serve_static)
         .with_state(state)
 }
@@ -491,24 +496,19 @@ async fn api_sessions(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
-    let source = q.source;
-    let project_id = q.project_id;
-    let quality = q.quality;
-    let from = q.from;
-    let to = q.to;
     match run_read_only(state.db.clone(), move |conn| {
-        analytics::list_sessions_page_scoped(
-            conn,
-            source.as_deref(),
-            project_id,
-            quality.as_deref(),
-            from.as_deref(),
-            to.as_deref(),
-            q.q.as_deref(),
-            q.sort.as_deref(),
-            limit,
-            offset,
-        )
+        let scope = analytics::SessionScope {
+            source: q.source.as_deref(),
+            project_id: q.project_id,
+            quality: q.quality.as_deref(),
+            from: q.from.as_deref(),
+            to: q.to.as_deref(),
+            text: q.q.as_deref(),
+            sort: q.sort.as_deref(),
+            nest: q.nest == Some(1),
+            parent: q.parent.as_deref(),
+        };
+        analytics::list_sessions_page_scoped(conn, &scope, limit, offset)
     })
     .await
     {
@@ -536,6 +536,25 @@ async fn api_event_session(
         Ok(Some((session_id, seq))) => {
             Json(serde_json::json!({ "session_id": session_id, "seq": seq })).into_response()
         }
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "This event is no longer in the index.".to_string(),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// The full text of an event, when the page has only its start.
+async fn api_event_body(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match run_read_only(state.db.clone(), move |conn| {
+        crate::adapters::store::full_text(conn, id)
+    })
+    .await
+    {
+        Ok(Some(text)) => Json(serde_json::json!({ "text": text })).into_response(),
         Ok(None) => json_error(
             StatusCode::NOT_FOUND,
             "This event is no longer in the index.".to_string(),

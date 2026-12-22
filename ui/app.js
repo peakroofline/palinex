@@ -561,8 +561,6 @@ const HARNESS_NAMES = {
   "gemini-cli": "Gemini CLI",
 };
 
-// How long a replay of a run takes on screen.
-const RACE_SECONDS = 9;
 
 function palinexApp() {
   const charts = {
@@ -595,7 +593,6 @@ function palinexApp() {
   let backgroundScanTimer = null;
   let handoffCopiedTimer = null;
   let toastTimer = null;
-  let raceTimer = null;
   let trendCompareReq = 0;
   let hashHandler = null;
   let nowTimer = null;
@@ -674,7 +671,6 @@ function palinexApp() {
     nextCardsOn: initialNextCards,
     // Long lists that the user opened, by name.
     openLists: {},
-    homeRace: null,
     harnesses: [],
     harnessesLoading: false,
     harnessesLoaded: false,
@@ -770,6 +766,9 @@ function palinexApp() {
     sessionRavenEvidenceOpen: false,
     sessionRavenShowAllEvidence: false,
 
+    priceSettings: null,
+    priceBusy: false,
+    priceError: "",
     fireworksSettings: null,
     fireworksApiKey: "",
     fireworksModel: "",
@@ -976,9 +975,6 @@ function palinexApp() {
       python: { title: "Quick Python tests", note: "5 small tasks, done in a minute or two", tasks: 5 },
       hard: { title: "Hard Python tests", note: "6 demanding tasks that separate models. Takes minutes", tasks: 6 },
     },
-    racePlaying: false,
-    raceClock: 0,
-    raceAutoPlayed: false,
     execConfirmThen: "startTest",
     runShowAllSets: false,
     runPreparing: false,
@@ -1159,7 +1155,7 @@ function palinexApp() {
       nowTimer = setInterval(() => {
         this.nowTick = Date.now();
       }, 30000);
-      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings()]);
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings(), this.loadPriceSettings()]);
       await this.applyRoute();
       await this.loadDoctorCount();
     },
@@ -1379,47 +1375,12 @@ function palinexApp() {
       return !(this.status.sources || []).some((s) => Number(s.sessions) > 0);
     },
 
-    // Home shows your largest comparison of coding agents, or else of plain
-    // models. The demo and a new installation show the recorded one.
-    async loadHomeRace() {
-      try {
-        if (!this.isDemoMode()) {
-          await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
-          const best = this.arenaFinishedRuns()
-            .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
-            .map((r) => ({ ...r, agents: r.models.filter((m) => this.harnessOf(m)).length > 1 }))
-            .sort((a, b) => Number(b.agents) - Number(a.agents) || b.completed_requests - a.completed_requests || b.id - a.id)[0];
-          if (best && best.id !== this.homeRace?.run?.id) {
-            this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
-          }
-        }
-      } catch {}
-      if (!this.homeRace) {
-        await this.loadExampleRun();
-        this.homeRace = this.exampleRun;
-      }
-      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-      if (this.view === "home" && this.homeRace && !calm && !this.raceAutoPlayed) {
-        this.raceAutoPlayed = true;
-        this.playRace();
-      }
-    },
-
-    homeRaceLabel() {
-      const race = this.homeRace;
-      if (!race) return "";
-      if (race.example) return "Find the best model · recorded example, December 21, 2026";
-      const name = (this.benchmarks || []).find((b) => b.id === race.run.benchmark_id)?.name;
-      return "Find the best model · your largest test" + (name ? ", " + this.headingText(name) : "");
-    },
-
     setNextCards(on) {
       this.nextCardsOn = Boolean(on);
       try {
         localStorage.setItem("palinex-next-cards", on ? "shown" : "hidden");
       } catch {}
-      if (on) this.loadHomeRace();
-      else this.setToast("Hidden. You can show it again in Settings.");
+      if (!on) this.setToast("Hidden. You can show it again in Settings.");
     },
 
     // Some agents record their own notifications as the last request.
@@ -1653,6 +1614,31 @@ function palinexApp() {
     applyFireworksSettings(data) {
       this.fireworksSettings = data || {};
       this.fireworksModel = data?.configured ? data.model || "" : "";
+    },
+
+    async loadPriceSettings() {
+      try {
+        this.priceSettings = await fetchJson("/api/settings/prices");
+      } catch {
+        this.priceSettings = null;
+      }
+    },
+
+    async savePriceSettings(change) {
+      this.priceBusy = true;
+      this.priceError = "";
+      try {
+        this.priceSettings = await fetchJson("/api/settings/prices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(change),
+        });
+        if (change.update) this.loadOverview();
+      } catch (err) {
+        this.priceError = err.message;
+      } finally {
+        this.priceBusy = false;
+      }
     },
 
     async loadFireworksSettings() {
@@ -1945,7 +1931,6 @@ function palinexApp() {
         this.execConfirmOpen = true;
         return;
       }
-      this.stopRace();
       this.modelPickerOpen = false;
       this.runPreparing = true;
       try {
@@ -1971,21 +1956,20 @@ function palinexApp() {
       this.$nextTick(() => document.getElementById("run-result")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     },
 
-    // ---- The race: watch a run live, or replay a finished one ----
+    // ---- Watch a run live ----
 
     raceVisible() {
-      return this.racePlaying || (this.arenaIsRunning() && this.shownRun() === this.arenaDetail);
+      return this.arenaIsRunning() && this.shownRun() === this.arenaDetail;
     },
 
-    // One lane per model, one square per answer. In a replay, each model works
-    // through its own answers one after another, at the speed that was recorded.
+    // One lane per model, one square per answer.
     raceLanes(detail = this.shownRun()) {
       if (!detail) return [];
       const tasks = detail.tasks || [];
       const attempts = Math.max(1, Number(detail.run?.attempts_per_task) || 1);
       // Requests start in a fixed order, so the first open ones are running.
       const active = new Set();
-      if (!this.racePlaying && ["queued", "running"].includes(detail.run?.status)) {
+      if (["queued", "running"].includes(detail.run?.status)) {
         const done = new Set((detail.results || []).map((r) => [r.task_id, r.model, r.attempt].join()));
         for (const task of tasks) {
           for (const model of detail.run?.models || []) {
@@ -1996,26 +1980,18 @@ function palinexApp() {
           }
         }
       }
-      const lanes = (detail.run?.models || []).map((model) => {
+      return (detail.run?.models || []).map((model) => {
         const rows = (detail.results || []).filter((r) => r.model === model);
-        const lane = { model, cells: [], passed: 0, done: 0, cost: 0, seconds: 0, finished: false, place: 0 };
-        let clock = 0;
+        const lane = { model, cells: [], passed: 0, done: 0, cost: 0, finished: false };
         for (const task of tasks) {
           for (let attempt = 1; attempt <= attempts; attempt++) {
             const row = rows.find((r) => r.task_id === task.id && r.attempt === attempt);
             let state = "pending";
             if (row) {
-              const begin = clock;
-              clock += Number(row.latency_ms || 0) / 1000;
-              if (!this.racePlaying || this.raceClock >= clock) {
-                state = row.status === "passed" ? "passed" : "failed";
-                lane.done += 1;
-                lane.passed += state === "passed" ? 1 : 0;
-                lane.cost += Number(row.cost_usd || 0);
-                lane.seconds = clock;
-              } else if (this.raceClock >= begin) {
-                state = "running";
-              }
+              state = row.status === "passed" ? "passed" : "failed";
+              lane.done += 1;
+              lane.passed += state === "passed" ? 1 : 0;
+              lane.cost += Number(row.cost_usd || 0);
             } else if (active.has([task.id, model, attempt].join())) {
               state = "running";
             }
@@ -2025,65 +2001,6 @@ function palinexApp() {
         lane.finished = lane.done === lane.cells.length;
         return lane;
       });
-      const order = lanes.filter((l) => l.finished).sort((a, b) => a.seconds - b.seconds);
-      order.forEach((lane, i) => (lane.place = i + 1));
-      return lanes;
-    },
-
-    raceLength(detail = this.shownRun()) {
-      const totals = (detail?.run?.models || []).map((model) =>
-        (detail.results || []).filter((r) => r.model === model).reduce((sum, r) => sum + Number(r.latency_ms || 0) / 1000, 0)
-      );
-      return Math.max(0, ...totals);
-    },
-
-    raceCaption() {
-      if (!this.racePlaying) return "Live. A square is one answer, checked as soon as it arrives.";
-      const speed = Math.max(1, Math.round(this.raceLength() / RACE_SECONDS));
-      return "Replay at " + speed + "× speed. A square is one answer.";
-    },
-
-    raceClockLabel() {
-      const s = Math.floor(this.raceClock);
-      return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
-    },
-
-    playRace() {
-      const length = this.raceLength();
-      if (!length || this.arenaIsRunning()) return;
-      this.stopRace();
-      this.raceClock = 0;
-      this.racePlaying = true;
-      const started = Date.now();
-      raceTimer = setInterval(() => {
-        this.raceClock = ((Date.now() - started) / 1000 / RACE_SECONDS) * length;
-        if (this.raceClock >= length) {
-          this.raceClock = length;
-          this.stopRace(700);
-        }
-      }, 50);
-      this.showRunResult();
-    },
-
-    stopRace(wait = 0) {
-      if (raceTimer) clearInterval(raceTimer);
-      raceTimer = null;
-      if (!wait) {
-        this.racePlaying = false;
-        return;
-      }
-      // Leave the last square on screen for a moment.
-      setTimeout(() => {
-        if (!raceTimer) this.racePlaying = false;
-      }, wait);
-    },
-
-    // The example plays once by itself, unless the system asks for less motion.
-    autoPlayRace(asked) {
-      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-      if (!asked && (this.raceAutoPlayed || calm || !this.shownRun()?.example)) return;
-      this.raceAutoPlayed = true;
-      this.playRace();
     },
 
     // Cost against quality. Neutral dots, and one color for the winner.
@@ -2200,7 +2117,6 @@ function palinexApp() {
     },
 
     shownRun() {
-      if (this.view === "home") return this.homeRace;
       if (this.arenaDetail) return this.arenaDetail;
       return this.experimentsTab === "runs" && this.runPageReady ? this.exampleRun : null;
     },
@@ -2223,7 +2139,7 @@ function palinexApp() {
 
     // One plain sentence about who won. It claims only what the rows show.
     runVerdict(detail = this.shownRun()) {
-      const none = { headline: "", detail: "", note: "", pick: "", lead: "" };
+      const none = { headline: "", detail: "", note: "", pick: "" };
       if (!detail || ["queued", "running"].includes(detail.run?.status)) return none;
       const all = this.arenaModelSummary(detail).filter((m) => m.runs > 0);
       // A model that never answered is not a bad model. Say why, and compare the others.
@@ -2289,7 +2205,7 @@ function palinexApp() {
       if (saver && saver !== pick && pick.cost / saver.cost >= 1.5) {
         details.push(name(pick) + " cost " + times(pick.cost, saver.cost) + " times as much as " + name(saver) + ", which passed " + score(saver) + ".");
       }
-      return { headline, detail: details.join(" "), note, pick: pick.model, lead: details[0] || "" };
+      return { headline, detail: details.join(" "), note, pick: pick.model };
     },
 
     fmtSmallUsd(value) {
@@ -2729,6 +2645,7 @@ function palinexApp() {
       if (this.sessionFilter.to) params.set("to", this.sessionFilter.to);
       if (this.sessionText.trim()) params.set("q", this.sessionText.trim());
       if (this.sessionSort) params.set("sort", this.sessionSort);
+      if (this.isSessionListNested()) params.set("nest", "1");
       try {
         const res = await fetch("/api/sessions?" + params.toString());
         if (!res.ok) {
@@ -2800,6 +2717,8 @@ function palinexApp() {
       this.sessionEventTotal = Number(data.event_total ?? events.length);
       this.sessionEventOffset = Number(data.event_offset ?? 0);
       this.sessionEventsHasMore = Boolean(data.has_more_events);
+      this.expandedEvents = {};
+      this.resetSessionBlocks();
     },
 
     async loadSessionEventPage(offset, scrollMode = "top") {
@@ -2814,7 +2733,6 @@ function palinexApp() {
         const data = await fetchJson(url);
         if (token !== detailReq) return;
         this.applySessionDetail(data);
-        this.expandedEvents = {};
         await this.$nextTick(() => {
           const stream = this.$refs.eventStream;
           if (stream) stream.scrollTop = scrollMode === "bottom" ? stream.scrollHeight : 0;
@@ -3533,7 +3451,6 @@ function palinexApp() {
       this.view = view;
       this.activityTab = activityTab;
       this.experimentsTab = experimentsTab;
-      this.stopRace();
       this.settingsTab = settingsTab;
       this.insightsSection = insightsSection;
       this.projectTab = projectTab;
@@ -3712,7 +3629,6 @@ function palinexApp() {
             if (latest) await this.loadArenaRun(latest.id);
           }
           this.runPageReady = true;
-          this.autoPlayRace(params.get("play") === "1");
         } else if (experimentsTab === "leaderboard") {
           const benchParam = params.get("benchmark");
           this.leaderboardBenchmarkId = benchParam && /^\d+$/.test(benchParam) ? benchParam : "";
@@ -4405,7 +4321,6 @@ function palinexApp() {
 
     async loadHomeData() {
       if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
-      if (this.nextCardsOn) this.loadHomeRace();
     },
 
     async loadResumeCard() {
@@ -4805,12 +4720,13 @@ function palinexApp() {
     },
 
     selectAdjacentSession(delta) {
-      if (!this.sessions.length) return;
-      const current = this.sessions.findIndex((s) => s.id === this.selectedSessionId);
+      const rows = this.sessionRows().map((row) => row.s);
+      if (!rows.length) return;
+      const current = rows.findIndex((s) => s.id === this.selectedSessionId);
       let next;
-      if (current === -1) next = delta > 0 ? 0 : this.sessions.length - 1;
-      else next = Math.min(this.sessions.length - 1, Math.max(0, current + delta));
-      if (next !== current) this.selectSession(this.sessions[next].id);
+      if (current === -1) next = delta > 0 ? 0 : rows.length - 1;
+      else next = Math.min(rows.length - 1, Math.max(0, current + delta));
+      if (next !== current) this.selectSession(rows[next].id);
     },
 
     backToSessionList() {
@@ -9324,9 +9240,8 @@ function palinexApp() {
       return "Last scanned " + formatRelativeShort(latest);
     },
 
-    isToolEvent(ev) {
-      return ev.event_type === "tool_use" || ev.event_type === "tool_result" || ev.role === "tool";
-    },
+    ...palinexSessionView,
+    markdownHtml: PalinexSession.markdown,
 
     isEventExpanded(seq) {
       return !!this.expandedEvents[seq];
@@ -9334,23 +9249,6 @@ function palinexApp() {
 
     toggleEvent(seq) {
       this.expandedEvents = { ...this.expandedEvents, [seq]: !this.expandedEvents[seq] };
-    },
-
-    isLongEvent(ev) {
-      return !!ev.content && ev.content.length > LONG_EVENT_CHARS;
-    },
-
-    displayEventContent(ev) {
-      const content = ev.content || "";
-      if (this.isLongEvent(ev) && !this.isEventExpanded(ev.seq)) {
-        return content.slice(0, LONG_EVENT_CHARS) + "\n…";
-      }
-      return content;
-    },
-
-    eventPreview(ev) {
-      const line = (ev.content || "").trim().split(/\r?\n/)[0] || "";
-      return line.length > 80 ? line.slice(0, 80) + "…" : line;
     },
 
     fmtPercent(share) {

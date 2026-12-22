@@ -14,8 +14,9 @@ pub mod hermes;
 pub mod mistral_vibe;
 pub mod opencode;
 pub mod pi;
-mod store;
+pub mod store;
 mod text;
+mod title;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -527,11 +528,11 @@ pub fn persist_parsed_session(
         session_git(conn, &session, resolved_cwd.as_deref(), ended_at.as_deref())?;
     let (parent_id, parent_kind) = session.parent.clone().unzip();
 
-    let title = session
-        .title
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("Session {}", session.id));
+    let full_texts = session.events.iter().zip(&bodies);
+    let title = title::session_title(
+        session.title.as_deref(),
+        full_texts.map(|(e, body)| (e, body.as_deref().unwrap_or(&e.content))),
+    );
     let model_value = primary_model
         .clone()
         .filter(|m| !m.trim().is_empty())

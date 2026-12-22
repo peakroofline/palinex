@@ -60,6 +60,7 @@ impl Home {
             .env("APPDATA", self.0.join("AppData/Roaming"))
             .env("LOCALAPPDATA", self.0.join("AppData/Local"))
             .env("PALINEX_DB_PATH", self.database())
+            .env("PALINEX_PRICE_UPDATE", "off")
             .env("PALINEX_CONFIG_PATH", self.0.join("palinex/config.toml"));
         command
     }
@@ -461,6 +462,94 @@ fn the_dashboard_serves_the_scanned_data() {
 
     let hits = server.json("/api/search?q=zebra");
     assert!(!hits.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_session_shows_its_calls_its_subagents_and_its_full_text() {
+    let home = Home::new("session");
+    let entry = |session: &str, second: i64, kind: &str, content: Value| {
+        json!({"type": kind, "sessionId": "s1", "cwd": "/work/demo", "gitBranch": "topic",
+               "agentId": session, "isSidechain": session != "s1", "uuid": format!("{session}{second}"),
+               "timestamp": format!("2026-01-05T10:00:{second:02}.000Z"),
+               "requestId": format!("req-{session}{second}"),
+               "message": {"id": format!("m-{session}{second}"), "role": kind,
+                           "model": "house-model-nobody-knows", "content": content,
+                           "usage": {"input_tokens": 100, "output_tokens": 10}}})
+    };
+    let long = "zebra ".repeat(20_000);
+    let result =
+        |id: &str, text: &str| json!([{"type": "tool_result", "tool_use_id": id, "content": text}]);
+    home.write(
+        ".claude/projects/-work-demo/s1.jsonl",
+        lines(&[
+            entry(
+                "s1",
+                1,
+                "user",
+                json!("<some-context>rules</some-context>\nFix the parser"),
+            ),
+            entry(
+                "s1",
+                2,
+                "assistant",
+                json!([
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}},
+                {"type": "tool_use", "id": "t2", "name": "Agent", "input": {"prompt": "Look"}}]),
+            ),
+            entry("s1", 5, "user", result("t1", &long)),
+            entry("s1", 9, "user", result("t2", "Found")),
+        ]),
+    );
+    home.write(
+        ".claude/projects/-work-demo/s1/subagents/agent-a1.jsonl",
+        lines(&[
+            entry("a1", 3, "user", json!("Look at the parser")),
+            entry(
+                "a1",
+                4,
+                "assistant",
+                json!([{"type": "text", "text": "Found"}]),
+            ),
+        ]),
+    );
+    home.scan();
+    let server = Server::start(&home, &["--no-scan"]);
+
+    let flat = server.json("/api/sessions?limit=10");
+    assert_eq!(flat.as_array().unwrap().len(), 2);
+    let top = server.json("/api/sessions?limit=10&nest=1");
+    let top = top.as_array().unwrap();
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0]["title"], "Fix the parser");
+    assert_eq!(top[0]["child_count"], 1);
+    assert_eq!(top[0]["unpriced"], true);
+    let parent = top[0]["id"].as_str().unwrap();
+    let below = server.json(&format!("/api/sessions?limit=10&parent={parent}"));
+    assert_eq!(below[0]["title"], "Look at the parser");
+
+    let detail = server.json(&format!("/api/sessions/{parent}"));
+    assert_eq!(detail["git_branch"], "topic");
+    assert_eq!(detail["children"][0]["id"], below[0]["id"]);
+    let child = below[0]["id"].as_str().unwrap();
+    let child = server.json(&format!("/api/sessions/{child}"));
+    assert_eq!(child["parent"]["title"], "Fix the parser");
+
+    // A page that ends after the calls still brings their results.
+    let events = detail["events"].as_array().unwrap();
+    let calls = events.iter().filter(|e| e["event_type"] == "tool_use");
+    let last_call = events
+        .iter()
+        .rposition(|e| e["event_type"] == "tool_use")
+        .unwrap();
+    assert_eq!(calls.count(), 2);
+    let page = server.json(&format!("/api/sessions/{parent}?limit={}", last_call + 1));
+    let later = page["later_results"].as_array().unwrap();
+    assert_eq!(later.len(), 2);
+    assert_eq!(later[0]["tool_call_id"], "t1");
+    assert_eq!(later[0]["is_cut"], true);
+    assert!(later[0]["content"].as_str().unwrap().len() < long.len());
+    let body = server.json(&format!("/api/events/{}/body", later[0]["id"]));
+    assert_eq!(body["text"].as_str().unwrap().trim(), long.trim());
 }
 
 #[test]

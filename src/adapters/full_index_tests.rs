@@ -63,7 +63,7 @@ fn rows(conn: &Connection, session: &str) -> Vec<Row> {
             kind: r.get(1)?,
             is_error: r.get(2)?,
             preview_chars: content.chars().count(),
-            text: store::full_text(conn, r.get(0)?).unwrap(),
+            text: store::full_text(conn, r.get(0)?).unwrap().unwrap(),
         };
         assert_eq!(r.get::<_, i64>(4)?, row.text.chars().count() as i64);
         Ok(row)
@@ -103,6 +103,15 @@ fn check(name: &str, case: Case) {
     assert_eq!(results[0].text, long("output"));
     assert_eq!((results[0].is_error, results[1].is_error), (false, true));
     assert_eq!(results[1].text, FAILURE);
+    let pairs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events a JOIN events b USING (session_id, tool_call_id)
+             WHERE session_id = ?1 AND a.event_type = 'tool_use' AND b.event_type = 'tool_result'",
+            [case.session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pairs, 2, "each result names its call");
     for row in &first {
         let limit = if row.kind == "message" { 16_000 } else { 4_000 };
         assert!(row.preview_chars <= limit, "{} preview", row.kind);
@@ -556,7 +565,8 @@ fn dsh() {
                     line(i, "tool/call", data)
                 };
                 let result = |i: usize, id: &str, failed: bool, text: String| {
-                    let message = json!({"role": "user", "toolCallId": id, "isError": failed,
+                    let message = json!({"role": "user", "id": format!("message-{i}"),
+                                         "source": {"callId": id}, "isError": failed,
                                          "content": [{"type": "text", "text": text}]});
                     line(i, "tool/result", json!({"message": message}))
                 };

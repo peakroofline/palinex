@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::ParsedEvent;
 
@@ -125,17 +125,22 @@ fn unpack(body: &[u8]) -> Result<String> {
 }
 
 /// The full text of an event.
-#[cfg(test)]
-pub fn full_text(conn: &Connection, event_id: i64) -> Result<String> {
-    let (content, body): (Option<String>, Option<Vec<u8>>) = conn.query_row(
+pub fn full_text(conn: &Connection, event_id: i64) -> Result<Option<String>> {
+    let row = conn.query_row(
         "SELECT e.content, b.body FROM events e
          LEFT JOIN event_bodies b ON b.event_id = e.id WHERE e.id = ?1",
         [event_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    match body {
-        Some(body) => unpack(&body),
-        None => Ok(content.unwrap_or_default()),
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+            ))
+        },
+    );
+    match row.optional()? {
+        Some((_, Some(body))) => unpack(&body).map(Some),
+        Some((content, None)) => Ok(Some(content.unwrap_or_default())),
+        None => Ok(None),
     }
 }
 

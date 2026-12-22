@@ -663,9 +663,16 @@ fn append_part_events(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("opencode:part:{}", s))
                 .unwrap_or_else(|| format!("opencode:seq:{}", *seq + 1));
+            // Newer versions keep the times beside the state.
+            let time = |old: &str, new: &[&str]| {
+                let old = state.map(|s| &s["time"][old]);
+                let new = new.iter().map(|key| &part["time"][*key]);
+                let ms = old.into_iter().chain(new).find_map(Value::as_i64)?;
+                Some(maybe_ms_to_iso(&ms.to_string()))
+            };
             *seq += 1;
             let mut ev = ParsedEvent::new(*seq, "assistant", "tool_use", input);
-            ev.timestamp = ts.clone();
+            ev.timestamp = time("start", &["ran", "created"]).or_else(|| ts.clone());
             ev.model = model.clone();
             ev.tool_name = Some(name);
             ev.tool_call_id = Some(call_id.clone());
@@ -698,7 +705,7 @@ fn append_part_events(
             if !output.is_empty() || err {
                 *seq += 1;
                 let mut rev = ParsedEvent::new(*seq, "tool", "tool_result", output);
-                rev.timestamp = ts;
+                rev.timestamp = time("end", &["completed"]).or(ts);
                 rev.model = model;
                 rev.tool_result_for = Some(call_id);
                 rev.is_error = err;
@@ -1115,7 +1122,7 @@ mod tests {
             .unwrap();
             db.execute(
                 "INSERT INTO part VALUES ('p2', 'm2', ?1)",
-                [r#"{"type":"tool","tool":"read","state":{"input":{"path":"a"},"output":"ok","status":"completed"}}"#],
+                [r#"{"type":"tool","tool":"read","state":{"input":{"path":"a"},"output":"ok","status":"completed","time":{"start":1767225605000,"end":1767225607500}}}"#],
             )
             .unwrap();
             db.execute(
@@ -1130,7 +1137,7 @@ mod tests {
             .unwrap();
             db.execute(
                 "INSERT INTO part VALUES ('p3', 'm4', ?1)",
-                [r#"{"type":"tool","tool":"shell","state":{"input":{"cmd":"cargo test"},"error":"exit 1"}}"#],
+                [r#"{"type":"tool","tool":"shell","state":{"input":{"cmd":"cargo test"},"error":"exit 1"},"time":{"created":1767225615000,"completed":1767225616000}}"#],
             )
             .unwrap();
         }
@@ -1146,6 +1153,17 @@ mod tests {
         assert_eq!(count(&conn, "events_fts"), count(&conn, "events"));
         assert_eq!(count(&conn, "tool_calls"), 2);
         assert_eq!(count(&conn, "model_usage"), 1);
+        let ended: String = conn
+            .query_row(
+                "SELECT GROUP_CONCAT(timestamp) FROM events WHERE event_type = 'tool_result'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ended,
+            "2026-01-01T00:00:07.500+00:00,2026-01-01T00:00:16+00:00"
+        );
 
         let (cwd, corr, err): (String, i64, i64) = conn
             .query_row(

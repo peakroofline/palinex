@@ -19,6 +19,7 @@ mod model_catalog;
 mod opportunities;
 mod optimizer;
 mod prepared;
+mod price_list;
 mod pricing;
 mod project_intel;
 mod project_memory;
@@ -234,6 +235,7 @@ async fn main() -> Result<()> {
         demo_mode::seed_demo_database(&mut conn)?;
         println!("Demo mode active: synthetic workspace ready.");
     } else if scan_only {
+        price_list::update_if_due(Default::default()).await;
         let mut conn = db.conn.lock().unwrap();
         let summary = run_full_scan(&mut conn, &config)?;
         print_scan_summary(&summary);
@@ -254,6 +256,9 @@ async fn main() -> Result<()> {
         demo_mode: demo_flag,
     });
 
+    if !demo_flag {
+        price_list::spawn_updates(state.clone());
+    }
     let app = build_router(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = match TcpListener::bind(addr).await {

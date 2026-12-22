@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, Connection, ToSql};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use serde::Serialize;
 
 use crate::date_range::DateRange;
@@ -191,17 +191,43 @@ pub struct SessionListItem {
     pub title: Option<String>,
     pub primary_model: Option<String>,
     pub started_at: Option<String>,
+    pub ended_at: Option<String>,
     pub message_count: i64,
     pub tool_call_count: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub estimated_cost_usd: f64,
+    /// Some tokens are of a model without a known price.
+    pub unpriced: bool,
     pub correction_signals: i64,
     pub error_signals: i64,
+    pub parent_session_id: Option<String>,
+    /// "subagent" or "fork".
+    pub parent_kind: Option<String>,
+    /// Number of subagents that this session started.
+    pub child_count: i64,
+}
+
+/// Which sessions a list shows. The default is all of them.
+#[derive(Debug, Default, Clone)]
+pub struct SessionScope<'a> {
+    pub source: Option<&'a str>,
+    pub project_id: Option<i64>,
+    pub quality: Option<&'a str>,
+    /// Inclusive UTC days of `sessions.started_at`.
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub sort: Option<&'a str>,
+    /// Leave out subagents whose parent is in the same list.
+    pub nest: bool,
+    /// Only the subagents of this session, oldest first.
+    pub parent: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct EventItem {
+    pub id: i64,
     pub seq: i64,
     pub timestamp: Option<String>,
     pub role: String,
@@ -212,13 +238,34 @@ pub struct EventItem {
     pub is_error: bool,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    /// `content` is the start of a longer text of `full_len` characters.
+    pub is_cut: bool,
+    pub full_len: Option<i64>,
+    /// The same id is on a tool call and on its result.
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionRef {
+    pub id: String,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SessionDetail {
     pub session: SessionListItem,
     pub cwd: Option<String>,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub git_branch: Option<String>,
+    pub git_commit: Option<String>,
+    /// "logged" by the agent, or "observed" by Palinex during a scan.
+    pub git_source: Option<String>,
+    pub parent: Option<SessionRef>,
+    pub children: Vec<SessionListItem>,
     pub events: Vec<EventItem>,
+    /// Results after this page of calls on this page.
+    pub later_results: Vec<EventItem>,
     pub event_total: i64,
     pub event_offset: i64,
     pub event_limit: i64,
@@ -995,9 +1042,47 @@ pub fn list_sessions_page_filtered(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<SessionListItem>, bool)> {
-    list_sessions_page_scoped(
-        conn, source, project_id, quality, None, None, None, None, limit, offset,
-    )
+    let scope = SessionScope {
+        source,
+        project_id,
+        quality,
+        ..Default::default()
+    };
+    list_sessions_page_scoped(conn, &scope, limit, offset)
+}
+
+/// Columns of a `SessionListItem`, for `sessions s` and its project `p`.
+const SESSION_COLUMNS: &str = "s.id, s.source_name, p.name, s.title, s.primary_model, \
+     s.started_at, s.ended_at, s.message_count, s.tool_call_count, s.input_tokens, \
+     s.output_tokens, s.estimated_cost_usd, \
+     EXISTS (SELECT 1 FROM model_usage mu WHERE mu.session_id = s.id \
+        AND mu.pricing_status = 'unknown_model' \
+        AND mu.input_tokens + mu.output_tokens + mu.cache_read_tokens + mu.cache_write_tokens > 0), \
+     s.correction_signals, s.error_signals, s.parent_session_id, s.parent_kind, \
+     (SELECT COUNT(*) FROM sessions c \
+      WHERE c.parent_session_id = s.id AND c.parent_kind = 'subagent')";
+
+fn read_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionListItem> {
+    Ok(SessionListItem {
+        id: r.get(0)?,
+        source_name: r.get(1)?,
+        project_name: r.get(2)?,
+        title: r.get(3)?,
+        primary_model: r.get(4)?,
+        started_at: r.get(5)?,
+        ended_at: r.get(6)?,
+        message_count: r.get(7)?,
+        tool_call_count: r.get(8)?,
+        input_tokens: r.get(9)?,
+        output_tokens: r.get(10)?,
+        estimated_cost_usd: r.get(11)?,
+        unpriced: r.get(12)?,
+        correction_signals: r.get(13)?,
+        error_signals: r.get(14)?,
+        parent_session_id: r.get(15)?,
+        parent_kind: r.get(16)?,
+        child_count: r.get(17)?,
+    })
 }
 
 /// Session that holds an event, so an evidence reference can be opened.
@@ -1013,27 +1098,19 @@ pub fn session_of_event(conn: &Connection, event_id: i64) -> Result<Option<(Stri
     }
 }
 
-/// Fetch a page of sessions with source, project, quality and optional inclusive
-/// UTC date bounds on `sessions.started_at`.
-#[allow(clippy::too_many_arguments)]
+/// Fetch a page of the sessions in a scope.
 pub fn list_sessions_page_scoped(
     conn: &Connection,
-    source: Option<&str>,
-    project_id: Option<i64>,
-    quality: Option<&str>,
-    from: Option<&str>,
-    to: Option<&str>,
-    text: Option<&str>,
-    sort: Option<&str>,
+    scope: &SessionScope<'_>,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<SessionListItem>, bool)> {
     let limit = limit.max(1);
     let offset = offset.max(0);
     let fetch_limit = limit.saturating_add(1);
-    let from_day = normalize_day(from);
-    let to_day = normalize_day(to);
-    let quality_clause = match quality.unwrap_or("").trim().to_lowercase().as_str() {
+    let from_day = normalize_day(scope.from);
+    let to_day = normalize_day(scope.to);
+    let quality_clause = match scope.quality.unwrap_or("").trim().to_lowercase().as_str() {
         "unassociated" => " AND s.project_id IS NULL",
         "missing_timestamps" => " AND (s.started_at IS NULL OR s.started_at = '')",
         "unknown_model" => " AND (s.primary_model IS NULL OR s.primary_model = '' OR s.primary_model = 'unknown' OR s.primary_model = '<synthetic>')",
@@ -1044,22 +1121,30 @@ pub fn list_sessions_page_scoped(
         "explicit_project" => " AND s.project_provenance = 'explicit_cwd'",
         _ => "",
     };
-    let order = match sort.unwrap_or("") {
+    let nest_clause = if scope.nest {
+        " AND NOT (COALESCE(s.parent_kind, '') = 'subagent' AND EXISTS (
+             SELECT 1 FROM sessions up
+             WHERE up.id = s.parent_session_id AND up.project_id IS s.project_id
+               AND (?3 IS NULL OR substr(up.started_at,1,10) >= ?3)
+               AND (?4 IS NULL OR substr(up.started_at,1,10) <= ?4)))"
+    } else {
+        ""
+    };
+    let order = match scope.sort.unwrap_or("") {
+        _ if scope.parent.is_some() => "COALESCE(s.started_at, '') ASC,",
         "cost" => "s.estimated_cost_usd DESC,",
         "errors" => "s.error_signals DESC,",
         "corrections" => "s.correction_signals DESC,",
         "tokens" => "(s.input_tokens + s.output_tokens) DESC,",
         _ => "",
     };
-    let text = text
+    let text = scope
+        .text
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase);
     let sql = format!(
-        "SELECT
-            s.id, s.source_name, p.name, s.title, s.primary_model, s.started_at,
-            s.message_count, s.tool_call_count, s.input_tokens, s.output_tokens,
-            s.estimated_cost_usd, s.correction_signals, s.error_signals
+        "SELECT {SESSION_COLUMNS}
          FROM sessions s
          LEFT JOIN project_identity pi ON pi.project_id = s.project_id
          LEFT JOIN projects p ON p.id = COALESCE(pi.canonical_project_id, s.project_id)
@@ -1068,7 +1153,8 @@ pub fn list_sessions_page_scoped(
            AND (?3 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) >= ?3))
            AND (?4 IS NULL OR (s.started_at IS NOT NULL AND s.started_at != '' AND substr(s.started_at,1,10) <= ?4))
            AND (?7 IS NULL OR instr(lower(COALESCE(s.title,'') || ' ' || COALESCE(p.name,'') || ' ' || COALESCE(s.primary_model,'')), ?7) > 0)
-           {quality_clause}
+           AND (?8 IS NULL OR (s.parent_session_id = ?8 AND s.parent_kind = 'subagent'))
+           {quality_clause}{nest_clause}
          ORDER BY {order} COALESCE(s.started_at, '') DESC, s.id ASC
          LIMIT ?5 OFFSET ?6"
     );
@@ -1076,31 +1162,16 @@ pub fn list_sessions_page_scoped(
     let mut rows = stmt
         .query_map(
             params![
-                source,
-                project_id,
+                scope.source,
+                scope.project_id,
                 from_day,
                 to_day,
                 fetch_limit,
                 offset,
-                text
+                text,
+                scope.parent
             ],
-            |r| {
-                Ok(SessionListItem {
-                    id: r.get(0)?,
-                    source_name: r.get(1)?,
-                    project_name: r.get(2)?,
-                    title: r.get(3)?,
-                    primary_model: r.get(4)?,
-                    started_at: r.get(5)?,
-                    message_count: r.get(6)?,
-                    tool_call_count: r.get(7)?,
-                    input_tokens: r.get(8)?,
-                    output_tokens: r.get(9)?,
-                    estimated_cost_usd: r.get(10)?,
-                    correction_signals: r.get(11)?,
-                    error_signals: r.get(12)?,
-                })
-            },
+            read_session,
         )?
         .collect::<Result<Vec<_>, _>>()?;
     let has_more = rows.len() as i64 > limit;
@@ -1126,6 +1197,68 @@ pub fn get_session_detail(conn: &Connection, session_id: &str) -> Result<Option<
     get_session_detail_paginated(conn, session_id, 500, 0)
 }
 
+/// Columns of an `EventItem`.
+const EVENT_COLUMNS: &str = "id, seq, timestamp, role, event_type, model, content, tool_name, \
+     is_error, input_tokens, output_tokens, \
+     EXISTS (SELECT 1 FROM event_bodies b WHERE b.event_id = events.id), full_len, tool_call_id";
+
+fn read_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventItem> {
+    Ok(EventItem {
+        id: r.get(0)?,
+        seq: r.get(1)?,
+        timestamp: r.get(2)?,
+        role: r.get(3)?,
+        event_type: r.get(4)?,
+        model: r.get(5)?,
+        content: r.get(6)?,
+        tool_name: r.get(7)?,
+        is_error: r.get(8)?,
+        input_tokens: r.get(9)?,
+        output_tokens: r.get(10)?,
+        is_cut: r.get(11)?,
+        full_len: r.get(12)?,
+        tool_call_id: r.get(13)?,
+    })
+}
+
+/// Results of the calls on a page that come after the page. Agents run calls
+/// at the same time, so a page can end between a call and its result.
+fn later_results(conn: &Connection, session: &str, page: &[EventItem]) -> Result<Vec<EventItem>> {
+    let ids = |kind: &str| {
+        page.iter()
+            .filter(|e| e.event_type == kind)
+            .filter_map(|e| e.tool_call_id.as_deref())
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let results = ids("tool_result");
+    let mut open = ids("tool_use");
+    open.retain(|id| !results.contains(id));
+    let Some(last) = page.last().filter(|_| !open.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events
+         WHERE session_id = ?1 AND seq > ?2 AND event_type = 'tool_result'
+         ORDER BY seq LIMIT 200"
+    ))?;
+    let rows = stmt.query_map(params![session, last.seq], read_event)?;
+    let mut found = Vec::new();
+    for event in rows {
+        let event = event?;
+        if event
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|id| open.remove(id))
+        {
+            found.push(event);
+        }
+        if open.is_empty() {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 pub fn get_session_detail_paginated(
     conn: &Connection,
     session_id: &str,
@@ -1134,84 +1267,71 @@ pub fn get_session_detail_paginated(
 ) -> Result<Option<SessionDetail>> {
     let limit = limit.max(1);
     let offset = offset.max(0);
-    let session_row = conn.query_row(
-        "SELECT
-            s.id, s.source_name, p.name, s.title, s.primary_model, s.started_at,
-            s.message_count, s.tool_call_count, s.input_tokens, s.output_tokens,
-            s.estimated_cost_usd, s.correction_signals, s.error_signals, s.cwd
-         FROM sessions s
-         LEFT JOIN projects p ON p.id = s.project_id
-         WHERE s.id = ?1",
-        params![session_id],
-        |r| {
-            Ok((
-                SessionListItem {
-                    id: r.get(0)?,
-                    source_name: r.get(1)?,
-                    project_name: r.get(2)?,
-                    title: r.get(3)?,
-                    primary_model: r.get(4)?,
-                    started_at: r.get(5)?,
-                    message_count: r.get(6)?,
-                    tool_call_count: r.get(7)?,
-                    input_tokens: r.get(8)?,
-                    output_tokens: r.get(9)?,
-                    estimated_cost_usd: r.get(10)?,
-                    correction_signals: r.get(11)?,
-                    error_signals: r.get(12)?,
-                },
-                r.get::<_, Option<String>>(13)?,
-            ))
-        },
-    );
-
-    let (session, cwd) = match session_row {
-        Ok(v) => v,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT {SESSION_COLUMNS}, s.cwd, s.cache_read_tokens, s.cache_write_tokens,
+                        s.git_branch, s.git_commit, s.git_source, up.title, up.id
+                 FROM sessions s
+                 LEFT JOIN project_identity pi ON pi.project_id = s.project_id
+                 LEFT JOIN projects p ON p.id = COALESCE(pi.canonical_project_id, s.project_id)
+                 LEFT JOIN sessions up ON up.id = s.parent_session_id
+                 WHERE s.id = ?1"
+            ),
+            params![session_id],
+            |r| {
+                let title = r.get(24)?;
+                let parent: Option<String> = r.get(25)?;
+                Ok(SessionDetail {
+                    session: read_session(r)?,
+                    cwd: r.get(18)?,
+                    cache_read_tokens: r.get(19)?,
+                    cache_write_tokens: r.get(20)?,
+                    git_branch: r.get(21)?,
+                    git_commit: r.get(22)?,
+                    git_source: r.get(23)?,
+                    parent: parent.map(|id| SessionRef { id, title }),
+                    children: Vec::new(),
+                    events: Vec::new(),
+                    later_results: Vec::new(),
+                    event_total: 0,
+                    event_offset: offset,
+                    event_limit: limit,
+                    has_more_events: false,
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut detail) = found else {
+        return Ok(None);
     };
+    if detail.session.child_count > 0 {
+        let scope = SessionScope {
+            parent: Some(session_id),
+            ..Default::default()
+        };
+        detail.children = list_sessions_page_scoped(conn, &scope, 1_000, 0)?.0;
+    }
 
-    let event_total: i64 = conn.query_row(
+    detail.event_total = conn.query_row(
         "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type != 'usage'",
         params![session_id],
         |r| r.get(0),
     )?;
-
-    let mut ev_stmt = conn.prepare(
-        "SELECT seq, timestamp, role, event_type, model, content, tool_name, is_error, input_tokens, output_tokens
-         FROM events
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events
          WHERE session_id = ?1 AND event_type != 'usage'
          ORDER BY seq ASC
-         LIMIT ?2 OFFSET ?3",
-    )?;
-    let events = ev_stmt
-        .query_map(params![session_id, limit, offset], |r| {
-            Ok(EventItem {
-                seq: r.get(0)?,
-                timestamp: r.get(1)?,
-                role: r.get(2)?,
-                event_type: r.get(3)?,
-                model: r.get(4)?,
-                content: r.get(5)?,
-                tool_name: r.get(6)?,
-                is_error: r.get::<_, i64>(7)? != 0,
-                input_tokens: r.get(8)?,
-                output_tokens: r.get(9)?,
-            })
-        })?
+         LIMIT ?2 OFFSET ?3"
+    ))?;
+    detail.events = stmt
+        .query_map(params![session_id, limit, offset], read_event)?
         .collect::<Result<Vec<_>, _>>()?;
-
-    let has_more_events = offset.saturating_add(events.len() as i64) < event_total;
-
-    Ok(Some(SessionDetail {
-        session,
-        cwd,
-        events,
-        event_total,
-        event_offset: offset,
-        event_limit: limit,
-        has_more_events,
-    }))
+    detail.has_more_events = offset.saturating_add(detail.events.len() as i64) < detail.event_total;
+    if detail.has_more_events {
+        detail.later_results = later_results(conn, session_id, &detail.events)?;
+    }
+    Ok(Some(detail))
 }
 
 pub fn search_events(conn: &Connection, query: &str, limit: i64) -> Result<Vec<SearchHit>> {

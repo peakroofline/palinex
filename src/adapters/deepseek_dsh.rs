@@ -484,7 +484,12 @@ fn index_dsh_jsonl_file(
 
         let ev_ts = record_ts;
         let ev_err = find_dsh_is_error(&nodes);
-        let result_call_id = find_dsh_call_id(&nodes, event_type == "tool_result");
+        // The message has an id of its own beside the id of the call.
+        let source_id = &val["data"]["message"]["source"]["callId"];
+        let result_call_id = source_id
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| find_dsh_call_id(&nodes, event_type == "tool_result"));
 
         let thinking = nodes
             .iter()

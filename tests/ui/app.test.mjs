@@ -26,6 +26,7 @@ function load(storage = {}) {
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
   });
   context.window = context;
+  vm.runInContext(read("session.js"), context);
   vm.runInContext(read("app.js"), context);
   return context;
 }
@@ -151,31 +152,20 @@ test("a long command is shortened to the part that matters", () => {
   assert.equal(short(null), "—");
 });
 
-test("a replay shows each answer at its recorded time", () => {
+test("a running test shows which answers are in and which are open", () => {
   const ui = app(null);
   ui.view = "experiments";
-  const row = (model, task_id, status, ms) => ({ model, task_id, attempt: 1, status, latency_ms: ms, cost_usd: 0.01 });
+  const row = (model, task_id, status) => ({ model, task_id, attempt: 1, status, latency_ms: 1000, cost_usd: 0.01 });
   ui.arenaDetail = {
-    run: { models: ["a/slow", "a/quick"], status: "completed", attempts_per_task: 1 },
+    run: { models: ["a/slow", "a/quick"], status: "running", attempts_per_task: 1, concurrency: 1 },
     tasks: [{ id: 1 }, { id: 2 }],
-    results: [row("a/slow", 1, "passed", 8000), row("a/slow", 2, "failed", 2000), row("a/quick", 1, "passed", 1000), row("a/quick", 2, "passed", 1000)],
+    results: [row("a/slow", 1, "failed"), row("a/quick", 1, "passed")],
   };
-  assert.equal(ui.raceLength(), 10);
-  ui.racePlaying = true;
-  ui.raceClock = 2;
   const states = () => Array.from(ui.raceLanes(), (l) => Array.from(l.cells, (c) => c.state).join(" "));
-  assert.deepEqual(states(), ["running pending", "passed passed"]);
-  assert.equal(ui.raceLanes()[1].place, 1);
-  // Home shows its own run, with nothing left open when a run has ended early.
-  ui.view = "home";
-  ui.homeRace = { run: { models: ["a/slow", "a/quick"], status: "cancelled", concurrency: 2 }, tasks: [{ id: 1 }], results: [row("a/slow", 1, "passed", 1)] };
-  ui.racePlaying = false;
-  assert.deepEqual(states(), ["passed", "pending"]);
-  ui.view = "experiments";
-  ui.racePlaying = true;
-  ui.raceClock = 10;
-  assert.deepEqual(states(), ["passed failed", "passed passed"]);
-  assert.equal(ui.raceLanes()[0].place, 2);
+  assert.deepEqual(states(), ["failed running", "passed pending"]);
+  // Nothing stays open when a run has ended early.
+  ui.arenaDetail.run.status = "cancelled";
+  assert.deepEqual(states(), ["failed pending", "passed pending"]);
 });
 
 test("an agent that cannot start does not spoil the comparison", () => {
@@ -440,4 +430,132 @@ test("Trends measures tokens or requests, and credits work and commits", () => {
   assert.equal(T.change(1), "same");
   assert.equal(T.modelName("claude-opus-5-5"), "Claude Opus 5.5");
   assert.equal(T.modelName("auto"), "Nexus router");
+});
+
+function loadSession() {
+  const context = vm.createContext({});
+  vm.runInContext(read("session.js") + "\nglobalThis.__session = PalinexSession;", context);
+  return context.__session;
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test("a message shows its formatting", () => {
+  const { markdown } = loadSession();
+  assert.equal(markdown("# Plan\nUse **two** `a*b*` steps"), '<p class="md-heading md-h1">Plan</p><p>Use <strong>two</strong> <code>a*b*</code> steps</p>');
+  assert.equal(markdown("- one\n  - inner\n- two"), "<ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul>");
+  assert.equal(markdown("3. c\n4. d"), '<ol start="3"><li>c</li><li>d</li></ol>');
+  assert.equal(markdown("```js\nif (a < b) *x*\n```"), "<pre><code>if (a &lt; b) *x*</code></pre>");
+  assert.equal(markdown("```\nnot closed"), "<pre><code>not closed</code></pre>");
+  assert.match(markdown("| a | b |\n|---|---|\n| 1 | 2 |"), /<th>a<\/th>.*<td>2<\/td>/);
+  assert.match(markdown("See https://a.test/x?y=1&z=2."), /href="https:\/\/a\.test\/x\?y=1&amp;z=2" target="_blank" rel="noopener noreferrer">[^<]*<\/a>\.</);
+  assert.equal(markdown("snake_case_name and 2 * 3 * 4"), "<p>snake_case_name and 2 * 3 * 4</p>");
+});
+
+test("a log cannot put HTML in the page", () => {
+  const { markdown, inputHtml } = loadSession();
+  const attacks = [
+    "<img src=x onerror=alert(1)>",
+    "# <script>alert(1)</script>",
+    "[x](javascript:alert(1))",
+    '[x](https://a.test/"onmouseover="alert(1))',
+    '[" onclick="alert(1)](C:/a"onclick="b)',
+    "`<b>` **<i>x</i>** | <u> |\n|--|--|\n| <s> | y |",
+    "- <svg onload=alert(1)>\n> <iframe>",
+    "\u00000\u0000 `<img src=x>` \u00001\u0000",
+    'https://a.test/`"><img src=x onerror=alert(1)>`',
+    "```<script>\n</code></pre><script>alert(1)</script>\n```",
+  ];
+  const allowed = /^<\/?(p|br|code|pre|strong|em|del|ul|ol|li|hr|blockquote|div|table|thead|tbody|tr|th|td)>$|^<p class="md-heading md-h\d">$|^<div class="md-table">$|^<code title="[^"<>]*">$|^<a href="https?:\/\/[^"<>\s]*" target="_blank" rel="noopener noreferrer">$|^<\/a>$/;
+  for (const text of attacks) {
+    for (const tag of markdown(text).match(/<[^>]*>?/g) || []) assert.match(tag, allowed, text);
+    for (const [name, input] of [["Bash", { command: text }], ["Edit", { old_string: text, new_string: "x" }], ["Other", { [text]: text }], ["Other", text]]) {
+      const html = inputHtml(name, typeof input === "string" ? input : JSON.stringify(input));
+      for (const tag of html.match(/<[^>]*>?/g) || []) assert.match(tag, /^<\/?(b|span)>$|^<span class="diff-(add|del|gap|same)">$/, text);
+    }
+  }
+});
+
+test("a tool call of any agent reads as one line", () => {
+  const { summarize } = loadSession();
+  const line = (name, args, cwd = "C:\\work\\demo") => {
+    const { kind, text } = summarize(name, typeof args === "string" ? args : JSON.stringify(args), cwd);
+    return `${kind}: ${text}`;
+  };
+  assert.equal(line("Bash", { command: "cargo test\necho done", description: "x" }), "Run: cargo test");
+  assert.equal(line("shell", { command: ["bash", "-lc", "make"] }), "Run: make");
+  assert.equal(line("run_command", { CommandLine: "npm test", Cwd: "/x" }), "Run: npm test");
+  assert.equal(line("Read", { file_path: "C:\\work\\demo\\src\\a.rs" }), "Read: src/a.rs");
+  assert.equal(line("edit", { filePath: "/other/b.rs", oldString: "a", newString: "b" }), "Edit: /other/b.rs");
+  assert.equal(line("Grep", { pattern: "fn main", path: "C:/work/demo/src" }), "Search: fn main in src");
+  assert.equal(line("Agent", { description: "Find it", prompt: "long" }), "Agent: Find it");
+  assert.equal(line("file_system.write_file", { path: "a.md", content: "x" }), "Write: a.md");
+  assert.equal(line("apply_patch", "*** Begin Patch\n*** Update File: a.rs\n*** Add File: b.rs\n"), "Edit: a.rs and 1 more");
+  assert.equal(line("my_tool", { query: "cats" }), ": cats");
+  // The preview of a long call is cut in the middle of a value.
+  assert.equal(line("Write", '{"file_path":"/x/a.md","content":"abc'), "Write: /x/a.md");
+  assert.equal(line("Bash", '{"command":"echo \\"a: b\\" \\'), 'Run: echo "a: b"');
+  assert.equal(line("Bash", '{"command":"echo {\\"a\\": 1, \\"b\\": \\"x'), 'Run: echo {"a": 1, "b": "x');
+  assert.equal(summarize("Write", '{"content":"abc').noFile, true);
+});
+
+test("an edit shows only the changed lines", () => {
+  const { editRows, lineDiff } = loadSession();
+  assert.deepEqual(plain(lineDiff("a\nb\nc", "a\nx\nc")), [[" ", "a"], ["-", "b"], ["+", "x"], [" ", "c"]]);
+  assert.deepEqual(plain(lineDiff("", "new")), [["+", "new"]]);
+  const before = Array.from({ length: 40 }, (_, i) => "line " + i);
+  const after = before.with(20, "changed");
+  const rows = editRows("Edit", JSON.stringify({ old_string: before.join("\n"), new_string: after.join("\n") }));
+  assert.equal(rows.length, 8);
+  assert.equal(editRows("Read", "{}"), null);
+  assert.equal(editRows("MultiEdit", JSON.stringify({ edits: [{ old_string: "a", new_string: "b" }, { old_string: "c", new_string: "d" }] })).length, 5);
+});
+
+test("calls join their results, and a subagent joins the call that started it", () => {
+  const { buildBlocks } = loadSession();
+  const at = (s) => new Date(Date.UTC(2026, 0, 5, 10, 0, s)).toISOString();
+  let id = 0;
+  const event = (event_type, s, more) => ({ id: ++id, seq: id, event_type, role: event_type === "tool_result" ? "tool" : "assistant", timestamp: at(s), content: "", ...more });
+  const detail = {
+    cwd: "/work",
+    events: [
+      event("message", 0, { role: "user", content: "<env_context>x</env_context>\nFix it" }),
+      event("thinking", 1, { content: "Hm" }),
+      event("tool_use", 2, { tool_name: "Bash", tool_call_id: "a", content: '{"command":"one"}' }),
+      event("tool_use", 2, { tool_name: "Agent", tool_call_id: "b", content: '{"prompt":"two"}' }),
+      event("tool_result", 6, { tool_call_id: "b", content: "B" }),
+      event("tool_use", 7, { tool_name: "read", content: '{"path":"/work/a"}' }),
+      event("tool_result", 8, { tool_name: "read", content: "C", is_error: true }),
+      event("message", 9, { content: "Done" }),
+    ],
+    later_results: [event("tool_result", 62, { tool_call_id: "a", content: "A" })],
+    children: [{ id: "claude:s1:subagent:agent-a1b2c3", started_at: at(3) }],
+  };
+  const blocks = buildBlocks(detail);
+  assert.deepEqual(plain(blocks.map((b) => b.type)), ["note", "message", "note", "tools", "message"]);
+  assert.equal(blocks[1].text, "Fix it");
+  const [one, two, three] = blocks[3].calls;
+  assert.deepEqual([one.result.content, two.result.content, three.result.content], ["A", "B", "C"]);
+  assert.deepEqual([one.took, two.took, three.took], ["1 min", "4.0 s", "1.0 s"]);
+  assert.deepEqual([one.together, three.together, three.failed], [2, undefined, true]);
+  assert.equal(two.children[0].id, "claude:s1:subagent:agent-a1b2c3");
+  assert.equal(one.children.length, 0);
+
+  // One call can start two subagents, and an id can come back in a session.
+  const again = buildBlocks({
+    events: [
+      event("tool_use", 1, { tool_name: "invoke_subagent", tool_call_id: "a", content: "{}" }),
+      event("tool_result", 2, { tool_call_id: "a", content: "started child-one and child-two" }),
+      event("tool_use", 3, { tool_name: "read", tool_call_id: "a", content: '{"path":"x"}' }),
+      event("tool_result", 4, { tool_call_id: "a", content: "second" }),
+    ],
+    children: [{ id: "antigravity:child-one", started_at: at(2) }, { id: "antigravity:child-two", started_at: at(2) }],
+  })[0].calls;
+  assert.deepEqual(plain(again.map((c) => [c.children.length, c.result.content.slice(0, 7)])), [[2, "started"], [0, "second"]]);
+});
+
+test("a cost without a known price is not zero dollars", () => {
+  const ui = app();
+  assert.equal(ui.sessionCost({ estimated_cost_usd: 0, unpriced: true }), "no price");
+  assert.equal(ui.sessionCost({ estimated_cost_usd: 1.2, unpriced: true }), "$1.20+");
+  assert.equal(ui.sessionCost({ estimated_cost_usd: 1.2, unpriced: false }), "$1.20");
 });
