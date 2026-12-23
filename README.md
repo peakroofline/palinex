@@ -45,13 +45,12 @@ cargo build --release
 Start Palinex:
 
 ```bash
-./target/release/palinex --demo   # synthetic data, reads nothing of yours
-./target/release/palinex          # your history
+./target/release/palinex
 ```
 
-On Windows, use `.\target\release\palinex.exe`.
+On Windows, use `.\target\release\palinex.exe`. Palinex also reads the agents that you use in WSL. See [WSL](./docs/configuration.md#wsl).
 
-Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. Later scans read only the changes.
+Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. Home shows its progress, and a short guide that you can hide. Later scans read only the changes.
 
 ## The dashboard
 
@@ -66,9 +65,9 @@ Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`
 
 ```bash
 palinex                      # scan, then open the dashboard
-palinex --demo               # open the dashboard with synthetic data
 palinex --no-scan            # open the dashboard without a scan
 palinex scan                 # scan, then stop
+palinex scan --wsl           # on Windows: also start and read stopped WSL systems
 palinex status               # show what Palinex knows about this project
 palinex resume               # print a handoff for this project
 palinex recall "<query>"     # find earlier commands, fixes and decisions
@@ -85,6 +84,8 @@ The project commands use the project of the current folder, also in subfolders a
 claude mcp add palinex -- palinex mcp    # Claude Code
 codex mcp add palinex -- palinex mcp     # Codex
 ```
+
+These commands work when `palinex` is on your `PATH`. The guide on Home and `palinex init` show them with the full path of your binary.
 
 The agent gets two tools. `palinex_context` gives project context at the start of a task. `palinex_recall` finds a fix when a command fails. The answers contain only data from the project in the current folder.
 

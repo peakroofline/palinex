@@ -2,11 +2,11 @@
 
 ```bash
 palinex                                         # Scan local sources and start the dashboard on 127.0.0.1:8472
-palinex --demo                                  # Launch with a synthetic demo workspace (isolated temp DB, skips local scan)
 palinex --no-scan                               # Skip the startup scan and serve cached data immediately
 palinex --port <PORT>                           # Bind a specific loopback port
 palinex --no-open                               # Start the server without opening the browser
 palinex scan                                    # Run an incremental scan and exit
+palinex scan --wsl                              # On Windows: also start the WSL systems that are stopped, and read them
 palinex status [--project-id <id>] [--json]     # Show canonical project intelligence for the current directory
 palinex resume [--task "<desc>"] [--session <id>] [--budget compact|standard|detailed] [--copy] [--json]
                                                 # Print a task-focused deterministic offline handoff brief
@@ -28,5 +28,7 @@ palinex --version                               # Print the crate version
 claude mcp add palinex -- palinex mcp    # Claude Code
 codex mcp add palinex -- palinex mcp     # Codex
 ```
+
+If `palinex` is not on your `PATH`, run `palinex init`. It prints these commands with the full path of the binary, also before the first scan.
 
 The agent can call `palinex_context` at the start of a task and `palinex_recall` when a command fails. Answers come from the local index and cover only the project in the working directory. The text an agent receives becomes part of its conversation, so it reaches that agent's model provider. Secrets are redacted first, and general chat messages are not offered as project rules.

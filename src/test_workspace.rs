@@ -1,31 +1,11 @@
-//! Synthetic, zero-PII demo database seeder for Palinex.
+//! Synthetic data for the dashboard tests. It is not in release builds.
 //!
-//! Populates a self-contained, judge-ready workspace inside a single SQLite
-//! transaction when the database has zero sessions:
-//! - 3 synthetic projects (`acme-api`, `py-billing`, `web-console`)
-//! - 42 synthetic sessions across 6 sources over the last 120 days, with a
-//!   source-mix shift toward `claude_code` demonstrating Simpson's paradox in
-//!   tool calls per session
-//! - Repeated file reads, recurring tool errors, fail->pass test transitions,
-//!   and populated `event_metadata` / `session_intervention_metrics`
-//! - 1 pre-generated `generated_artifacts` draft (`AGENTS.md` for `acme-api`)
-//! - 2 validated benchmarks (3 NL-synthetic Python/JSON tasks + 2 session-derived
-//!   Rust tasks)
-//! - 1 personalized parametric benchmark (6 validated tasks generated from the
-//!   deterministic template catalog, each with oracle + mutant checks)
-//! - 2 completed 3-model `arena_runs` + 27 `arena_results` rows; the
-//!   personalized run uses complementary pass/fail patterns so the Matched
-//!   Leaderboard and Escalation Policy Simulator show real positive savings
-//! - 1 completed Context A/B run (2 linked `arena_runs` + 24 `arena_results`)
-//!   on the personalized suite: baseline passes 5/6 tasks and the optimized
-//!   `AGENTS.md` checklist run passes 6/6 tasks, with 2 attempts per task so
-//!   all four evaluation-integrity pills are green immediately in `--demo`
-//! - 2 `environments` rows (reconstruction-ready synthetic demo candidate and
-//!   derived candidate; both clearly marked demo/synthetic because no local
-//!   checkout exists on disk)
-//!
-//! Integration note: add `mod demo_mode;` in `src/main.rs` and call
-//! `crate::demo_mode::seed_demo_database(&mut conn)?` when demo mode is enabled.
+//! `palinex seed-test-data` fills an empty database with:
+//! - 3 projects and 42 sessions of 6 agents over the last 120 days, with
+//!   repeated file reads, repeated tool errors and test fixes
+//! - 1 draft `AGENTS.md` and 3 benchmarks with 11 checked tasks
+//! - 2 finished tests of 3 models, and 1 test with and without context
+//! - 2 environments, and commits for Trends
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, NaiveDate, Utc};
@@ -51,7 +31,7 @@ use crate::optimizer::{
 use crate::pricing;
 use crate::provenance::write_session_provenance;
 
-const DEMO_BASE_COMMIT: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+const TEST_BASE_COMMIT: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 
 const MODELS_ARENA: [&str; 3] = [
     "accounts/fireworks/models/deepseek-v3p1",
@@ -171,77 +151,77 @@ fn build_session_specs() -> Vec<SessionSpec> {
     // -----------------------------------------------------------------------
     let recent_claude: [(&str, ProjectKind, &str, i64, SessionScenario); 11] = [
         (
-            "demo:claude_code:01",
+            "seed:claude_code:01",
             ProjectKind::AcmeApi,
             "Fix retry delay clamp and verify client tests",
             2,
             SessionScenario::FailToPassTest,
         ),
         (
-            "demo:claude_code:02",
+            "seed:claude_code:02",
             ProjectKind::AcmeApi,
             "Audit backoff jitter in API client",
             4,
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:claude_code:03",
+            "seed:claude_code:03",
             ProjectKind::PyBilling,
             "Fix JWT leeway validation in billing auth",
             6,
             SessionScenario::FailToPassTest,
         ),
         (
-            "demo:claude_code:04",
+            "seed:claude_code:04",
             ProjectKind::AcmeApi,
             "Refactor bearer header parser with unit tests",
             8,
             SessionScenario::HumanCorrection,
         ),
         (
-            "demo:claude_code:05",
+            "seed:claude_code:05",
             ProjectKind::PyBilling,
             "Investigate duplicate invoice webhook handling",
             10,
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:claude_code:06",
+            "seed:claude_code:06",
             ProjectKind::AcmeApi,
             "Patch circuit-breaker error propagation",
             12,
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:claude_code:07",
+            "seed:claude_code:07",
             ProjectKind::WebConsole,
             "Polish live arena comparison table sorting",
             14,
             SessionScenario::StandardWork,
         ),
         (
-            "demo:claude_code:08",
+            "seed:claude_code:08",
             ProjectKind::AcmeApi,
             "Harden timeout handling in acme-api client",
             17,
             SessionScenario::FailToPassTest,
         ),
         (
-            "demo:claude_code:09",
+            "seed:claude_code:09",
             ProjectKind::PyBilling,
             "Add currency normalization for settlement batch",
             20,
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:claude_code:10",
+            "seed:claude_code:10",
             ProjectKind::WebConsole,
             "Update environment readiness badge colors",
             23,
             SessionScenario::StandardWork,
         ),
         (
-            "demo:claude_code:11",
+            "seed:claude_code:11",
             ProjectKind::AcmeApi,
             "Trace connection pool exhaustion in client",
             26,
@@ -283,7 +263,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
 
     let recent_other: [SessionTuple<'_>; 9] = [
         (
-            "demo:gemini_cli:01",
+            "seed:gemini_cli:01",
             "gemini_cli",
             ProjectKind::WebConsole,
             "Inspect bundle splitting for dashboard charts",
@@ -293,7 +273,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:gemini_cli:02",
+            "seed:gemini_cli:02",
             "gemini_cli",
             ProjectKind::PyBilling,
             "Check JWT signature verification edge cases",
@@ -303,7 +283,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:gemini_cli:03",
+            "seed:gemini_cli:03",
             "gemini_cli",
             ProjectKind::AcmeApi,
             "Review rate-limit header parsing in client",
@@ -313,7 +293,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:opencode:01",
+            "seed:opencode:01",
             "opencode",
             ProjectKind::AcmeApi,
             "Add structured error codes for API retries",
@@ -323,7 +303,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:opencode:02",
+            "seed:opencode:02",
             "opencode",
             ProjectKind::PyBilling,
             "Verify ledger rounding on multi-line invoices",
@@ -333,7 +313,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::FailToPassTest,
         ),
         (
-            "demo:opencode:03",
+            "seed:opencode:03",
             "opencode",
             ProjectKind::WebConsole,
             "Fix keyboard focus ring in artifact diff modal",
@@ -343,7 +323,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:antigravity:01",
+            "seed:antigravity:01",
             "antigravity",
             ProjectKind::WebConsole,
             "Update telemetry coverage tooltip wording",
@@ -353,7 +333,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:cursor:01",
+            "seed:cursor:01",
             "cursor",
             ProjectKind::PyBilling,
             "Add mypy type hints to billing export",
@@ -363,7 +343,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:codex_cli:01",
+            "seed:codex_cli:01",
             "codex_cli",
             ProjectKind::AcmeApi,
             "Benchmark JSON serialization throughput",
@@ -407,7 +387,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
     // -----------------------------------------------------------------------
     let earlier_specs: [SessionTuple<'_>; 20] = [
         (
-            "demo:claude_code:12",
+            "seed:claude_code:12",
             "claude_code",
             ProjectKind::AcmeApi,
             "Initial retry middleware scaffolding",
@@ -417,7 +397,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:claude_code:13",
+            "seed:claude_code:13",
             "claude_code",
             ProjectKind::PyBilling,
             "Implement JWT token refresh endpoint",
@@ -427,7 +407,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::FailToPassTest,
         ),
         (
-            "demo:claude_code:14",
+            "seed:claude_code:14",
             "claude_code",
             ProjectKind::AcmeApi,
             "Add integration test harness for API client",
@@ -437,7 +417,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::HumanCorrection,
         ),
         (
-            "demo:gemini_cli:04",
+            "seed:gemini_cli:04",
             "gemini_cli",
             ProjectKind::PyBilling,
             "Inspect invoice tax line rounding",
@@ -447,7 +427,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:gemini_cli:05",
+            "seed:gemini_cli:05",
             "gemini_cli",
             ProjectKind::AcmeApi,
             "Trace request ID header propagation",
@@ -457,7 +437,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:gemini_cli:06",
+            "seed:gemini_cli:06",
             "gemini_cli",
             ProjectKind::PyBilling,
             "Add CLI flag for dry-run billing export",
@@ -467,7 +447,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:gemini_cli:07",
+            "seed:gemini_cli:07",
             "gemini_cli",
             ProjectKind::AcmeApi,
             "Document client timeout defaults",
@@ -477,7 +457,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:gemini_cli:08",
+            "seed:gemini_cli:08",
             "gemini_cli",
             ProjectKind::PyBilling,
             "Verify webhook HMAC signature check",
@@ -487,7 +467,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:gemini_cli:09",
+            "seed:gemini_cli:09",
             "gemini_cli",
             ProjectKind::AcmeApi,
             "Clean up unused client error variants",
@@ -497,7 +477,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:opencode:04",
+            "seed:opencode:04",
             "opencode",
             ProjectKind::AcmeApi,
             "Add reqwest timeout config builder",
@@ -507,7 +487,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:opencode:05",
+            "seed:opencode:05",
             "opencode",
             ProjectKind::PyBilling,
             "Refactor py-billing token claims parser",
@@ -517,7 +497,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::ReadAndEditError,
         ),
         (
-            "demo:opencode:06",
+            "seed:opencode:06",
             "opencode",
             ProjectKind::AcmeApi,
             "Add client metrics counter for retries",
@@ -527,7 +507,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:opencode:07",
+            "seed:opencode:07",
             "opencode",
             ProjectKind::PyBilling,
             "Fix zero-amount invoice edge case",
@@ -537,7 +517,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:antigravity:02",
+            "seed:antigravity:02",
             "antigravity",
             ProjectKind::AcmeApi,
             "Draft OpenAPI client retry specification",
@@ -547,7 +527,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:antigravity:03",
+            "seed:antigravity:03",
             "antigravity",
             ProjectKind::PyBilling,
             "Review billing state machine transitions",
@@ -557,7 +537,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:antigravity:04",
+            "seed:antigravity:04",
             "antigravity",
             ProjectKind::AcmeApi,
             "Inspect client backoff constants",
@@ -567,7 +547,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:cursor:02",
+            "seed:cursor:02",
             "cursor",
             ProjectKind::PyBilling,
             "Format billing module docstrings",
@@ -577,7 +557,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:cursor:03",
+            "seed:cursor:03",
             "cursor",
             ProjectKind::AcmeApi,
             "Add unit test for empty auth header",
@@ -587,7 +567,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:codex_cli:02",
+            "seed:codex_cli:02",
             "codex_cli",
             ProjectKind::AcmeApi,
             "Implement exponential backoff helper",
@@ -597,7 +577,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
             SessionScenario::StandardWork,
         ),
         (
-            "demo:codex_cli:03",
+            "seed:codex_cli:03",
             "codex_cli",
             ProjectKind::PyBilling,
             "Add pytest fixture for synthetic invoices",
@@ -632,7 +612,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
     // and `web-console` exhibits a >60d returning-project gap.
     // -----------------------------------------------------------------------
     specs.push(SessionSpec {
-        id: "demo:opencode:08",
+        id: "seed:opencode:08",
         source_name: "opencode",
         project: ProjectKind::WebConsole,
         title: "Bootstrap web-console workspace layout",
@@ -647,7 +627,7 @@ fn build_session_specs() -> Vec<SessionSpec> {
         cache_write_tokens: 800,
     });
     specs.push(SessionSpec {
-        id: "demo:claude_code:15",
+        id: "seed:claude_code:15",
         source_name: "claude_code",
         project: ProjectKind::AcmeApi,
         title: "Initialize acme-api client transport crate",
@@ -668,20 +648,20 @@ fn build_session_specs() -> Vec<SessionSpec> {
 fn project_paths(project: ProjectKind) -> (&'static str, &'static str, &'static str, &'static str) {
     match project {
         ProjectKind::AcmeApi => (
-            "/demo/acme-api",
-            "/demo/acme-api/src/api/client.rs",
+            "/seed/acme-api",
+            "/seed/acme-api/src/api/client.rs",
             "cargo test",
             "test result: ok. 14 passed; 0 failed",
         ),
         ProjectKind::PyBilling => (
-            "/demo/py-billing",
-            "/demo/py-billing/src/auth/jwt.py",
+            "/seed/py-billing",
+            "/seed/py-billing/src/auth/jwt.py",
             "pytest -q",
             "4 passed in 0.18s",
         ),
         ProjectKind::WebConsole => (
-            "/demo/web-console",
-            "/demo/web-console/src/components/ArenaTable.tsx",
+            "/seed/web-console",
+            "/seed/web-console/src/components/ArenaTable.tsx",
             "npm test",
             "Test Suites: 3 passed, 3 total",
         ),
@@ -979,7 +959,7 @@ fn insert_benchmark_task(
     );
     if !report.passed {
         return Err(anyhow!(
-            "demo benchmark task '{}' failed validation gate: {:?}",
+            "benchmark task '{}' failed validation gate: {:?}",
             task.title,
             report.errors
         ));
@@ -1058,14 +1038,14 @@ fn seed_optimizer_draft(tx: &Transaction<'_>, acme_id: i64, now: &str) -> Result
         evidence: bundle.clone(),
         redaction: empty_redaction_report(),
         generation: GenerationInfo {
-            mode: "demo".to_string(),
-            model: "deterministic-demo".to_string(),
+            mode: "seed".to_string(),
+            model: "deterministic-seed".to_string(),
             cache_hit: false,
             token_budget: "standard".to_string(),
             max_tokens: 1500,
             prompt_version: OPTIMIZER_PROMPT_VERSION.to_string(),
             schema_version: OPTIMIZER_SCHEMA_VERSION.to_string(),
-            cache_key: "demo:acme-api:agents_md".to_string(),
+            cache_key: "seed:acme-api:agents_md".to_string(),
             fallback_reason: None,
         },
     };
@@ -1123,7 +1103,7 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
          VALUES (?1, ?2, '1', 'synthetic', 'Python', ?3, ?3)",
         params![
             "Python & JSON Core Evaluation",
-            "Synthetic deterministic benchmark covering backoff math, billing JSON normalization, and cache-ratio calculation. Seeded demo simulation data — not live inference.",
+            "Synthetic deterministic benchmark covering backoff math, billing JSON normalization, and cache-ratio calculation. Synthetic test data.",
             now
         ],
     )?;
@@ -1200,7 +1180,7 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
             category: "bug_fixing",
             difficulty: "medium",
             origin: "derived",
-            source_session_id: Some("demo:claude_code:01"),
+            source_session_id: Some("seed:claude_code:01"),
             prompt: "In `acme-api` (`src/api/client.rs`), the retry jitter formula used `.max(MAX_DELAY_MS)` by mistake. Return the corrected one-line Rust expression that clamps `delay_ms` between `MIN_DELAY_MS` and `MAX_DELAY_MS` using `Ord::clamp`.",
             starter_code: Some("delay_ms.max(MAX_DELAY_MS)"),
             constraints: vec!["Return only the Rust expression."],
@@ -1213,13 +1193,13 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
             category: "testing",
             difficulty: "medium",
             origin: "derived",
-            source_session_id: Some("demo:claude_code:08"),
-            prompt: "Write a minimal Rust unit test assertion for `acme-api` that calls `parse_bearer_header(\"Bearer tok_demo\")` and asserts `is_ok()` without calling `unwrap()`.",
-            starter_code: Some("let _ = parse_bearer_header(\"Bearer tok_demo\").unwrap();"),
+            source_session_id: Some("seed:claude_code:08"),
+            prompt: "Write a minimal Rust unit test assertion for `acme-api` that calls `parse_bearer_header(\"Bearer tok_test\")` and asserts `is_ok()` without calling `unwrap()`.",
+            starter_code: Some("let _ = parse_bearer_header(\"Bearer tok_test\").unwrap();"),
             constraints: vec!["Use assert!(...) and avoid unwrap()."],
             verification_type: "regex_match",
             verification_spec_json: r#"{"must_match":["assert!","parse_bearer_header","is_ok\\(\\)"],"must_not_match":["unwrap\\(\\)"]}"#,
-            reference_solution: r#"assert!(parse_bearer_header("Bearer tok_demo").is_ok());"#,
+            reference_solution: r#"assert!(parse_bearer_header("Bearer tok_test").is_ok());"#,
         },
     ];
 
@@ -1232,8 +1212,8 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
     let models_json = serde_json::to_string(&MODELS_ARENA)?;
     let bench1_identity = crate::benchmarks::runner::ExperimentIdentity {
         benchmark_id: bench1_id,
-        benchmark_revision_hash: "demo-bench1".to_string(),
-        task_set_hash: "demo-bench1-tasks".to_string(),
+        benchmark_revision_hash: "seed-bench1".to_string(),
+        task_set_hash: "seed-bench1-tasks".to_string(),
         execution_mode: "structured".to_string(),
         max_output_tokens: 512,
         max_turns: 1,
@@ -1396,18 +1376,18 @@ fn seed_benchmarks_and_arena(tx: &Transaction<'_>, now: &str) -> Result<()> {
 /// from the deterministic template catalog (`templates.rs`), then a completed
 /// 3-model matched Arena run with complementary pass/fail patterns so the
 /// Matched Leaderboard and the Escalation Policy Simulator show real positive
-/// savings immediately in `--demo`.
+/// savings in the tests.
 fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
-    const DEMO_SUITE_SEED: u64 = 42;
-    const DEMO_TASK_COUNT: usize = 6;
-    const DEMO_DIFFICULTIES: [&str; DEMO_TASK_COUNT] =
+    const SUITE_SEED: u64 = 42;
+    const TEST_TASK_COUNT: usize = 6;
+    const TEST_DIFFICULTIES: [&str; TEST_TASK_COUNT] =
         ["easy", "easy", "medium", "medium", "hard", "hard"];
 
     // Deterministic suite selection: seeded shuffle over the 8-template catalog.
     let mut template_ids = template_ids();
-    let mut rng = SeededRng::new(DEMO_SUITE_SEED);
+    let mut rng = SeededRng::new(SUITE_SEED);
     rng.shuffle(&mut template_ids);
-    template_ids.truncate(DEMO_TASK_COUNT);
+    template_ids.truncate(TEST_TASK_COUNT);
     let summaries: Vec<String> = template_ids
         .iter()
         .map(|id| {
@@ -1425,10 +1405,10 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
                 .or_insert(0) += 1;
         }
     }
-    let demo_manifest = json!({
+    let suite_manifest = json!({
         "fingerprint_method": "deterministic",
         "fingerprint_hash": crate::tasks::sha256_hex(&format!(
-            "demo_seeded|daily_driver|{}",
+            "seeded|daily_driver|{}",
             template_ids.join(",")
         )),
         "period": { "from": null, "to": null },
@@ -1442,11 +1422,10 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             "falsy_boost": false
         },
         "evidence_summary": [
-            "Seeded demo simulation data — not live inference."
+            "Synthetic test data."
         ],
         "template_version": "1",
-        "seed": DEMO_SUITE_SEED,
-        "demo_seeded": true
+        "seed": SUITE_SEED
     });
 
     tx.execute(
@@ -1455,11 +1434,11 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         params![
             "Personalized daily driver suite",
             format!(
-                "Deterministic personalized 'daily_driver' suite with {} validated parameterized tasks (seed {}). Covers: {}. Seeded demo simulation data — not live inference.\n\nGENERATION_MANIFEST_JSON:{}",
-                DEMO_TASK_COUNT,
-                DEMO_SUITE_SEED,
+                "Deterministic personalized 'daily_driver' suite with {} validated parameterized tasks (seed {}). Covers: {}. Synthetic test data.\n\nGENERATION_MANIFEST_JSON:{}",
+                TEST_TASK_COUNT,
+                SUITE_SEED,
                 summaries.join("; "),
-                serde_json::to_string(&demo_manifest)?
+                serde_json::to_string(&suite_manifest)?
             ),
             now
         ],
@@ -1474,10 +1453,10 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         mutant_output: String,
     }
 
-    let mut task_rows: Vec<PersonalizedTaskRow> = Vec::with_capacity(DEMO_TASK_COUNT);
+    let mut task_rows: Vec<PersonalizedTaskRow> = Vec::with_capacity(TEST_TASK_COUNT);
     for (idx, template_id) in template_ids.iter().enumerate() {
-        let difficulty = DEMO_DIFFICULTIES[idx];
-        let seed = DEMO_SUITE_SEED
+        let difficulty = TEST_DIFFICULTIES[idx];
+        let seed = SUITE_SEED
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(idx as u64);
         let instance = instantiate_template(template_id, seed, difficulty)?;
@@ -1487,7 +1466,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             || !report.task_validation_passed
         {
             return Err(anyhow!(
-                "demo personalized task '{}' failed the template verification gate",
+                "personalized task '{}' failed the template verification gate",
                 instance.task.title
             ));
         }
@@ -1495,7 +1474,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         if let Some(obj) = report_json.as_object_mut() {
             obj.insert("passed".to_string(), json!(true));
             obj.insert("validation_status".to_string(), json!("validated"));
-            obj.insert("distinct_templates".to_string(), json!(DEMO_TASK_COUNT));
+            obj.insert("distinct_templates".to_string(), json!(TEST_TASK_COUNT));
             obj.insert("suite_type".to_string(), json!("daily_driver"));
             obj.insert("slot".to_string(), json!(idx));
             obj.insert("family".to_string(), json!(instance.family));
@@ -1506,7 +1485,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             .category
             .clone()
             .unwrap_or_else(|| instance.capability.clone());
-        // Demo task evidence is explicitly synthetic and makes no session-level
+        // Task evidence is explicitly synthetic and makes no session-level
         // prevalence claims, so it never reports "100% of sessions hit every
         // friction category" with identical evidence refs.
         let mut spec_value: serde_json::Value = serde_json::from_str(&task.verification_spec_json)?;
@@ -1521,9 +1500,8 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
                     "template_id": template_id,
                     "capability": instance.capability,
                     "evidence_summary": [
-                        "Seeded demo simulation data — not live inference; synthetic evidence sample."
+                        "Synthetic test data; synthetic evidence sample."
                     ],
-                    "demo_seeded": true
                 }),
             );
         }
@@ -1575,8 +1553,8 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     let models_json = serde_json::to_string(&MODELS_ARENA)?;
     let pers_identity = crate::benchmarks::runner::ExperimentIdentity {
         benchmark_id,
-        benchmark_revision_hash: "demo-personalized".to_string(),
-        task_set_hash: "demo-personalized-tasks".to_string(),
+        benchmark_revision_hash: "seed-personalized".to_string(),
+        task_set_hash: "seed-personalized-tasks".to_string(),
         execution_mode: "structured".to_string(),
         max_output_tokens: 512,
         max_turns: 1,
@@ -1616,8 +1594,8 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     }
 
     let mut fixtures: Vec<PersonalFixture> =
-        Vec::with_capacity(DEMO_TASK_COUNT * MODELS_ARENA.len());
-    for task_idx in 0..DEMO_TASK_COUNT {
+        Vec::with_capacity(TEST_TASK_COUNT * MODELS_ARENA.len());
+    for task_idx in 0..TEST_TASK_COUNT {
         // Frontier passes everything.
         fixtures.push(PersonalFixture {
             task_idx,
@@ -1701,7 +1679,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
         params![total_cost, run_id],
     )?;
 
-    // Completed Context A/B run on the personalized suite (demo seeded).
+    // Completed Context A/B run on the personalized suite (synthetic).
     // Baseline (no injected context) fails one hard task on both attempts
     // (5/6 tasks passed). The optimized run injects the AGENTS.md checklist
     // as system context and passes all 6/6 tasks on both attempts. Two
@@ -1712,7 +1690,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     const AB_ATTEMPTS: i64 = 2;
     const AB_MODEL: &str = MODELS_ARENA[1];
     let ab_models_json = serde_json::to_string(&[AB_MODEL])?;
-    let ab_total_requests = (DEMO_TASK_COUNT as i64) * AB_ATTEMPTS;
+    let ab_total_requests = (TEST_TASK_COUNT as i64) * AB_ATTEMPTS;
 
     // Pick a task whose mutant output actually fails verification while the
     // reference solution passes, so the seeded failure is a real verifier
@@ -1736,9 +1714,9 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             .passed;
             reference_passes && mutant_fails
         })
-        .unwrap_or(DEMO_TASK_COUNT - 1);
+        .unwrap_or(TEST_TASK_COUNT - 1);
 
-    let ab_context_preview = "Demo seeded — AGENTS.md checklist injected as system context: read src/api/client.rs before edits, run cargo test after retry or header-parsing changes, keep retry helpers pure (Ord::clamp).";
+    let ab_context_preview = "Synthetic — AGENTS.md checklist injected as system context: read src/api/client.rs before edits, run cargo test after retry or header-parsing changes, keep retry helpers pure (Ord::clamp).";
     let ab_full_context_hash =
         crate::benchmarks::runner::compute_full_context_hash(Some(ab_context_preview));
     let ab_opt_condition = format!(
@@ -1747,8 +1725,8 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     );
     let ab_base_identity = crate::benchmarks::runner::ExperimentIdentity {
         benchmark_id,
-        benchmark_revision_hash: "demo-personalized".to_string(),
-        task_set_hash: "demo-personalized-tasks".to_string(),
+        benchmark_revision_hash: "seed-personalized".to_string(),
+        task_set_hash: "seed-personalized-tasks".to_string(),
         execution_mode: "structured".to_string(),
         max_output_tokens: 512,
         max_turns: 1,
@@ -1761,8 +1739,8 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
     let ab_base_identity_hash = ab_base_identity.identity_hash();
     let ab_opt_identity = crate::benchmarks::runner::ExperimentIdentity {
         benchmark_id,
-        benchmark_revision_hash: "demo-personalized".to_string(),
-        task_set_hash: "demo-personalized-tasks".to_string(),
+        benchmark_revision_hash: "seed-personalized".to_string(),
+        task_set_hash: "seed-personalized-tasks".to_string(),
         execution_mode: "structured".to_string(),
         max_output_tokens: 512,
         max_turns: 1,
@@ -1899,7 +1877,7 @@ fn seed_personalized_benchmark(tx: &Transaction<'_>, now: &str) -> Result<()> {
             baseline_run_id,
             optimized_run_id,
             artifact_id,
-            "Demo seeded · AGENTS.md checklist (acme-api)",
+            "Synthetic · AGENTS.md checklist (acme-api)",
             ab_context_preview,
             ab_full_context_hash,
             now
@@ -1923,11 +1901,11 @@ fn seed_environments(
         .map(|s| (*s).to_string())
         .collect();
 
-    // Environment 1: reconstruction-ready synthetic demo candidate for
+    // Environment 1: reconstruction-ready synthetic candidate for
     // acme-api. Its checklist is complete at the metadata level, but the
-    // synthetic `/demo/acme-api` checkout does not exist on disk, so it must
+    // synthetic `/seed/acme-api` checkout does not exist on disk, so it must
     // not claim `ready` status: pre-flight execution fails with a missing
-    // repository path in demo mode.
+    // repository path.
     let acme_started = ts_at(today, 2, 9, 0, 0);
     let acme_ended = ts_at(today, 2, 9, 38, 0);
     let acme_checklist =
@@ -1937,14 +1915,14 @@ fn seed_environments(
             "Developer objective",
             ChecklistStatus::Available,
             "Filtered human objective captured (118 characters).",
-            vec!["source_session:demo:claude_code:01".to_string()],
+            vec!["source_session:seed:claude_code:01".to_string()],
         ),
         ChecklistItem::new(
             "repository_available",
             "Repository available",
             ChecklistStatus::Available,
-            "Synthetic demo metadata only: no local git checkout exists at /demo/acme-api, so pre-flight execution is unavailable in demo mode.",
-            vec!["/demo/acme-api".to_string()],
+            "Synthetic metadata only: no local git checkout exists at /seed/acme-api, so pre-flight execution is unavailable.",
+            vec!["/seed/acme-api".to_string()],
         ),
         ChecklistItem::new(
             "programming_language",
@@ -1964,8 +1942,8 @@ fn seed_environments(
             "starting_commit",
             "Starting commit",
             ChecklistStatus::Available,
-            format!("Base commit {} recorded before session start.", &DEMO_BASE_COMMIT[..12]),
-            vec![DEMO_BASE_COMMIT.to_string()],
+            format!("Base commit {} recorded before session start.", &TEST_BASE_COMMIT[..12]),
+            vec![TEST_BASE_COMMIT.to_string()],
         ),
         ChecklistItem::new(
             "dependency_specification",
@@ -1978,7 +1956,7 @@ fn seed_environments(
             "independent_verifier",
             "Independent verifier",
             ChecklistStatus::Partial,
-            "Verification command is configured (cargo test); synthetic demo workspace has no local checkout, so isolated execution is unavailable in demo mode.",
+            "Verification command is configured (cargo test); synthetic workspace has no local checkout, so isolated execution is unavailable.",
             vec!["cargo test".to_string()],
         ),
     ];
@@ -1988,11 +1966,11 @@ fn seed_environments(
         available_count: 6,
         partial_count: 1,
         missing_count: 0,
-        suggested_base_commit: Some(DEMO_BASE_COMMIT.to_string()),
+        suggested_base_commit: Some(TEST_BASE_COMMIT.to_string()),
         required_items: required_items.clone(),
     };
     let acme_spec = CandidateSpec {
-        objective: Some("Investigate the failing cargo test suite in /demo/acme-api, fix the underlying bug in src/api/client.rs, and verify all tests pass.".to_string()),
+        objective: Some("Investigate the failing cargo test suite in /seed/acme-api, fix the underlying bug in src/api/client.rs, and verify all tests pass.".to_string()),
         session_title: Some("Fix retry delay clamp and verify client tests".to_string()),
         source_name: Some("claude_code".to_string()),
         started_at: Some(acme_started),
@@ -2003,9 +1981,9 @@ fn seed_environments(
         fail_to_pass: 1,
         edit_count: 2,
         edited_files: vec!["src/api/client.rs".to_string()],
-        suggested_base_commit: Some(DEMO_BASE_COMMIT.to_string()),
+        suggested_base_commit: Some(TEST_BASE_COMMIT.to_string()),
         project_name: Some("acme-api".to_string()),
-        project_root: Some("/demo/acme-api".to_string()),
+        project_root: Some("/seed/acme-api".to_string()),
         git_remote: Some("https://example.test/acme/acme-api.git".to_string()),
         manifests: vec!["Cargo.toml".to_string()],
         score: 14,
@@ -2029,9 +2007,9 @@ fn seed_environments(
             acme_id,
             "acme-api [claude_code:01]",
             ORIGIN_RECONSTRUCTED,
-            "demo:claude_code:01",
-            "/demo/acme-api",
-            DEMO_BASE_COMMIT,
+            "seed:claude_code:01",
+            "/seed/acme-api",
+            TEST_BASE_COMMIT,
             serde_json::to_string(&acme_readiness)?,
             serde_json::to_string(&acme_spec)?,
             serde_json::to_string(&acme_checklist)?,
@@ -2048,14 +2026,14 @@ fn seed_environments(
             "Developer objective",
             ChecklistStatus::Available,
             "Filtered human objective captured (116 characters).",
-            vec!["source_session:demo:claude_code:03".to_string()],
+            vec!["source_session:seed:claude_code:03".to_string()],
         ),
         ChecklistItem::new(
             "repository_available",
             "Repository available",
             ChecklistStatus::Partial,
-            "Synthetic workspace metadata registered at /demo/py-billing without local git checkout.",
-            vec!["/demo/py-billing".to_string()],
+            "Synthetic workspace metadata registered at /seed/py-billing without local git checkout.",
+            vec!["/seed/py-billing".to_string()],
         ),
         ChecklistItem::new(
             "programming_language",
@@ -2103,7 +2081,7 @@ fn seed_environments(
         required_items,
     };
     let py_spec = CandidateSpec {
-        objective: Some("Investigate the failing pytest -q suite in /demo/py-billing, fix the underlying bug in src/auth/jwt.py, and verify all tests pass.".to_string()),
+        objective: Some("Investigate the failing pytest -q suite in /seed/py-billing, fix the underlying bug in src/auth/jwt.py, and verify all tests pass.".to_string()),
         session_title: Some("Fix JWT leeway validation in billing auth".to_string()),
         source_name: Some("claude_code".to_string()),
         started_at: Some(py_started),
@@ -2116,7 +2094,7 @@ fn seed_environments(
         edited_files: vec!["src/auth/jwt.py".to_string()],
         suggested_base_commit: None,
         project_name: Some("py-billing".to_string()),
-        project_root: Some("/demo/py-billing".to_string()),
+        project_root: Some("/seed/py-billing".to_string()),
         git_remote: Some("https://example.test/acme/py-billing.git".to_string()),
         manifests: vec!["pyproject.toml".to_string()],
         score: 10,
@@ -2140,8 +2118,8 @@ fn seed_environments(
             py_id,
             "py-billing [claude_code:03]",
             ORIGIN_DERIVED,
-            "demo:claude_code:03",
-            "/demo/py-billing",
+            "seed:claude_code:03",
+            "/seed/py-billing",
             serde_json::to_string(&py_readiness)?,
             serde_json::to_string(&py_spec)?,
             serde_json::to_string(&py_checklist)?,
@@ -2152,12 +2130,9 @@ fn seed_environments(
     Ok(())
 }
 
-/// Seed a 100% synthetic, zero-PII demo workspace inside a single transaction.
-///
-/// Idempotent: returns `Ok(())` immediately if `sessions` already contains rows.
-/// Synthetic commits for the Trends page. The demo has no git folders, so the
+/// Synthetic commits for the Trends page. The workspace has no git folders, so the
 /// commits are stored directly and kept across git refreshes.
-fn seed_demo_trend_repos(
+fn seed_trend_repos(
     tx: &Transaction<'_>,
     acme_id: i64,
     py_id: i64,
@@ -2193,14 +2168,27 @@ fn seed_demo_trend_repos(
             "commits": commits,
         });
         tx.execute(
-            "INSERT OR REPLACE INTO trend_repos (repo, stamp, payload) VALUES (?1, 'demo', ?2)",
-            params![format!("demo:{name}"), payload.to_string()],
+            "INSERT OR REPLACE INTO trend_repos (repo, stamp, payload) VALUES (?1, 'seed', ?2)",
+            params![format!("seed:{name}"), payload.to_string()],
         )?;
     }
     Ok(())
 }
 
-pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
+/// `palinex seed-test-data`. It needs an explicit database path, so it never
+/// writes to the history of a real user.
+pub fn run() -> Result<()> {
+    let path = std::env::var("PALINEX_DB_PATH")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .context("seed-test-data needs PALINEX_DB_PATH")?;
+    let db = crate::database::Database::open(std::path::Path::new(&path))?;
+    let mut conn = db.conn.lock().unwrap();
+    seed_test_workspace(&mut conn)
+}
+
+/// Fill the database in one transaction. A database with sessions stays as it is.
+fn seed_test_workspace(conn: &mut rusqlite::Connection) -> Result<()> {
     let existing_sessions: i64 =
         conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     if existing_sessions > 0 {
@@ -2217,12 +2205,12 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
 
     // 1. Sources (6 sources)
     for (name, root) in [
-        ("claude_code", "/demo/sources/claude_code"),
-        ("opencode", "/demo/sources/opencode"),
-        ("gemini_cli", "/demo/sources/gemini_cli"),
-        ("antigravity", "/demo/sources/antigravity"),
-        ("cursor", "/demo/sources/cursor"),
-        ("codex_cli", "/demo/sources/codex_cli"),
+        ("claude_code", "/seed/sources/claude_code"),
+        ("opencode", "/seed/sources/opencode"),
+        ("gemini_cli", "/seed/sources/gemini_cli"),
+        ("antigravity", "/seed/sources/antigravity"),
+        ("cursor", "/seed/sources/cursor"),
+        ("codex_cli", "/seed/sources/codex_cli"),
     ] {
         tx.execute(
             "INSERT OR IGNORE INTO sources (name, root_path, detected, last_scanned_at)
@@ -2236,7 +2224,7 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         "INSERT INTO projects (
             name, root_path, git_remote, primary_language, manifests_json,
             has_agents_md, has_claude_md, created_at, updated_at
-         ) VALUES ('acme-api', '/demo/acme-api', 'https://example.test/acme/acme-api.git',
+         ) VALUES ('acme-api', '/seed/acme-api', 'https://example.test/acme/acme-api.git',
                    'Rust', '[\"Cargo.toml\"]', 0, 0, ?1, ?1)",
         params![now],
     )?;
@@ -2246,7 +2234,7 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         "INSERT INTO projects (
             name, root_path, git_remote, primary_language, manifests_json,
             has_agents_md, has_claude_md, created_at, updated_at
-         ) VALUES ('py-billing', '/demo/py-billing', 'https://example.test/acme/py-billing.git',
+         ) VALUES ('py-billing', '/seed/py-billing', 'https://example.test/acme/py-billing.git',
                    'Python', '[\"pyproject.toml\"]', 0, 1, ?1, ?1)",
         params![now],
     )?;
@@ -2256,16 +2244,16 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         "INSERT INTO projects (
             name, root_path, git_remote, primary_language, manifests_json,
             has_agents_md, has_claude_md, created_at, updated_at
-         ) VALUES ('web-console', '/demo/web-console', 'https://example.test/acme/web-console.git',
+         ) VALUES ('web-console', '/seed/web-console', 'https://example.test/acme/web-console.git',
                    'TypeScript', '[\"package.json\"]', 1, 0, ?1, ?1)",
         params![now],
     )?;
     let web_id = tx.last_insert_rowid();
 
     for (pid, key) in [
-        (acme_id, "demo:acme-api"),
-        (py_id, "demo:py-billing"),
-        (web_id, "demo:web-console"),
+        (acme_id, "seed:acme-api"),
+        (py_id, "seed:py-billing"),
+        (web_id, "seed:web-console"),
     ] {
         tx.execute(
             "INSERT OR IGNORE INTO project_identity (
@@ -2329,7 +2317,7 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
                 spec.id,
                 spec.source_name,
                 project_id,
-                format!("/demo/transcripts/{}.jsonl", spec.id.replace(':', "_")),
+                format!("/seed/transcripts/{}.jsonl", spec.id.replace(':', "_")),
                 spec.title,
                 root_path,
                 spec.model,
@@ -2421,8 +2409,8 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
     let task_defs = [
         (
             acme_id,
-            "demo:task:acme:clamp",
-            "demo:claude_code:01",
+            "seed:task:acme:clamp",
+            "seed:claude_code:01",
             "Fix retry delay clamp in API client",
             "bug_fixing",
             "medium",
@@ -2430,8 +2418,8 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         ),
         (
             py_id,
-            "demo:task:py:jwt",
-            "demo:claude_code:03",
+            "seed:task:py:jwt",
+            "seed:claude_code:03",
             "Fix JWT leeway validation in billing auth",
             "bug_fixing",
             "medium",
@@ -2439,8 +2427,8 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         ),
         (
             py_id,
-            "demo:task:py:summary",
-            "demo:claude_code:09",
+            "seed:task:py:summary",
+            "seed:claude_code:09",
             "Normalize multi-currency settlement summary",
             "data_extraction",
             "medium",
@@ -2448,8 +2436,8 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         ),
         (
             acme_id,
-            "demo:task:acme:cache",
-            "demo:claude_code:04",
+            "seed:task:acme:cache",
+            "seed:claude_code:04",
             "Refactor bearer header parser and cache accounting",
             "refactoring",
             "medium",
@@ -2457,8 +2445,8 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
         ),
         (
             web_id,
-            "demo:task:web:arena",
-            "demo:claude_code:07",
+            "seed:task:web:arena",
+            "seed:claude_code:07",
             "Add deterministic sorting tests for arena table",
             "testing",
             "easy",
@@ -2502,7 +2490,11 @@ pub fn seed_demo_database(conn: &mut rusqlite::Connection) -> Result<()> {
     seed_environments(&tx, acme_id, py_id, acme_task_id, py_task_id, today, &now)?;
 
     // 9. Synthetic commits for the Trends page.
-    seed_demo_trend_repos(&tx, acme_id, py_id, web_id, today)?;
+    seed_trend_repos(&tx, acme_id, py_id, web_id, today)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('trend_repos_read', '1')",
+        [],
+    )?;
 
     tx.commit()?;
     Ok(())
@@ -2547,10 +2539,10 @@ mod tests {
     }
 
     #[test]
-    fn seed_demo_database_is_idempotent_and_populates_all_surfaces() {
+    fn seed_test_workspace_is_idempotent_and_populates_all_surfaces() {
         let mut conn = setup_memory_db();
 
-        seed_demo_database(&mut conn).expect("first seed_demo_database call");
+        seed_test_workspace(&mut conn).expect("first seed_test_workspace call");
 
         assert_eq!(count_rows(&conn, "projects"), 3);
         assert_eq!(count_rows(&conn, "sources"), 6);
@@ -2571,7 +2563,7 @@ mod tests {
         let ab_summaries = list_ab_runs(&conn).expect("list_ab_runs");
         assert!(
             !ab_summaries.is_empty(),
-            "demo mode must seed at least 1 Context A/B run"
+            "the workspace must have at least 1 Context A/B run"
         );
         let ab = &ab_summaries[0];
         assert_eq!(ab.status, "completed");
@@ -2580,8 +2572,8 @@ mod tests {
             ab.context_preview
                 .as_deref()
                 .unwrap_or("")
-                .starts_with("Demo seeded"),
-            "context preview must be clearly labeled as demo seeded"
+                .starts_with("Synthetic"),
+            "context preview must say that the data is synthetic"
         );
         let ab_detail = get_ab_run_detail(&conn, ab.id)
             .expect("ab run detail")
@@ -2598,7 +2590,7 @@ mod tests {
 
         // Verify idempotency on second call.
         let events_before = count_rows(&conn, "events");
-        seed_demo_database(&mut conn).expect("second seed_demo_database call");
+        seed_test_workspace(&mut conn).expect("second seed_test_workspace call");
         assert_eq!(count_rows(&conn, "projects"), 3);
         assert_eq!(count_rows(&conn, "sessions"), 42);
         assert_eq!(count_rows(&conn, "events"), events_before);
@@ -2640,7 +2632,7 @@ mod tests {
         assert!(lb.recommendations.open_weight_best.is_some());
 
         // Verify the Matched Leaderboard and Escalation Policy Simulator show
-        // real positive savings immediately in --demo.
+        // real positive savings in the tests.
         let matched = get_leaderboard_with_mode(&conn, None, None, LEADERBOARD_MODE_MATCHED)
             .expect("compute matched leaderboard");
         assert_eq!(matched.mode, "matched");

@@ -40,9 +40,32 @@ use crate::workload;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanRuntimeStatus {
     pub scanning: bool,
+    /// The last scan to start found no earlier finished scan.
+    pub first_scan: bool,
     pub last_started_at: Option<String>,
     pub last_completed_at: Option<String>,
     pub last_error: Option<String>,
+}
+
+impl ScanRuntimeStatus {
+    pub fn start(&mut self, first_scan: bool) {
+        self.scanning = true;
+        self.first_scan = first_scan;
+        self.last_started_at = Some(chrono::Utc::now().to_rfc3339());
+        self.last_error = None;
+    }
+}
+
+/// True until a scan has read all of one agent. A first scan that was stopped
+/// in the middle still counts as the first.
+pub fn is_first_scan(db: &Database) -> bool {
+    let conn = db.conn.lock().unwrap();
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM sources WHERE last_scanned_at IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -52,7 +75,6 @@ pub struct AppState {
     pub fireworks_client: Arc<RwLock<FireworksClient>>,
     pub config: AppConfig,
     pub scan_status: Arc<Mutex<ScanRuntimeStatus>>,
-    pub demo_mode: bool,
 }
 
 impl AppState {
@@ -393,6 +415,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let background_scan = state.scan_status.lock().unwrap().clone();
+    let wsl = state.config.wsl.enabled;
     let db_path = state.db.path.to_string_lossy().to_string();
     let fireworks_configured = state.fireworks().is_configured();
     let openrouter_configured = AppConfig::load()
@@ -402,13 +425,21 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .0
         .is_some();
     match run_read_only(state.db.clone(), move |conn| {
-        analytics::get_status(conn, &db_path, fireworks_configured)
+        let status = analytics::get_status(conn, &db_path, fireworks_configured)?;
+        let distros = if wsl {
+            crate::wsl::distros()
+        } else {
+            Vec::new()
+        };
+        Ok((status, distros))
     })
     .await
     {
-        Ok(v) => {
+        Ok((v, distros)) => {
+            let commands = crate::cli::init::agent_commands_for(&v.sources);
             let mut json = serde_json::to_value(v).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(obj) = json.as_object_mut() {
+                obj.insert("wsl".to_string(), serde_json::json!(distros));
                 obj.insert(
                     "background_scan".to_string(),
                     serde_json::to_value(background_scan).unwrap_or(serde_json::Value::Null),
@@ -417,10 +448,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "openrouter_configured".to_string(),
                     serde_json::Value::Bool(openrouter_configured),
                 );
-                obj.insert(
-                    "demo_mode".to_string(),
-                    serde_json::Value::Bool(state.demo_mode),
-                );
+                obj.insert("agent_commands".to_string(), serde_json::json!(commands));
             }
             (StatusCode::OK, Json(json)).into_response()
         }
@@ -999,16 +1027,28 @@ async fn api_analytics_activity(
     }
 }
 
-async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.demo_mode {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "Rescan is disabled in demo mode to preserve synthetic isolation."
-            })),
-        )
-            .into_response();
+#[derive(Debug, Deserialize)]
+pub struct ScanQuery {
+    /// A stopped WSL distro to start and read.
+    pub wsl: Option<String>,
+}
+
+async fn api_scan(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ScanQuery>,
+) -> impl IntoResponse {
+    let mut config = state.config.clone();
+    if let Some(name) = query.wsl {
+        if !config.wsl.enabled || !crate::wsl::distros().iter().any(|d| d.name == name) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("There is no WSL distro '{name}'.") })),
+            )
+                .into_response();
+        }
+        config.wsl.start = vec![name];
     }
+    let first_scan = is_first_scan(&state.db);
     {
         let mut status = state.scan_status.lock().unwrap();
         if status.scanning {
@@ -1020,13 +1060,10 @@ async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             )
                 .into_response();
         }
-        status.scanning = true;
-        status.last_started_at = Some(chrono::Utc::now().to_rfc3339());
-        status.last_error = None;
+        status.start(first_scan);
     }
 
     let db = state.db.clone();
-    let config = state.config.clone();
     let result =
         tokio::task::spawn_blocking(move || -> anyhow::Result<crate::adapters::ScanSummary> {
             // Use a dedicated read-write WAL connection for real database files so

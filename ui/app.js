@@ -80,6 +80,8 @@ async function fetchJson(url, options) {
     try {
       const text = await res.text();
       if (text) message = text.slice(0, 240);
+      const reason = JSON.parse(text)?.error;
+      if (typeof reason === "string" && reason) message = reason;
     } catch {}
     throw new Error(message);
   }
@@ -605,12 +607,14 @@ function palinexApp() {
   let initialDateRange = { kind: "all", from: "", to: "" };
   let initialCompareMode = "previous";
   let initialNextCards = true;
+  let initialGuide = true;
   let initialLocalExec = false;
   try {
     const savedTheme = localStorage.getItem("palinex-theme");
     if (savedTheme === "light" || savedTheme === "dark") initialTheme = savedTheme;
     initialCollapsed = localStorage.getItem("palinex-sidebar") === "collapsed";
     initialNextCards = localStorage.getItem("palinex-next-cards") !== "hidden";
+    initialGuide = localStorage.getItem("palinex-guide") !== "hidden";
     initialLocalExec = localStorage.getItem("palinex-allow-local-exec") === "yes";
     const savedRange = JSON.parse(localStorage.getItem("palinex-date-range") || "null");
     // Only periods that have a button; older versions offered more.
@@ -672,6 +676,7 @@ function palinexApp() {
     homeDetailSessionsError: "",
     nowTick: Date.now(),
     nextCardsOn: initialNextCards,
+    guideOn: initialGuide,
     // Long lists that the user opened, by name.
     openLists: {},
     homeRace: null,
@@ -1181,10 +1186,6 @@ function palinexApp() {
       if (toastTimer) clearTimeout(toastTimer);
     },
 
-    isDemoMode() {
-      return Boolean(this.status?.demo_mode) || /(?:^|[\\/])palinex-demo\.db$/i.test(String(this.status?.db_path || ""));
-    },
-
     setToast(message, isError = false) {
       if (toastTimer) {
         clearTimeout(toastTimer);
@@ -1233,40 +1234,6 @@ function palinexApp() {
           .replace(/\[\/match\]/g, "</mark>");
       }
       return html.replace(/\[([^\[\]]+)\]/g, '<mark class="search-match">$1</mark>');
-    },
-
-    isPersonalizedBenchmark(benchmark) {
-      if (!benchmark) return false;
-      return /personalized/i.test(String(benchmark.name || "")) || /personalized/i.test(String(benchmark.description || ""));
-    },
-
-    findPersonalizedBenchmark() {
-      const rows = this.benchmarks || [];
-      return (
-        rows.find((b) => /personalized daily driver suite/i.test(String(b.name || ""))) ||
-        rows.find((b) => this.isPersonalizedBenchmark(b)) ||
-        null
-      );
-    },
-
-    benchmarkIsDemoSeeded() {
-      const id = Number(this.leaderboardBenchmarkId);
-      const benchmark = (this.benchmarks || []).find((b) => Number(b.id) === id);
-      if (!benchmark) return false;
-      const split = splitBenchmarkDescription(benchmark.description);
-      return Boolean(split.manifest && split.manifest.demo_seeded);
-    },
-
-    isEscalationDemo() {
-      const sim = this.leaderboard?.escalation_simulation;
-      return Boolean(
-        this.isDemoMode() ||
-          sim?.demo_mode ||
-          sim?.seeded ||
-          sim?.seeded_demo ||
-          this.leaderboard?.demo_mode ||
-          this.benchmarkIsDemoSeeded()
-      );
     },
 
     fireworksModelReady() {
@@ -1380,18 +1347,16 @@ function palinexApp() {
     },
 
     // Home shows your largest comparison of coding agents, or else of plain
-    // models. The demo and a new installation show the recorded one.
+    // models. A new installation shows the recorded one.
     async loadHomeRace() {
       try {
-        if (!this.isDemoMode()) {
-          await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
-          const best = this.arenaFinishedRuns()
-            .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
-            .map((r) => ({ ...r, agents: r.models.filter((m) => this.harnessOf(m)).length > 1 }))
-            .sort((a, b) => Number(b.agents) - Number(a.agents) || b.completed_requests - a.completed_requests || b.id - a.id)[0];
-          if (best && best.id !== this.homeRace?.run?.id) {
-            this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
-          }
+        await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
+        const best = this.arenaFinishedRuns()
+          .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
+          .map((r) => ({ ...r, agents: r.models.filter((m) => this.harnessOf(m)).length > 1 }))
+          .sort((a, b) => Number(b.agents) - Number(a.agents) || b.completed_requests - a.completed_requests || b.id - a.id)[0];
+        if (best && best.id !== this.homeRace?.run?.id) {
+          this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
         }
       } catch {}
       if (!this.homeRace) {
@@ -1411,6 +1376,62 @@ function palinexApp() {
       if (race.example) return "Find the best model · recorded example, December 21, 2026";
       const name = (this.benchmarks || []).find((b) => b.id === race.run.benchmark_id)?.name;
       return "Find the best model · your largest test" + (name ? ", " + this.headingText(name) : "");
+    },
+
+    firstScanRunning() {
+      return this.runBlockedByScan() && Boolean(this.status?.background_scan?.first_scan);
+    },
+
+    // Numbers from half of a first scan look final, so Home waits for the end.
+    showFirstRun() {
+      return this.firstScanRunning() || this.isFirstRun();
+    },
+
+    scanError() {
+      return this.runBlockedByScan() ? "" : this.status?.background_scan?.last_error || "";
+    },
+
+    firstRunTitle() {
+      if (this.runBlockedByScan()) return "Reading your agent history…";
+      if (this.scanError()) return "Palinex could not read your agent history";
+      return (this.status?.sources || []).some((s) => s.detected) ? "No sessions read yet" : "No agent history found yet";
+    },
+
+    firstRunText() {
+      if (this.runBlockedByScan()) {
+        const read = (this.status?.sources || []).reduce((sum, s) => sum + Number(s.sessions || 0), 0);
+        return pluralize(read, "session") + " read so far. A long history can take several minutes. Your usage appears here when the scan is done.";
+      }
+      if (this.scanError()) return this.scanError();
+      return "Palinex reads the logs that coding agents already keep on this computer. If you just installed an agent, use it once, then scan again.";
+    },
+
+    firstRunState(src) {
+      if (!src.enabled) return "off";
+      if (!src.detected) return "not found";
+      if (src.last_scanned_at) return pluralize(src.sessions, "session");
+      if (!this.runBlockedByScan()) return "found";
+      return Number(src.sessions) > 0 ? "reading, " + pluralize(src.sessions, "session") : "waiting";
+    },
+
+    setGuide(on) {
+      this.guideOn = Boolean(on);
+      try {
+        localStorage.setItem("palinex-guide", on ? "shown" : "hidden");
+      } catch {}
+      if (!on) this.setToast("Guide hidden. You can show it again in Settings.");
+    },
+
+    // Only for agents that are on this computer.
+    agentCommands() {
+      const found = new Set((this.status?.sources || []).filter((s) => s.detected && s.enabled).map((s) => s.name));
+      return (this.status?.agent_commands || []).filter((item) => found.has(item.source));
+    },
+
+    async copyAgentCommand(item) {
+      const ok = await this.copyText(item.command);
+      if (ok) this.setToast(`Copied. Run it in your project folder, then restart ${item.agent}.`);
+      else this.setToast("Could not copy. Select the command and copy it.", true);
     },
 
     setNextCards(on) {
@@ -2320,7 +2341,7 @@ function palinexApp() {
     syncBackgroundScanPolling() {
       if (this.backgroundScanning()) {
         if (!backgroundScanTimer) {
-          backgroundScanTimer = setInterval(() => this.pollBackgroundScan(), 3000);
+          backgroundScanTimer = setInterval(() => this.pollBackgroundScan(), this.firstScanRunning() ? 1000 : 3000);
         }
       } else if (backgroundScanTimer) {
         clearInterval(backgroundScanTimer);
@@ -2333,13 +2354,16 @@ function palinexApp() {
         const next = await fetchJson("/api/status");
         const wasScanning = this.backgroundScanning();
         this.status = next;
-        if (wasScanning && !this.backgroundScanning()) {
+        this.syncBackgroundScanPolling();
+        // `rescan` reports the end of a scan that this page started.
+        if (wasScanning && !this.backgroundScanning() && !this.scanning) {
           clearUiApiCache();
           await this.loadProjects();
           await this.refreshCurrentViewData();
-          this.setToast("Background indexing finished. Data refreshed.");
+          if (this.scanError()) this.setToast("Scan failed: " + this.scanError(), true);
+          else this.setToast("Background indexing finished. Data refreshed.");
+          await this.loadDoctorCount();
         }
-        this.syncBackgroundScanPolling();
       } catch {
         // Keep polling silently; transient status errors should not interrupt work.
       }
@@ -3706,8 +3730,8 @@ function palinexApp() {
             tasks.push(this.loadAbRun(Number(abRunParam), true));
           }
           await Promise.all(tasks);
-          // Your own latest result. The demo shows the recorded one, which is real.
-          if (!this.arenaDetail && !this.isDemoMode()) {
+          // Your own latest result.
+          if (!this.arenaDetail) {
             const latest = this.latestRunToShow();
             if (latest) await this.loadArenaRun(latest.id);
           }
@@ -3723,11 +3747,11 @@ function palinexApp() {
           const modeParam = params.get("mode");
           this.leaderboardMode = modeParam === "exploratory" ? "exploratory" : "matched";
           await this.loadBenchmarks();
-          // Models are ranked on shared tasks, so open one task set: the demo's
-          // largest example, or the one you compared models on last.
+          // Models are ranked on shared tasks, so open one task set: the
+          // one you compared models on last.
           if (!this.leaderboardBenchmarkId && benchParam !== "all") {
-            if (!this.isDemoMode()) await this.loadArenaRuns();
-            const id = this.isDemoMode() ? this.findPersonalizedBenchmark()?.id : this.latestRunToShow()?.benchmark_id;
+            await this.loadArenaRuns();
+            const id = this.latestRunToShow()?.benchmark_id;
             if (id) this.leaderboardBenchmarkId = String(id);
           }
           await this.loadLeaderboard();
@@ -5889,13 +5913,32 @@ function palinexApp() {
       else this.navigate(q ? "#/work?q=" + encodeURIComponent(q) : "#/work");
     },
 
-    async rescan() {
-      if (this.scanning || this.isDemoMode()) return;
+    /** WSL systems that do not run, so a scan does not read them. */
+    stoppedWsl() {
+      return (this.status?.wsl || []).filter((d) => !d.running);
+    },
+
+    /** Whether the history has sessions from this WSL system. */
+    wslWasRead(distro) {
+      return (this.status?.sources || []).some((s) =>
+        String(s.root_path || "").split("\n").some((folder) => folder.replaceAll("\\", "/").includes(`/${distro.name}/`)));
+    },
+
+    wslState(distro) {
+      if (distro.running) return "Running. Each scan reads it.";
+      return this.wslWasRead(distro) ? "Stopped. Its earlier sessions stay in Palinex." : "Stopped. Not read yet.";
+    },
+
+    /** Scan again. `wsl` names a stopped WSL system to start and read. */
+    async rescan(wsl = "") {
+      if (this.runBlockedByScan()) return;
       this.scanning = true;
       this.dismissToast();
       clearUiApiCache();
+      // Follow the progress while the request waits for the end of the scan.
+      const follow = setTimeout(() => this.loadStatus(), 300);
       try {
-        const s = await fetchJson("/api/scan", { method: "POST" });
+        const s = await fetchJson("/api/scan" + (wsl ? "?wsl=" + encodeURIComponent(wsl) : ""), { method: "POST" });
         let msg = `Scanned ${pluralize(s.files_scanned, "updated file")}, ${formatNumber(s.files_skipped)} unchanged; indexed ${pluralize(s.sessions_indexed, "session")}, ${pluralize(s.events_indexed, "event")}.`;
         const errors = Array.isArray(s.errors) ? s.errors : [];
         if (errors.length) {
@@ -5908,7 +5951,9 @@ function palinexApp() {
         await this.refreshCurrentViewData();
       } catch (err) {
         this.setToast("Scan failed: " + err.message, true);
+        await this.loadStatus();
       } finally {
+        clearTimeout(follow);
         this.scanning = false;
       }
     },

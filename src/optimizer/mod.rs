@@ -337,7 +337,8 @@ pub fn resolve_project(conn: &Connection, project_id: i64) -> Result<ProjectInfo
     manifests.retain(|m| !m.trim().is_empty());
 
     let root = std::path::Path::new(&root_path);
-    if manifests.is_empty() && root.is_dir() {
+    let root_is_dir = crate::wsl::is_dir(root);
+    if manifests.is_empty() && root_is_dir {
         for candidate in [
             "Cargo.toml",
             "package.json",
@@ -360,8 +361,8 @@ pub fn resolve_project(conn: &Connection, project_id: i64) -> Result<ProjectInfo
     manifests.sort();
     manifests.dedup();
 
-    let root_has_agents = root.is_dir() && root.join("AGENTS.md").is_file();
-    let root_has_claude = root.is_dir() && root.join("CLAUDE.md").is_file();
+    let root_has_agents = root_is_dir && root.join("AGENTS.md").is_file();
+    let root_has_claude = root_is_dir && root.join("CLAUDE.md").is_file();
 
     Ok(ProjectInfo {
         id,

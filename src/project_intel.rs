@@ -838,7 +838,7 @@ fn clean_tool_error_message(raw: &str) -> String {
 }
 
 fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let mut normalized = crate::wsl::like_root(&raw.trim().replace('\\', "/"), root_path);
     if let Some(rest) = normalized.strip_prefix("//?/") {
         normalized = rest.to_string();
     }
@@ -873,6 +873,12 @@ fn normalize_repo_paths_in_text(text: &str, root_path: &str) -> String {
     if root_trim.is_empty() || text.is_empty() {
         return text.to_string();
     }
+    // An agent in WSL writes the project folder as a Linux path.
+    let linux = crate::wsl::linux_path(root_trim).filter(|linux| text.contains(linux.as_str()));
+    let text = &match linux {
+        Some(linux) => normalize_repo_paths_in_text(text, &linux),
+        None => text.to_string(),
+    };
     let root_slash = root_trim.to_ascii_lowercase();
     let root_backslash = root_slash.replace('/', "\\");
     let lower = text.to_ascii_lowercase();
@@ -1121,7 +1127,9 @@ fn normalize_path_for_match(raw: &str) -> String {
     if let Some(rest) = s.strip_prefix("//?/") {
         s = rest.to_string();
     }
-    s = s.replace('\\', "/");
+    s = s
+        .replace('\\', "/")
+        .replacen("//wsl$/", "//wsl.localhost/", 1);
     while s.contains("//") {
         s = s.replace("//", "/");
     }
@@ -2065,7 +2073,7 @@ fn parse_string_list(raw: &str) -> Vec<String> {
 
 fn check_instruction_files(root_path: &str) -> Vec<String> {
     let root = Path::new(root_path);
-    if !root.is_dir() {
+    if !crate::wsl::is_dir(root) {
         return Vec::new();
     }
     let candidates = [
@@ -3665,7 +3673,7 @@ pub fn generate_project_handoff(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&analysis.project.root_path));
     let mut redactor = LocalRedactor::new(&repo_path.to_string_lossy());
-    let repo_available = repo_path.is_dir();
+    let repo_available = crate::wsl::is_dir(&repo_path);
     let last_active_dt = analysis.last_active_at.as_deref().and_then(parse_ts);
     let mut stale_warnings: Vec<String> = Vec::new();
     let mut relevant_files: Vec<HandoffFileRef> = Vec::new();
@@ -4833,7 +4841,7 @@ pub fn list_abandoned_work(
         let repo_exists_on_disk = proot
             .as_deref()
             .filter(|r| !r.trim().is_empty())
-            .map(|r| Path::new(r).is_dir());
+            .map(|r| crate::wsl::is_dir(Path::new(r)));
 
         let mut files: Vec<String> = Vec::new();
         for tu in &session_tus {

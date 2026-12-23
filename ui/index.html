@@ -193,10 +193,6 @@
       <div class="sidebar-spacer"></div>
 
       <div class="sidebar-footer">
-        <div class="demo-badge" x-show="isDemoMode()" x-cloak title="Running against synthetic demo workspace">
-          <span class="demo-badge-full">Demo Mode</span>
-          <span class="demo-badge-compact">Demo</span>
-        </div>
         <div class="sidebar-bg-status" x-show="backgroundScanning()" x-cloak role="status">
           <span class="scan-dot" aria-hidden="true"></span>
           <span class="sidebar-label">Indexing in background…</span>
@@ -259,9 +255,9 @@
             <span>Indexing in background…</span>
           </span>
           <span class="indexed-time" x-show="status && !scanning && !backgroundScanning()" x-text="lastIndexedLabel()"></span>
-          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode() || arenaIsRunning()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : arenaIsRunning() ? 'Wait until the test is done' : null" aria-label="Rescan local data">
+          <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="runBlockedByScan() || arenaIsRunning()" :title="arenaIsRunning() ? 'Wait until the test is done' : null" aria-label="Rescan local data">
             <svg class="icon"><use href="#i-refresh"></use></svg>
-            <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
+            <span x-text="runBlockedByScan() ? 'Scanning…' : 'Rescan'"></span>
           </button>
         </div>
       </header>
@@ -311,27 +307,68 @@
                 <button class="btn btn-secondary btn-sm" type="button" @click="loadOverview()">Retry</button>
               </div>
             </template>
-            <template x-if="overviewLoading && !overview">
+            <template x-if="overviewLoading && !overview && !showFirstRun()">
               <div class="state">Loading usage…</div>
             </template>
 
-            <template x-if="isFirstRun()">
-              <div class="first-run">
-                <h2 class="section-title" x-text="scanning || backgroundScanning() ? 'Reading your agent history…' : 'No agent history found yet'"></h2>
-                <p x-text="scanning || backgroundScanning() ? 'The first scan can take several minutes. Results appear here when it is done.' : 'Palinex reads the logs that coding agents already keep on this computer. Scanning sends nothing to the internet.'"></p>
+            <template x-if="showFirstRun()">
+              <div class="first-run home-first-run">
+                <h2 class="section-title" x-text="firstRunTitle()"></h2>
+                <p role="status" x-text="firstRunText()"></p>
                 <ul class="first-run-sources">
                   <template x-for="src in (status?.sources || [])" :key="'fr-' + src.name">
-                    <li :class="{ found: src.detected }"><span x-text="src.display_name || src.name"></span><small x-text="src.detected ? 'found' : 'not found'"></small></li>
+                    <li :class="{ found: src.detected && src.enabled }"><span x-text="src.display_name || src.name"></span><small x-text="firstRunState(src)"></small></li>
                   </template>
                 </ul>
-                <div class="form-actions">
-                  <button class="btn btn-primary" type="button" :disabled="scanning || backgroundScanning()" @click="rescan()" x-text="scanning || backgroundScanning() ? 'Scanning…' : 'Scan now'"></button>
+                <div class="form-actions" x-show="!runBlockedByScan()">
+                  <button class="btn btn-primary" type="button" @click="rescan()" x-text="scanError() ? 'Try again' : 'Scan now'"></button>
                 </div>
-                <p class="scope-note">Want to look around first? Run <code>palinex --demo</code> for a workspace with made-up data.</p>
+                <p class="scope-note">Your logs stay on this computer. You can turn an agent off in <a class="link-btn" href="#/settings">Settings</a>.</p>
               </div>
             </template>
 
-            <div class="home-top" x-show="nextCardsOn && overview" x-cloak>
+            <template x-for="distro in (showFirstRun() || guideOn ? stoppedWsl().filter((d) => !wslWasRead(d)) : [])" :key="'wsl-' + distro.name">
+              <div class="wsl-note" x-show="!runBlockedByScan()">
+                <p><strong x-text="distro.name + ' (WSL) is not running.'"></strong> If you use coding agents there, Palinex can start it and read their history.</p>
+                <button class="btn btn-secondary btn-sm" type="button" @click="rescan(distro.name)">Start and read</button>
+              </div>
+            </template>
+
+            <section class="guide" x-show="guideOn && status" x-cloak aria-labelledby="guide-title">
+              <h2 class="section-title" id="guide-title">How to use Palinex</h2>
+              <ol class="guide-steps">
+                <li>
+                  <h3>See what your agents cost</h3>
+                  <p>Home shows tokens and estimated cost for each agent and model. <a class="link-btn" href="#/activity">Trends</a> compares periods.</p>
+                </li>
+                <li>
+                  <h3>Continue work in a new session</h3>
+                  <p>Open a project in <a class="link-btn" href="#/work">Work</a> and copy its handoff. Paste it as the first message to your next agent.</p>
+                </li>
+                <li>
+                  <h3>Fix what keeps going wrong</h3>
+                  <p><a class="link-btn" href="#/doctor">Doctor</a> lists problems that repeat in your sessions, with a fix for each.</p>
+                </li>
+                <li>
+                  <h3>Find the best model for your work</h3>
+                  <p><a class="link-btn" href="#/experiments?tab=runs">Compare models</a> gives the same tasks to several models and checks the answers.</p>
+                </li>
+                <li class="guide-connect" x-show="agentCommands().length">
+                  <h3>Let your agent ask Palinex</h3>
+                  <p>Run the command in your project folder, then restart the agent. It can then look up the project context and earlier fixes itself. Put the Palinex file in its final place first, because moving it breaks the connection.</p>
+                  <template x-for="item in agentCommands()" :key="item.agent">
+                    <div class="guide-command">
+                      <span x-text="item.agent"></span>
+                      <code x-text="item.command"></code>
+                      <button class="btn btn-secondary btn-sm" type="button" :aria-label="'Copy the command for ' + item.agent" @click="copyAgentCommand(item)">Copy</button>
+                    </div>
+                  </template>
+                </li>
+              </ol>
+              <button class="icon-btn next-hide" type="button" @click="setGuide(false)" aria-label="Hide the guide" title="Hide the guide"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
+            </section>
+
+            <div class="home-top" x-show="nextCardsOn && overview && !firstScanRunning()" x-cloak>
               <p class="home-tagline">See what your coding agents cost, find the best model for your work, and hand work to the next agent.</p>
               <div class="home-top-grid" :class="{ single: isFirstRun() }">
                 <section class="home-hero" aria-label="Model test">
@@ -369,7 +406,7 @@
                   </template>
                 </section>
                 <div class="home-side" x-show="!isFirstRun()">
-                  <section class="next-card" x-show="homeProject()">
+                  <section class="next-card" x-show="homeProject() && !guideOn">
                     <span class="next-label">Hand over your work</span>
                     <a class="next-title" :href="'#/work?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
                     <p x-text="pluralize(homeProject()?.sessions || 0, 'session') + ' · last active ' + (formatRelativeShort(homeProject()?.last_active) || 'unknown')"></p>
@@ -386,7 +423,7 @@
               <button class="icon-btn next-hide" type="button" @click="setNextCards(false)" aria-label="Hide this part" title="Hide this part"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
             </div>
 
-            <template x-if="overview && !isFirstRun()">
+            <template x-if="overview && !showFirstRun()">
               <div class="usage-page" :class="{ 'is-updating': overviewLoading }" :aria-busy="overviewLoading ? 'true' : 'false'">
                 <section class="usage-top">
                   <div class="usage-summary">
@@ -2326,7 +2363,6 @@
                             <div class="why-generated-head">
                               <span class="daily-driver-label">Why these tasks?</span>
                               <span class="status-pill" :class="benchmarkWhyGenerated().fingerprint_method === 'semantic_refined' ? 'status-validated' : 'status-draft'" x-text="benchmarkWhyGenerated().fingerprint_method === 'semantic_refined' ? 'Semantic Refined' : 'Deterministic'"></span>
-                              <span class="family-tag" x-show="benchmarkWhyGenerated()?.demo_seeded">Seeded demo simulation — not live inference</span>
                             </div>
                             <div class="why-generated-meta">
                               <span x-text="'Period: ' + whyPeriodLabel(benchmarkWhyGenerated())"></span>
@@ -3130,7 +3166,6 @@
                         <span class="metric-label">Estimated saving</span>
                         <div class="escalation-savings-row">
                           <span class="metric-value" x-text="Number(leaderboard.escalation_simulation.estimated_cost_reduction_pct || 0).toFixed(1) + '%'"></span>
-                          <span class="family-tag escalation-demo-badge" x-show="isEscalationDemo()">Seeded demo simulation, not live inference</span>
                           <span class="family-tag escalation-sim-badge">Calculated from past runs</span>
                         </div>
                       </div>
@@ -3386,9 +3421,9 @@
             <div class="settings-section">
               <div class="section-header">
                 <h2 class="section-title">Data sources</h2>
-                <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="scanning || isDemoMode()" :title="isDemoMode() ? 'Rescan is disabled in Demo Mode' : null">
+                <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="runBlockedByScan()">
                   <svg class="icon"><use href="#i-refresh"></use></svg>
-                  <span x-text="scanning ? 'Scanning…' : 'Rescan'"></span>
+                  <span x-text="runBlockedByScan() ? 'Scanning…' : 'Rescan'"></span>
                 </button>
               </div>
               <template x-if="statusError">
@@ -3412,7 +3447,7 @@
                       <div class="source-scanned" x-text="src.detected ? formatRelative(src.last_scanned_at) : '—'"></div>
                       <div class="source-actions">
                         <span class="source-count" x-text="pluralize(src.sessions, 'session')"></span>
-                        <button class="btn btn-secondary btn-sm" type="button" x-show="!src.enabled && src.sessions > 0 && sourceRemoveConfirm !== src.name" :disabled="Boolean(sourceBusy) || isDemoMode()" @click="sourceRemoveConfirm = src.name"><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove data</button>
+                        <button class="btn btn-secondary btn-sm" type="button" x-show="!src.enabled && src.sessions > 0 && sourceRemoveConfirm !== src.name" :disabled="Boolean(sourceBusy)" @click="sourceRemoveConfirm = src.name"><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove data</button>
                         <button class="btn btn-secondary btn-sm" type="button" role="switch" :aria-checked="src.enabled ? 'true' : 'false'" :aria-label="'Include ' + (src.display_name || src.name) + ' in analysis'" :disabled="Boolean(sourceBusy)" @click="setSourceEnabled(src, !src.enabled)" x-text="sourceBusy === src.name ? 'Working…' : src.enabled ? 'Turn off' : 'Turn on'"></button>
                       </div>
                     </div>
@@ -3422,6 +3457,20 @@
                       <button class="btn btn-primary btn-sm" type="button" :disabled="Boolean(sourceBusy)" @click="removeSourceData(src)"><svg class="icon icon-sm"><use href="#i-trash"></use></svg>Remove</button>
                       <button class="btn btn-secondary btn-sm" type="button" @click="sourceRemoveConfirm = ''">Cancel</button>
                     </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <div class="settings-section" x-show="(status?.wsl || []).length" x-cloak>
+              <div class="section-header"><h2 class="section-title">WSL</h2></div>
+              <p class="scope-note">A scan reads the agents in each WSL system that runs. It does not start a system that is stopped.</p>
+              <div class="source-list">
+                <template x-for="distro in (status?.wsl || [])" :key="distro.name">
+                  <div class="source-item wsl-item">
+                    <div class="source-name" x-text="distro.name"></div>
+                    <span class="scope-note" x-text="wslState(distro)"></span>
+                    <button class="btn btn-secondary btn-sm" type="button" x-show="!distro.running" :disabled="runBlockedByScan()" @click="rescan(distro.name)">Start and read</button>
                   </div>
                 </template>
               </div>
@@ -4086,6 +4135,10 @@
                   <dd class="mono path-value" x-text="status?.db_path || '—'"></dd>
                 </div>
                 <div class="info-row">
+                  <dt>Guide on Home</dt>
+                  <dd><button class="link-btn" type="button" @click="setGuide(!guideOn)" x-text="guideOn ? 'Hide' : 'Show'"></button></dd>
+                </div>
+                <div class="info-row">
                   <dt>Suggestions on Home</dt>
                   <dd><button class="link-btn" type="button" @click="setNextCards(!nextCardsOn)" x-text="nextCardsOn ? 'Hide' : 'Show'"></button></dd>
                 </div>
@@ -4157,7 +4210,7 @@
             </template>
             <template x-if="!doctorLoading() && !diagnosticsError && doctorItems().length === 0">
               <div class="first-run">
-                <h2 class="section-title">No repeated problems found</h2>
+                <h2 class="section-title" x-text="runBlockedByScan() ? 'Palinex is still reading your history' : 'No repeated problems found'"></h2>
                 <p>Doctor reads your agent sessions and looks for tests that keep failing, files that are read again and again, broken setup steps and answers that were cut off. It needs several sessions in a project to see a pattern.</p>
               </div>
             </template>

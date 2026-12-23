@@ -171,6 +171,12 @@ impl ParsedSession {
 }
 
 pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSummary> {
+    let result = scan_sources(conn, cfg);
+    crate::wsl::scan_ended();
+    result
+}
+
+fn scan_sources(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSummary> {
     let sources = discover_sources(cfg);
     upsert_sources(conn, &sources)?;
 
@@ -179,6 +185,7 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         ..Default::default()
     };
 
+    crate::wsl::remove_old_copies();
     for src in &sources {
         let switched_on: bool = conn
             .query_row(
@@ -197,24 +204,11 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         let errors_before = summary.errors.len();
         let started = std::time::Instant::now();
 
-        let result = match src.name.as_str() {
-            "claude_code" => {
-                claude::index_claude_dir(conn, &src.root_path, &mut summary).and_then(|_| {
-                    claude_recovered::index_recovered_usage(conn, &src.root_path, &mut summary)
-                })
+        for root in &src.roots {
+            if let Err(e) = index_folder(conn, &src.name, root, &mut summary) {
+                summary.errors.push(format!("{}: {e}", src.name));
             }
-            "codex_cli" => codex::index_codex_dir(conn, &src.root_path, &mut summary),
-            "opencode" => opencode::index_opencode_dir(conn, &src.root_path, &mut summary),
-            "gemini_cli" => gemini::index_gemini_dir(conn, &src.root_path, &mut summary),
-            "antigravity" => antigravity::index_antigravity_dir(conn, &src.root_path, &mut summary),
-            "pi" => pi::index_pi_dir(conn, &src.root_path, &mut summary),
-            "deepseek_dsh" => deepseek_dsh::index_dsh_dir(conn, &src.root_path, &mut summary),
-            "copilot_cli" => copilot_cli::index_copilot_dir(conn, &src.root_path, &mut summary),
-            "hermes" => hermes::index_hermes_dir(conn, &src.root_path, &mut summary),
-            "cursor" => cursor::index_cursor_dir(conn, &src.root_path, &mut summary),
-            "mistral_vibe" => mistral_vibe::index_vibe_dir(conn, &src.root_path, &mut summary),
-            _ => Ok(()),
-        };
+        }
         let elapsed = started.elapsed();
 
         let stat = SourceScanStat {
@@ -236,9 +230,6 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         );
         summary.source_stats.push(stat);
 
-        if let Err(e) = result {
-            summary.errors.push(format!("{}: {e}", src.name));
-        }
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE sources SET last_scanned_at = ?2 WHERE name = ?1",
@@ -259,6 +250,31 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
     let _ = crate::pricing::refresh_stale_pricing(conn);
     crate::discovery::recompute_project_identities(conn)?;
     Ok(summary)
+}
+
+fn index_folder(
+    conn: &mut Connection,
+    source: &str,
+    root: &Path,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    match source {
+        "claude_code" => {
+            claude::index_claude_dir(conn, root, summary)?;
+            claude_recovered::index_recovered_usage(conn, root, summary)
+        }
+        "codex_cli" => codex::index_codex_dir(conn, root, summary),
+        "opencode" => opencode::index_opencode_dir(conn, root, summary),
+        "gemini_cli" => gemini::index_gemini_dir(conn, root, summary),
+        "antigravity" => antigravity::index_antigravity_dir(conn, root, summary),
+        "pi" => pi::index_pi_dir(conn, root, summary),
+        "deepseek_dsh" => deepseek_dsh::index_dsh_dir(conn, root, summary),
+        "copilot_cli" => copilot_cli::index_copilot_dir(conn, root, summary),
+        "hermes" => hermes::index_hermes_dir(conn, root, summary),
+        "cursor" => cursor::index_cursor_dir(conn, root, summary),
+        "mistral_vibe" => mistral_vibe::index_vibe_dir(conn, root, summary),
+        _ => Ok(()),
+    }
 }
 
 pub fn persist_parsed_session(
@@ -395,13 +411,14 @@ pub fn persist_parsed_session(
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty());
+    let log = session.file_path.as_deref().unwrap_or_default();
     let (resolved_cwd, project_provenance, project_confidence) = if let Some(cwd) = explicit_cwd {
         (
-            Some(cwd.to_string()),
+            Some(crate::wsl::windows_path(log, cwd).unwrap_or_else(|| cwd.to_string())),
             Some("explicit_cwd".to_string()),
             1.0f64,
         )
-    } else if let Some((inferred, confidence)) = infer_cwd_from_events(&session.events) {
+    } else if let Some((inferred, confidence)) = infer_cwd_from_events(&session.events, log) {
         (
             Some(inferred),
             Some("inferred_tool_paths".to_string()),
@@ -759,6 +776,11 @@ pub fn sqlite_fingerprint(db_path: &Path) -> (i64, i64) {
 }
 
 pub fn open_external_sqlite_readonly(path: &Path) -> Result<Connection> {
+    if let Some(copy) = crate::wsl::local_copy(path)? {
+        // SQLite must write to the copy to add the changes from its `-wal` file.
+        return Connection::open(&copy)
+            .with_context(|| format!("failed to open a copy of {}", path.display()));
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("failed to open sqlite read-only {}", path.display()))?;
@@ -944,7 +966,8 @@ fn is_edit_like_tool(name: &str) -> bool {
 
 /// Infer a project root from structured absolute paths in tool_use arguments.
 /// This never inspects conversation prose and only returns evidence-backed roots.
-pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
+/// `log` is the file that holds the events.
+pub fn infer_cwd_from_events(events: &[ParsedEvent], log: &str) -> Option<(String, f64)> {
     let mut candidates: HashMap<String, (usize, usize)> = HashMap::new();
     for ev in events {
         if ev.event_type != "tool_use" {
@@ -964,8 +987,9 @@ pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
             if !looks_absolute_path(&raw) {
                 continue;
             }
+            let raw = crate::wsl::windows_path(log, &raw).unwrap_or(raw);
             let path = Path::new(raw.trim());
-            let base = if path.exists() {
+            let base = if !crate::wsl::asleep(path) && path.exists() {
                 if path.is_file() {
                     path.parent().unwrap_or(path)
                 } else {
@@ -1025,10 +1049,17 @@ pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
 /// Re-evaluate project links for existing sessions without deleting data.
 pub fn recompute_project_attributions(conn: &mut Connection) -> Result<AttributionSummary> {
     let mut summary = AttributionSummary::default();
-    type SessionAttributionRow = (String, Option<String>, Option<i64>, Option<String>, f64);
+    type SessionAttributionRow = (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        f64,
+        Option<String>,
+    );
     let sessions: Vec<SessionAttributionRow> = {
         let mut stmt = conn.prepare(
-            "SELECT id, cwd, project_id, project_provenance, project_confidence FROM sessions",
+            "SELECT id, cwd, project_id, project_provenance, project_confidence, file_path FROM sessions",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -1038,13 +1069,14 @@ pub fn recompute_project_attributions(conn: &mut Connection) -> Result<Attributi
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, f64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
 
-    for (id, old_cwd, old_project_id, old_provenance, old_confidence) in sessions {
+    for (id, old_cwd, old_project_id, old_provenance, old_confidence, log) in sessions {
         summary.scanned_sessions += 1;
         let had_cwd = old_cwd.is_some();
         let explicit = old_cwd
@@ -1077,7 +1109,8 @@ pub fn recompute_project_attributions(conn: &mut Connection) -> Result<Attributi
                     Ok(ev)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if let Some((inferred, confidence)) = infer_cwd_from_events(&events) {
+            let log = log.unwrap_or_default();
+            if let Some((inferred, confidence)) = infer_cwd_from_events(&events, &log) {
                 summary.inferred += 1;
                 let pid = upsert_project_for_cwd(conn, &inferred)?;
                 (

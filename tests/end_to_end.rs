@@ -60,7 +60,8 @@ impl Home {
             .env("APPDATA", self.0.join("AppData/Roaming"))
             .env("LOCALAPPDATA", self.0.join("AppData/Local"))
             .env("PALINEX_DB_PATH", self.database())
-            .env("PALINEX_CONFIG_PATH", self.0.join("palinex/config.toml"));
+            .env("PALINEX_CONFIG_PATH", self.0.join("palinex/config.toml"))
+            .env("PALINEX_WSL_ROOT", self.0.join("wsl"));
         command
     }
 
@@ -287,19 +288,23 @@ impl Server {
     }
 
     fn get(&self, path: &str) -> String {
+        let response = self.request("GET", path);
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        body.to_string()
+    }
+
+    fn request(&self, method: &str, path: &str) -> String {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         let host = &self.address;
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
-        let response = String::from_utf8_lossy(&response);
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
-        body.to_string()
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     fn json(&self, path: &str) -> Value {
@@ -463,13 +468,253 @@ fn the_dashboard_serves_the_scanned_data() {
     assert!(!hits.as_array().unwrap().is_empty());
 }
 
+/// Poll the status until the scan ends.
+fn wait_for_scan(server: &Server) -> Value {
+    for _ in 0..300 {
+        let status = server.json("/api/status");
+        if status["background_scan"]["scanning"] == false {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("the scan did not end");
+}
+
 #[test]
-fn the_demo_shows_only_synthetic_data() {
+fn only_the_first_scan_is_marked_as_the_first() {
+    let home = Home::new("first_scan");
+    claude_code(&home);
+
+    let server = Server::start(&home, &[]);
+    let status = wait_for_scan(&server);
+    let scan = &status["background_scan"];
+    assert_eq!(scan["first_scan"], true);
+    assert_eq!(scan["last_error"], Value::Null);
+    assert!(scan["last_completed_at"].is_string());
+    let sources = status["sources"].as_array().unwrap();
+    let source = |name: &str| sources.iter().find(|s| s["name"] == name).unwrap();
+    assert_eq!(source("claude_code")["detected"], true);
+    assert_eq!(source("claude_code")["sessions"], 2);
+    assert!(source("claude_code")["last_scanned_at"].is_string());
+    assert_eq!(source("codex_cli")["detected"], false);
+    drop(server);
+
+    let server = Server::start(&home, &[]);
+    assert_eq!(
+        wait_for_scan(&server)["background_scan"]["first_scan"],
+        false
+    );
+}
+
+#[test]
+fn a_computer_without_agents_starts_with_an_empty_dashboard() {
+    let home = Home::new("no_agents");
+    let server = Server::start(&home, &[]);
+    let status = wait_for_scan(&server);
+    assert_eq!(status["background_scan"]["last_error"], Value::Null);
+    assert_eq!(status["total_sessions"], 0);
+    let sources = status["sources"].as_array().unwrap();
+    assert!(!sources.is_empty());
+    assert!(sources.iter().all(|s| s["detected"] == false));
+
+    // The guide shows commands that work without `palinex` on the PATH.
+    let commands = status["agent_commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 2);
+    for item in commands {
+        let command = item["command"].as_str().unwrap();
+        let program = command.split('"').nth(1).unwrap();
+        assert!(Path::new(program).is_file(), "{command}");
+        assert!(command.ends_with(" mcp"), "{command}");
+    }
+}
+
+#[test]
+fn init_shows_how_to_connect_an_agent_before_the_first_scan() {
+    let home = Home::new("init");
+    let output = home.palinex(&["init"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("palinex scan"), "{text}");
+    assert!(text.contains("claude mcp add palinex -- "), "{text}");
+    assert!(text.contains("codex mcp add palinex -- "), "{text}");
+
+    let output = home.palinex(&["init", "--write"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(!home.0.join("AGENTS.md").exists());
+}
+
+// ---- WSL ----
+
+/// A WSL system with a repository, a Claude Code session in it, and an
+/// OpenCode database that still has its last change in the `-wal` file.
+/// The session has one more reply for each number in `extra`.
+fn wsl_history(home: &Home, distro: &str, extra: usize) -> Connection {
+    let user = format!("wsl/{distro}/home/ann");
+    home.write(&format!("{user}/app/.git/config"), "");
+    home.write(&format!("{user}/app/src/lib.rs"), "");
+    let reply = |id: usize| {
+        json!({"type": "assistant", "sessionId": format!("{distro}-s"), "cwd": "/home/ann/app/src",
+               "timestamp": "2026-01-05T10:00:01.000Z", "requestId": format!("{distro}-{id}"),
+               "message": {"id": format!("{distro}-{id}"), "role": "assistant",
+                           "model": "claude-opus-5-5",
+                           "content": [{"type": "tool_use", "id": format!("t{id}"), "name": "Read",
+                                        "input": {"file_path": "/home/ann/app/src/lib.rs"}}],
+                           "usage": {"input_tokens": 100, "output_tokens": 10}}})
+    };
+    let replies: Vec<_> = (0..=extra).map(reply).collect();
+    home.write(
+        &format!("{user}/.claude/projects/-home-ann-app/s.jsonl"),
+        lines(&replies),
+    );
+
+    let db = Connection::open(home.path(&format!("{user}/.local/share/opencode/opencode.db")));
+    let db = db.unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, directory TEXT, title TEXT,
+                                             time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT,
+                                             time_created INTEGER, data TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO session VALUES (?1, '/home/ann/app', 'Linux', 1767618000000, 1767618000000)",
+        [format!("{distro}-o")],
+    )
+    .unwrap();
+    let message = json!({"role": "assistant", "modelID": "auto", "providerID": "fireworks",
+        "tokens": {"input": 7, "output": 3}});
+    db.execute(
+        "INSERT OR REPLACE INTO message VALUES (?1, ?2, 1767618000000, ?3)",
+        params![
+            format!("{distro}-m"),
+            format!("{distro}-o"),
+            message.to_string()
+        ],
+    )
+    .unwrap();
+    db
+}
+
+fn temporary_copies() -> usize {
+    std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("palinex-wsl-"))
+        .count()
+}
+
+#[test]
+fn the_history_in_wsl_adds_to_the_history_of_this_system() {
+    let home = Home::new("wsl");
+    claude_code(&home);
+    let opencode = wsl_history(&home, "Ubuntu", 0);
+    let before = temporary_copies();
+
+    let first = home.scan();
+    assert!(first.contains(" 4 session(s)"), "{first}");
+    assert_eq!(temporary_copies(), before, "a copy of a database stayed");
+    let second = home.scan();
+    assert!(second.contains(" 0 file(s) indexed"), "{second}");
+
+    let db = Connection::open(home.database()).unwrap();
+    let projects: Vec<(String, i64)> = db
+        .prepare(
+            "SELECT p.root_path, COUNT(*) FROM projects p JOIN sessions s ON s.project_id = p.id
+             WHERE p.name = 'app' GROUP BY p.id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // Both agents worked in one repository. Its folder opens from this system.
+    assert_eq!(projects.len(), 1, "{projects:?}");
+    assert_eq!(projects[0].1, 2);
+    assert!(Path::new(&projects[0].0).join("src/lib.rs").is_file());
+
+    let folders: String = db
+        .query_row(
+            "SELECT root_path FROM sources WHERE name = 'claude_code'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(folders.lines().count(), 2, "{folders}");
+    drop(opencode);
+}
+
+#[test]
+fn a_stopped_wsl_system_is_read_only_on_request() {
+    let home = Home::new("wsl_stopped");
+    drop(wsl_history(&home, "Ubuntu", 0));
+    home.write("wsl/Ubuntu.stopped", "");
+
+    let text = home.scan();
+    assert!(text.contains(" 0 session(s)"), "{text}");
+    assert!(text.contains("Ubuntu (WSL) is not running"), "{text}");
+
+    let server = Server::start(&home, &["--no-scan"]);
+    let status = server.json("/api/status");
+    assert_eq!(status["wsl"], json!([{"name": "Ubuntu", "running": false}]));
+    assert!(server
+        .request("POST", "/api/scan?wsl=Other")
+        .contains("400 Bad Request"));
+    assert!(server
+        .request("POST", "/api/scan?wsl=Ubuntu")
+        .contains("200 OK"));
+    let status = server.json("/api/status");
+    assert_eq!(status["wsl"][0]["running"], true);
+    assert_eq!(status["total_sessions"], 2);
+    drop(server);
+
+    // It stops again. Its sessions, folder and project stay.
+    home.write("wsl/Ubuntu.stopped", "");
+    drop(wsl_history(&home, "Ubuntu", 1));
+    let text = home.scan();
+    assert!(text.contains(" 0 file(s) indexed"), "{text}");
+    assert!(home.0.join("wsl/Ubuntu.stopped").exists());
+    let server = Server::start(&home, &["--no-scan"]);
+    let status = server.json("/api/status");
+    assert_eq!(status["total_sessions"], 2);
+    let sources = status["sources"].as_array().unwrap();
+    let claude = sources.iter().find(|s| s["name"] == "claude_code").unwrap();
+    assert_eq!(claude["detected"], true);
+    drop(server);
+
+    let output = home.palinex(&["scan", "--wsl"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(" 2 file(s) indexed"), "{text}");
+    assert!(!text.contains("is not running"), "{text}");
+}
+
+#[test]
+fn wsl_can_be_turned_off() {
+    let home = Home::new("wsl_off");
+    drop(wsl_history(&home, "Ubuntu", 0));
+    home.write("palinex/config.toml", "[wsl]\nenabled = false\n");
+    let text = home.scan();
+    assert!(text.contains(" 0 session(s)"), "{text}");
+    assert!(!text.contains("WSL"), "{text}");
+}
+
+#[test]
+fn the_removed_demo_option_does_not_read_the_history() {
     let home = Home::new("demo");
     claude_code(&home);
-    let server = Server::start(&home, &["--demo"]);
-    let overview = server.json("/api/overview?range=all");
-    assert_eq!(overview["total_sessions"], 42);
-    let hits = server.json("/api/search?q=zebra");
-    assert!(hits.as_array().unwrap().is_empty(), "{hits}");
+    let output = home.palinex(&["--demo", "--no-open"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no demo mode"));
+    assert!(!home.database().exists());
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn test_data_needs_its_own_database() {
+    let home = Home::new("seed");
+    let mut command = home.palinex(&["seed-test-data"]);
+    let output = command.env_remove("PALINEX_DB_PATH").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("PALINEX_DB_PATH"));
 }

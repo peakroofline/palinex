@@ -333,6 +333,140 @@ test("searching filters projects by name and folder", () => {
   assert.equal(ui.filteredProjects().length, 2);
 });
 
+const agent = (name, more = {}) => ({ name, display_name: name, detected: true, enabled: true, sessions: 0, last_scanned_at: null, ...more });
+
+function firstRun(scan, sources, storage) {
+  const ui = app({ total_sessions: 0 }, storage);
+  ui.projects = [];
+  ui.projectsLoaded = true;
+  ui.status = { background_scan: { scanning: false, first_scan: true, last_error: null, ...scan }, sources };
+  return ui;
+}
+
+test("Home waits for the end of the first scan, and not for later scans", () => {
+  const ui = firstRun({ scanning: true }, [agent("claude", { sessions: 70 })]);
+  // Part of the history is already in the database.
+  ui.overview = { total_sessions: 70 };
+  ui.projects = [{ id: 1 }];
+  assert.equal(ui.isFirstRun(), false);
+  assert.equal(ui.showFirstRun(), true);
+  ui.status.background_scan.scanning = false;
+  assert.equal(ui.showFirstRun(), false);
+  ui.status.background_scan = { scanning: true, first_scan: false };
+  assert.equal(ui.showFirstRun(), false);
+});
+
+test("the first scan shows its progress for each agent", () => {
+  const ui = firstRun({ scanning: true }, []);
+  const states = [
+    [agent("a", { sessions: 1200, last_scanned_at: "2026-01-05T10:00:00Z" }), "1,200 sessions"],
+    [agent("b", { sessions: 1 }), "reading, 1 session"],
+    [agent("c"), "waiting"],
+    [agent("d", { detected: false }), "not found"],
+    [agent("e", { enabled: false }), "off"],
+  ];
+  ui.status.sources = states.map(([source]) => source);
+  for (const [source, text] of states) assert.equal(ui.firstRunState(source), text);
+  assert.match(ui.firstRunTitle(), /^Reading/);
+  assert.match(ui.firstRunText(), /^1,201 sessions read so far/);
+  ui.status.background_scan.scanning = false;
+  assert.equal(ui.firstRunState(agent("c")), "found");
+});
+
+test("the first screen tells no agents, no scan and a failed scan apart", () => {
+  assert.equal(firstRun({}, [agent("a", { detected: false })]).firstRunTitle(), "No agent history found yet");
+  assert.equal(firstRun({}, [agent("a")]).firstRunTitle(), "No sessions read yet");
+  const failed = firstRun({ last_error: "disk is full" }, [agent("a")]);
+  assert.match(failed.firstRunTitle(), /could not read/);
+  assert.equal(failed.firstRunText(), "disk is full");
+});
+
+/** The page after a poll finds that the startup scan ended. */
+async function endOfScan(scan) {
+  const context = load();
+  const ui = context.palinexApp();
+  ui.status = { background_scan: { scanning: true, first_scan: true }, sources: [] };
+  const calls = [];
+  for (const name of ["loadProjects", "refreshCurrentViewData", "loadDoctorCount"]) ui[name] = async () => calls.push(name);
+  context.fetch = async () => ({ ok: true, json: async () => ({ background_scan: { scanning: false, first_scan: true, ...scan }, sources: [] }) });
+  await ui.pollBackgroundScan();
+  ui.dismissToast = () => {};
+  return { ui, calls };
+}
+
+test("the end of a startup scan loads the results, and a failed one says so", async () => {
+  const good = await endOfScan({ last_error: null });
+  assert.deepEqual(good.calls, ["loadProjects", "refreshCurrentViewData", "loadDoctorCount"]);
+  assert.equal(good.ui.scanNoticeIsError, false);
+  const bad = await endOfScan({ last_error: "disk is full" });
+  assert.equal(bad.ui.scanNoticeIsError, true);
+  assert.equal(bad.ui.scanNotice, "Scan failed: disk is full");
+});
+
+test("a scan cannot start during another, and a refusal is readable", async () => {
+  const context = load();
+  const ui = context.palinexApp();
+  let posts = 0;
+  context.fetch = async (url, options) => {
+    if (options?.method === "POST") {
+      posts++;
+      return { ok: false, status: 409, statusText: "Conflict", text: async () => '{"error":"A scan is already in progress."}' };
+    }
+    return { ok: true, json: async () => ({ background_scan: { scanning: false }, sources: [] }) };
+  };
+  ui.status = { background_scan: { scanning: true }, sources: [] };
+  await ui.rescan();
+  assert.equal(posts, 0);
+  // Another tab can start a scan that this page does not know about.
+  ui.status.background_scan.scanning = false;
+  await ui.rescan();
+  assert.equal(posts, 1);
+  assert.equal(ui.scanNotice, "Scan failed: A scan is already in progress.");
+  assert.equal(ui.scanning, false);
+});
+
+test("the guide connects only the agents on this computer", () => {
+  const ui = firstRun({}, [agent("claude_code"), agent("codex_cli", { detected: false })]);
+  const commands = [{ source: "claude_code", command: "claude" }, { source: "codex_cli", command: "codex" }];
+  ui.status.agent_commands = commands;
+  assert.deepEqual([...ui.agentCommands()], [commands[0]]);
+  ui.status.sources[0].enabled = false;
+  assert.equal(ui.agentCommands().length, 0);
+});
+
+test("a stopped WSL system can be started and read, and says if it was read before", async () => {
+  const context = load();
+  const ui = context.palinexApp();
+  const ubuntu = { name: "Ubuntu", running: false };
+  ui.status = {
+    background_scan: { scanning: false }, wsl: [ubuntu, { name: "Debian", running: true }],
+    sources: [agent("claude_code", { root_path: "C:\\Users\\ann\\.claude\\projects" })],
+  };
+  assert.deepEqual([...ui.stoppedWsl()], [ubuntu]);
+  assert.match(ui.wslState(ubuntu), /Not read yet/);
+  ui.status.sources[0].root_path += "\n\\\\wsl.localhost\\Ubuntu\\home\\ann\\.claude\\projects";
+  assert.equal(ui.wslWasRead(ubuntu), true);
+  assert.equal(ui.wslWasRead({ name: "Ubuntu-24.04" }), false);
+
+  let posted;
+  context.fetch = async (url, options) => {
+    if (options?.method === "POST") posted = url;
+    return { ok: false, status: 500, statusText: "", text: async () => "" };
+  };
+  await ui.rescan("Ubuntu 24");
+  assert.equal(posted, "/api/scan?wsl=Ubuntu%2024");
+});
+
+test("the guide shows until it is hidden, and stays hidden", () => {
+  const storage = {};
+  const ui = app(null, storage);
+  assert.equal(ui.guideOn, true);
+  ui.setGuide(false);
+  assert.equal(app(null, storage).guideOn, false);
+  ui.setGuide(true);
+  assert.equal(app(null, storage).guideOn, true);
+});
+
 test("every function the page calls exists", () => {
   const context = load();
   const component = context.palinexApp();

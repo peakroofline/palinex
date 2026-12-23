@@ -7,3 +7,20 @@ Palinex works out of the box with zero configuration. To enable or disable adapt
 - **Linux:** `~/.config/palinex/config.toml`
 
 Paths in `config.toml` support `~` home-directory expansion. See [`.env.example`](../.env.example) and `config.example.toml` for environment variables and source options.
+
+## WSL
+
+On Windows, Palinex reads the agents on Windows and the agents in WSL. You do not have to install Palinex in WSL.
+
+- A scan reads each WSL system that runs. It reads the default folders of each agent in each home folder.
+- A scan does not start a stopped system. To start it and read it, select **Start and read** in Settings, or run `palinex scan --wsl`.
+- Palinex keeps the history of a system that is stopped.
+- Palinex only reads the files. It copies an agent database to a temporary folder before it opens it, because SQLite is not reliable over the WSL file share.
+- If you set `paths` for an agent, they replace the default folders on Windows only. Palinex still reads the default folders in WSL.
+
+To turn this off:
+
+```toml
+[wsl]
+enabled = false
+```

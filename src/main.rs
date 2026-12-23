@@ -8,7 +8,6 @@ mod config;
 mod context_retrieval;
 mod database;
 mod date_range;
-mod demo_mode;
 mod discovery;
 mod environments;
 mod evolution;
@@ -34,9 +33,12 @@ mod semantic_dev;
 mod server;
 mod sources;
 mod tasks;
+#[cfg(any(test, debug_assertions))]
+mod test_workspace;
 mod trends;
 mod window;
 mod workload;
+mod wsl;
 
 use anyhow::Result;
 use std::net::SocketAddr;
@@ -83,9 +85,9 @@ DOCTOR OPTIONS:\n\
   --project-id <id>              Scope to one project; --all checks every project\n\
   --json                         Print structured JSON\n\n\
 OTHER OPTIONS:\n\
-  --demo                         Seed a synthetic demo workspace in an isolated temp DB (skips local scan)\n\
   --port <PORT>                  Bind a specific loopback port (falls back to an OS-assigned port if busy)\n\
   --no-open                      Start the server without opening the browser\n\
+  --wsl                          With `scan`: start the WSL distros that do not run, and read them\n\
   --no-scan                      Skip the background startup scan and serve cached data immediately\n\
   -h, --help                     Print this help and exit\n\
   -V, --version                  Print version and exit\n\n\
@@ -120,12 +122,8 @@ fn spawn_background_scan(
     config: AppConfig,
     scan_status: Arc<Mutex<ScanRuntimeStatus>>,
 ) {
-    {
-        let mut status = scan_status.lock().unwrap();
-        status.scanning = true;
-        status.last_started_at = Some(chrono::Utc::now().to_rfc3339());
-        status.last_error = None;
-    }
+    let first_scan = server::is_first_scan(&db);
+    scan_status.lock().unwrap().start(first_scan);
 
     tokio::spawn(async move {
         let db_for_scan = db.clone();
@@ -196,12 +194,18 @@ async fn main() -> Result<()> {
         Some("init") => return cli::init::run_init(&args),
         Some("mcp") => return cli::mcp::run_mcp(&args),
         Some("recall") => return cli::run_recall_cli(&args),
+        #[cfg(debug_assertions)]
+        Some("seed-test-data") => return test_workspace::run(),
         _ => {}
+    }
+
+    // An old script must not read the real history by accident.
+    if args.iter().any(|a| a == "--demo") {
+        anyhow::bail!("Palinex has no demo mode any more. Run it without --demo.");
     }
 
     let scan_only =
         matches!(cli::subcommand_of(&args), Some("scan")) || args.iter().any(|a| a == "scan");
-    let demo_flag = args.iter().any(|a| a == "--demo");
     let no_open = args.iter().any(|a| a == "--no-open");
     let no_scan = args.iter().any(|a| a == "--no-scan");
     let port: u16 = args
@@ -212,31 +216,30 @@ async fn main() -> Result<()> {
 
     println!("Palinex v{}", env!("CARGO_PKG_VERSION"));
 
-    let config = AppConfig::load().unwrap_or_else(|e| {
+    let mut config = AppConfig::load().unwrap_or_else(|e| {
         eprintln!("Config warning: {e}. Using defaults.");
         AppConfig::default()
     });
 
-    let db = if demo_flag {
-        let demo_path = std::env::var("PALINEX_DB_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("palinex-demo.db"));
-        Database::open(&demo_path)?
-    } else {
-        Database::open_default()?
-    };
+    if scan_only && args.iter().any(|a| a == "--wsl") {
+        config.wsl.start = wsl::distros().into_iter().map(|d| d.name).collect();
+    }
+
+    let db = Database::open_default()?;
     println!("Database: {}", db.path.display());
 
-    if demo_flag {
-        let mut conn = db.conn.lock().unwrap();
-        demo_mode::seed_demo_database(&mut conn)?;
-        println!("Demo mode active: synthetic workspace ready.");
-    } else if scan_only {
+    if scan_only {
         let mut conn = db.conn.lock().unwrap();
         let summary = run_full_scan(&mut conn, &config)?;
         print_scan_summary(&summary);
+        if config.wsl.enabled {
+            for distro in wsl::distros().iter().filter(|d| !d.running) {
+                println!(
+                    "{} (WSL) is not running, so this scan did not read it. `palinex scan --wsl` starts it.",
+                    distro.name
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -251,7 +254,6 @@ async fn main() -> Result<()> {
         fireworks_client: Arc::new(RwLock::new(config.fireworks.client())),
         config: config.clone(),
         scan_status: scan_status.clone(),
-        demo_mode: demo_flag,
     });
 
     let app = build_router(state);
@@ -265,7 +267,7 @@ async fn main() -> Result<()> {
     println!("Dashboard running at {url}");
     println!("Press Ctrl+C to stop.");
 
-    if !demo_flag && !no_scan {
+    if !no_scan {
         spawn_background_scan(db.clone(), config.clone(), scan_status.clone());
     }
 

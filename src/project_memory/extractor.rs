@@ -317,7 +317,7 @@ fn clean_user_text(raw: &str) -> String {
 }
 
 fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let mut normalized = crate::wsl::like_root(&raw.trim().replace('\\', "/"), root_path);
     if let Some(rest) = normalized.strip_prefix("//?/") {
         normalized = rest.to_string();
     }
@@ -352,6 +352,12 @@ pub fn normalize_repo_paths_in_text(text: &str, root_path: &str) -> String {
     if root_trim.is_empty() || text.is_empty() {
         return text.to_string();
     }
+    // An agent in WSL writes the project folder as a Linux path.
+    let linux = crate::wsl::linux_path(root_trim).filter(|linux| text.contains(linux.as_str()));
+    let text = &match linux {
+        Some(linux) => normalize_repo_paths_in_text(text, &linux),
+        None => text.to_string(),
+    };
     let root_slash = root_trim.to_ascii_lowercase();
     let root_backslash = root_slash.replace('/', "\\");
     let lower = text.to_ascii_lowercase();

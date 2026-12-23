@@ -1650,7 +1650,6 @@ mod tests {
             scan_status: Arc::new(std::sync::Mutex::new(
                 crate::server::ScanRuntimeStatus::default(),
             )),
-            demo_mode: false,
         })
     }
 

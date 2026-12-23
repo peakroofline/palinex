@@ -5,13 +5,88 @@
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
+use serde::Serialize;
 
 use super::{has_flag, prepare_project, resolve_project_scope};
+use crate::analytics::SourceStatus;
 use crate::context_retrieval::{assemble_task_handoff, AssembledHandoff, ContextQuery};
 use crate::database::Database;
 
 const BLOCK_START: &str = "<!-- palinex:start -->";
 const BLOCK_END: &str = "<!-- palinex:end -->";
+
+/// The command that connects one coding agent to `palinex mcp`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCommand {
+    /// Name of the agent in the `sources` table.
+    pub source: &'static str,
+    pub agent: String,
+    pub command: String,
+}
+
+/// These name this program by its full path, because a downloaded binary is
+/// usually not on the PATH and has another file name.
+pub fn agent_commands() -> Vec<AgentCommand> {
+    let program = std::env::current_exe()
+        .map(|path| format!("\"{}\"", path.display()))
+        .unwrap_or_else(|_| "palinex".to_string());
+    [
+        ("claude_code", "Claude Code", "claude"),
+        ("codex_cli", "Codex", "codex"),
+    ]
+    .into_iter()
+    .map(|(source, agent, cli)| AgentCommand {
+        source,
+        agent: agent.to_string(),
+        command: format!("{cli} mcp add palinex -- {program} mcp"),
+    })
+    .collect()
+}
+
+/// The commands for this computer. An agent that was found in WSL needs one to
+/// run there. It starts this same program, so there is one history.
+pub fn agent_commands_for(sources: &[SourceStatus]) -> Vec<AgentCommand> {
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|path| crate::wsl::linux_path(&path.to_string_lossy()));
+    let mut commands = Vec::new();
+    for native in agent_commands() {
+        let folders = sources
+            .iter()
+            .find(|s| s.name == native.source && s.detected)
+            .map(|s| s.root_path.as_str())
+            .unwrap_or_default();
+        let mut distros: Vec<_> = folders.lines().map(crate::wsl::distro_of).collect();
+        distros.dedup();
+        if distros.is_empty() {
+            distros.push(None);
+        }
+        for distro in distros {
+            match (distro, &program) {
+                (None, _) => commands.push(native.clone()),
+                (Some(distro), Some(program)) => commands.push(AgentCommand {
+                    agent: format!("{} in {distro}", native.agent),
+                    command: native.command.split_once('"').map_or_else(
+                        || native.command.clone(),
+                        |(start, _)| format!("{start}\"{program}\" mcp"),
+                    ),
+                    ..native.clone()
+                }),
+                _ => {}
+            }
+        }
+    }
+    commands
+}
+
+fn print_agent_commands() {
+    println!("Connect your agent (run one in the project folder, then restart the agent):");
+    for AgentCommand { agent, command, .. } in agent_commands() {
+        println!("  {agent:<12} {command}");
+    }
+    println!("  Keep this program where it is. If you move it, connect the agent again.");
+    println!("  Other        command: this program, argument: `mcp`, transport: stdio\n");
+}
 
 /// Short, shareable instructions: stable facts only, no local paths.
 fn instruction_block(handoff: &AssembledHandoff) -> String {
@@ -67,9 +142,16 @@ pub fn run_init(args: &[String]) -> Result<()> {
     let conn = db.conn.lock().unwrap();
     crate::sources::apply_filter(&conn, true)?;
     let explicit = super::parse_project_id(args)?;
-    let project_id = resolve_project_scope(&conn, explicit)?.ok_or_else(|| {
-        anyhow!("No recorded sessions for this directory yet. Run `palinex scan`, then try again.")
-    })?;
+    let Some(project_id) = resolve_project_scope(&conn, explicit)? else {
+        let message = "No recorded sessions for this directory yet. Run `palinex scan`, then run `palinex init` again.";
+        // Nothing can be written without recorded facts.
+        if has_flag(args, "--write") {
+            return Err(anyhow!(message));
+        }
+        println!("{message}\n");
+        print_agent_commands();
+        return Ok(());
+    };
     let root = prepare_project(&conn, project_id)?
         .ok_or_else(|| anyhow!("The project has no recorded root directory."))?;
     let handoff = assemble_task_handoff(
@@ -82,10 +164,7 @@ pub fn run_init(args: &[String]) -> Result<()> {
     )?;
     println!("{}", handoff.markdown);
 
-    println!("Connect your agent (run one, then restart the agent):");
-    println!("  Claude Code  claude mcp add palinex -- palinex mcp");
-    println!("  Codex        codex mcp add palinex -- palinex mcp");
-    println!("  Other        command `palinex`, argument `mcp`, transport stdio\n");
+    print_agent_commands();
 
     let block = instruction_block(&handoff);
     let path = root.join("AGENTS.md");

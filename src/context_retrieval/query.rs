@@ -992,7 +992,7 @@ fn primary_file_path(content: &str) -> Option<String> {
 }
 
 fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let mut normalized = crate::wsl::like_root(&raw.trim().replace('\\', "/"), root_path);
     if let Some(rest) = normalized.strip_prefix("//?/") {
         normalized = rest.to_string();
     }
@@ -2918,7 +2918,7 @@ pub(crate) fn is_task_related(item: &ContextItem) -> bool {
 }
 
 fn apply_disk_availability(items: &mut [ContextItem], root: &Path) {
-    if !root.is_dir() {
+    if !crate::wsl::is_dir(root) {
         return;
     }
     for item in items.iter_mut() {

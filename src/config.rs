@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub openrouter: OpenRouterConfig,
     #[serde(default)]
     pub fireworks: FireworksConfig,
+    #[serde(default)]
+    pub wsl: crate::wsl::WslConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -38,6 +38,8 @@ pub const CAPABILITIES: &[&str] = &[
     "constraint_adherence",
 ];
 
+// Only the test data uses this.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub const TEMPLATE_IDS: &[&str] = &[
     TEMPLATE_CSV_SCHEMA_NORMALIZE,
     TEMPLATE_NESTED_JSON_ROLLUP,
@@ -56,6 +58,7 @@ pub struct TemplateSpec {
     pub title: &'static str,
     pub family: &'static str,
     pub capability: &'static str,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub summary: &'static str,
 }
 
@@ -124,6 +127,8 @@ pub fn template_spec(template_id: &str) -> Option<&'static TemplateSpec> {
         .find(|spec| spec.template_id == template_id)
 }
 
+// Only the test data uses this.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn template_ids() -> Vec<&'static str> {
     TEMPLATE_IDS.to_vec()
 }
@@ -451,6 +456,8 @@ fn has_edge_case(params: Option<&TemplateStressParams>, name: &str) -> bool {
 }
 
 /// Instantiate one template deterministically from `(template_id, seed, difficulty)`.
+// Only the test data uses this.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn instantiate_template(
     template_id: &str,
     seed: u64,

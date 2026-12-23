@@ -50,6 +50,10 @@ enabled = true
 enabled = true
 # paths = ["~/.copilot/session-state"]
 
+# Windows only. Read the agents in the WSL systems that run.
+[wsl]
+enabled = true
+
 # Optional. You can also set this in Settings. It wins over FIREWORKS_API_KEY.
 # [fireworks]
 # api_key = "fw_..."

@@ -432,6 +432,9 @@ fn refresh_sessions(conn: &Connection) -> Result<()> {
 /// The shared git folder of the repository that contains `root`, so that the
 /// worktrees of one repository are read once.
 fn git_folder(root: &Path) -> Option<PathBuf> {
+    if crate::wsl::asleep(root) {
+        return None;
+    }
     let dot_git = root
         .ancestors()
         .map(|a| a.join(".git"))
@@ -440,12 +443,8 @@ fn git_folder(root: &Path) -> Option<PathBuf> {
         return std::fs::canonicalize(dot_git).ok();
     }
     let text = std::fs::read_to_string(&dot_git).ok()?;
-    let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-    let folder = if target.is_absolute() {
-        target
-    } else {
-        dot_git.parent()?.join(target)
-    };
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let folder = crate::discovery::linked_git_folder(dot_git.parent()?, target);
     let shared = match std::fs::read_to_string(folder.join("commondir")) {
         Ok(common) => folder.join(common.trim()),
         Err(_) => folder,
@@ -454,9 +453,9 @@ fn git_folder(root: &Path) -> Option<PathBuf> {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Option<String> {
-    let path = folder.to_string_lossy();
     // Git does not accept the long-path form that Windows returns.
-    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let path = crate::discovery::strip_verbatim_prefix(folder);
+    let path = path.display();
     let output = Command::new("git")
         .args([
             "-c",
@@ -567,10 +566,10 @@ fn refresh_repos(conn: &Connection) -> Result<()> {
             params![key, stamp, serde_json::to_string(&facts)?],
         )?;
     }
-    for key in stored
-        .keys()
-        .filter(|key| !alive.contains(*key) && !key.starts_with("demo:"))
-    {
+    for key in stored.keys().filter(|key| !alive.contains(*key)) {
+        if crate::wsl::asleep(Path::new(key)) {
+            continue;
+        }
         tx.execute("DELETE FROM trend_repos WHERE repo = ?1", [key])?;
     }
     tx.execute(
@@ -692,7 +691,8 @@ pub fn facts(conn: &Connection) -> Result<Value> {
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let root: String = r.get(2)?;
-        missing_folders += i64::from(!Path::new(&root).is_dir());
+        let folder = Path::new(&root);
+        missing_folders += i64::from(!crate::wsl::asleep(folder) && !folder.is_dir());
         project_names.insert(r.get(0)?, (r.get(1)?, root));
     }
 

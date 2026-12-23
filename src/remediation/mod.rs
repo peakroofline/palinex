@@ -1036,7 +1036,7 @@ pub(crate) fn is_shell_tool(tool: &str) -> bool {
 }
 
 pub(crate) fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let mut normalized = crate::wsl::like_root(&raw.trim().replace('\\', "/"), root_path);
     if let Some(rest) = normalized.strip_prefix("//?/") {
         normalized = rest.to_string();
     }
