@@ -585,19 +585,55 @@ pub fn write_session_provenance(
     events: &[ParsedEvent],
     event_ids: &[i64],
 ) -> Result<()> {
+    write_provenance_from(conn, session_id, source_name, events, event_ids, i64::MIN)
+}
+
+/// The stored events before `from`. Only user messages have their text.
+fn events_before(conn: &Connection, session_id: &str, from: i64) -> Result<Vec<ParsedEvent>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, role, event_type, timestamp,
+                CASE WHEN role = 'user' AND event_type = 'message' THEN content END
+         FROM events WHERE session_id = ?1 AND seq < ?2 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![session_id, from], |r| {
+        let (role, kind): (String, String) = (r.get(1)?, r.get(2)?);
+        let text = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+        let mut event = ParsedEvent::new(r.get(0)?, &role, &kind, text);
+        event.timestamp = r.get(3)?;
+        Ok(event)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `events` are the events of the session from `from` on.
+pub fn write_provenance_from(
+    conn: &Connection,
+    session_id: &str,
+    source_name: &str,
+    events: &[ParsedEvent],
+    event_ids: &[i64],
+    from: i64,
+) -> Result<()> {
     if events.is_empty() || event_ids.len() != events.len() {
         return Ok(());
     }
+    // Whether a message is a repeat depends on all messages before it.
+    let mut all = Vec::new();
+    if from > i64::MIN {
+        all = events_before(conn, session_id, from)?;
+    }
+    let earlier = all.len();
+    let events = if earlier == 0 {
+        events
+    } else {
+        all.extend_from_slice(events);
+        &all
+    };
     let classifications = classify_parsed_events(source_name, events);
     let now = Utc::now().to_rfc3339();
-    for ((event_id, cls), ev) in event_ids
-        .iter()
-        .zip(classifications.iter())
-        .zip(events.iter())
-    {
-        let _ = ev;
-        conn.execute(
-            "INSERT INTO event_metadata (
+    // A row that would stay the same is not written again.
+    let mut write = conn.prepare_cached(
+        "INSERT INTO event_metadata (
                 event_id, session_id, provenance, provenance_reason, content_hash,
                 is_duplicate, duplicate_of_seq, duplicate_kind, interaction_intent,
                 intent_confidence, intent_classification, intent_version, error_source,
@@ -617,25 +653,35 @@ pub fn write_session_provenance(
                 intent_version = excluded.intent_version,
                 error_source = excluded.error_source,
                 classification_version = excluded.classification_version,
-                updated_at = excluded.updated_at",
-            params![
-                event_id,
-                session_id,
-                cls.provenance,
-                cls.provenance_reason,
-                cls.content_hash,
-                if cls.is_duplicate { 1 } else { 0 },
-                cls.duplicate_of_seq,
-                cls.duplicate_kind,
-                cls.interaction_intent,
-                cls.intent_confidence,
-                cls.intent_classification,
-                cls.intent_version,
-                cls.error_source,
-                PROVENANCE_VERSION,
-                now
-            ],
-        )?;
+                updated_at = excluded.updated_at
+             WHERE (session_id, provenance, provenance_reason, content_hash, is_duplicate,
+                    duplicate_of_seq, duplicate_kind, interaction_intent, intent_confidence,
+                    intent_classification, intent_version, error_source, classification_version)
+                IS NOT (excluded.session_id, excluded.provenance, excluded.provenance_reason,
+                    excluded.content_hash, excluded.is_duplicate, excluded.duplicate_of_seq,
+                    excluded.duplicate_kind, excluded.interaction_intent,
+                    excluded.intent_confidence, excluded.intent_classification,
+                    excluded.intent_version, excluded.error_source,
+                    excluded.classification_version)",
+    )?;
+    for (event_id, cls) in event_ids.iter().zip(&classifications[earlier..]) {
+        write.execute(params![
+            event_id,
+            session_id,
+            cls.provenance,
+            cls.provenance_reason,
+            cls.content_hash,
+            if cls.is_duplicate { 1 } else { 0 },
+            cls.duplicate_of_seq,
+            cls.duplicate_kind,
+            cls.interaction_intent,
+            cls.intent_confidence,
+            cls.intent_classification,
+            cls.intent_version,
+            cls.error_source,
+            PROVENANCE_VERSION,
+            now
+        ])?;
     }
     let metrics = compute_session_metrics(events, &classifications);
     upsert_session_metrics(conn, session_id, &metrics, &now)?;

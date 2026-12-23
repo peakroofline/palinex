@@ -19,8 +19,10 @@
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/work.css" />
   <link rel="stylesheet" href="/trends.css" />
+  <link rel="stylesheet" href="/session.css" />
   <script src="/vendor/echarts.min.js"></script>
   <script src="/trends.js"></script>
+  <script src="/session.js"></script>
   <script src="/app.js"></script>
   <script defer src="/vendor/alpine.min.js"></script>
 </head>
@@ -254,7 +256,9 @@
             <span class="scan-dot" aria-hidden="true"></span>
             <span>Indexing in background…</span>
           </span>
-          <span class="indexed-time" x-show="status && !scanning && !backgroundScanning()" x-text="lastIndexedLabel()"></span>
+          <span class="scan-status" x-show="reportsUpdating > 0 && !scanning && !backgroundScanning()" x-cloak role="status">Updating this report…</span>
+          <span class="indexed-time" x-show="status && !scanning && !backgroundScanning() && !reportsUpdating" x-text="lastIndexedLabel()"></span>
+          <button class="btn btn-secondary btn-sm" type="button" x-show="newDataAvailable && !runBlockedByScan()" x-cloak @click="showNewData()">New data · Refresh</button>
           <button class="btn btn-secondary btn-sm" type="button" @click="rescan()" :disabled="runBlockedByScan() || arenaIsRunning()" :title="arenaIsRunning() ? 'Wait until the test is done' : null" aria-label="Rescan local data">
             <svg class="icon"><use href="#i-refresh"></use></svg>
             <span x-text="runBlockedByScan() ? 'Scanning…' : 'Rescan'"></span>
@@ -297,6 +301,14 @@
         </div>
       </div>
 
+      <section class="next-card sign-in-question" x-show="desktopApp?.ask_about_sign_in" x-cloak aria-label="Start at sign-in">
+        <strong>Start Palinex when you sign in to Windows?</strong>
+        <p>It waits in the tray and keeps your sessions up to date. You can change this in Settings.</p>
+        <div class="form-actions">
+          <button class="btn btn-primary btn-sm" type="button" :disabled="desktopBusy" @click="saveStartAtSignIn(true)">Yes, start it</button>
+          <button class="btn btn-secondary btn-sm" type="button" :disabled="desktopBusy" @click="saveStartAtSignIn(false)">No</button>
+        </div>
+      </section>
       <main class="content" id="main-content" :class="{ 'work-content': view === 'projects' }">
         <!-- Home -->
         <section class="view view-home" x-show="view === 'home'" x-cloak>
@@ -368,57 +380,21 @@
               <button class="icon-btn next-hide" type="button" @click="setGuide(false)" aria-label="Hide the guide" title="Hide the guide"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
             </section>
 
-            <div class="home-top" x-show="nextCardsOn && overview && !firstScanRunning()" x-cloak>
+            <div class="home-top" x-show="nextCardsOn && overview && !showFirstRun()" x-cloak>
               <p class="home-tagline">See what your coding agents cost, find the best model for your work, and hand work to the next agent.</p>
-              <div class="home-top-grid" :class="{ single: isFirstRun() }">
-                <section class="home-hero" aria-label="Model test">
-                  <template x-if="!homeRace">
-                    <div class="state state-sm">Loading your model tests…</div>
-                  </template>
-                  <template x-if="homeRace">
-                    <div class="home-hero-body">
-                      <div class="home-hero-head">
-                        <span class="next-label" x-text="homeRaceLabel()"></span>
-                        <span class="race-clock mono" x-show="racePlaying" x-text="raceClockLabel()"></span>
-                      </div>
-                      <h2 class="home-hero-title" x-text="racePlaying ? 'Same tasks, ' + homeRace.run.models.length + ' models. Who passes the tests?' : runVerdict(homeRace).headline"></h2>
-                      <p class="home-hero-lead" x-text="racePlaying ? raceCaption() : runVerdict(homeRace).lead"></p>
-                      <div class="home-lanes">
-                        <template x-for="lane in raceLanes(homeRace).slice(0, 5)" :key="lane.model">
-                          <div class="race-lane" :class="{ winner: !racePlaying && lane.model === runVerdict(homeRace).pick }">
-                            <span class="race-model mono" :title="lane.model" x-text="shortModel(lane.model)"></span>
-                            <span class="race-cells" aria-hidden="true">
-                              <template x-for="cell in lane.cells" :key="cell.key">
-                                <i :class="'race-' + cell.state" :title="cell.title"></i>
-                              </template>
-                            </span>
-                            <span class="race-score" x-text="lane.passed + ' passed'"></span>
-                            <span class="race-cost" x-text="lane.cost ? fmtSmallUsd(lane.cost) : ''"></span>
-                          </div>
-                        </template>
-                      </div>
-                      <div class="form-actions">
-                        <button class="btn btn-primary btn-sm" type="button" @click="racePlaying ? stopRace() : playRace()" x-text="racePlaying ? 'Skip to the result' : '▶ Replay the race'"></button>
-                        <a class="btn btn-secondary btn-sm" href="#/experiments">Test your own models</a>
-                        <a class="link-btn" :href="homeRace.example ? '#/experiments?tab=runs' : '#/experiments?tab=runs&arena_run=' + homeRace.run.id">Full result</a>
-                      </div>
-                    </div>
-                  </template>
+              <div class="home-top-grid">
+                <section class="next-card" x-show="homeProject() && !guideOn">
+                  <span class="next-label">Hand over your work</span>
+                  <a class="next-title" :href="'#/work?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
+                  <p x-text="pluralize(homeProject()?.sessions || 0, 'session') + ' · last active ' + (formatRelativeShort(homeProject()?.last_active) || 'unknown')"></p>
+                  <button class="btn btn-secondary btn-sm" type="button" :disabled="homeHandoffBusy" @click="resumeHomeProject()" x-text="homeHandoffBusy ? 'Preparing…' : 'Copy handoff'"></button>
                 </section>
-                <div class="home-side" x-show="!isFirstRun()">
-                  <section class="next-card" x-show="homeProject() && !guideOn">
-                    <span class="next-label">Hand over your work</span>
-                    <a class="next-title" :href="'#/work?id=' + (homeProject()?.id || '')" x-text="headingText(homeProject()?.name || '')"></a>
-                    <p x-text="pluralize(homeProject()?.sessions || 0, 'session') + ' · last active ' + (formatRelativeShort(homeProject()?.last_active) || 'unknown')"></p>
-                    <button class="btn btn-secondary btn-sm" type="button" :disabled="homeHandoffBusy" @click="resumeHomeProject()" x-text="homeHandoffBusy ? 'Preparing…' : 'Copy handoff'"></button>
-                  </section>
-                  <section class="next-card">
-                    <span class="next-label">Doctor</span>
-                    <a class="next-title" href="#/doctor" x-text="doctorHeadline()"></a>
-                    <p x-text="doctorTop || 'Finds what keeps going wrong, and how to fix it.'"></p>
-                    <a class="btn btn-secondary btn-sm" href="#/doctor" x-text="doctorCount > 0 ? 'See the fixes' : 'Open Doctor'"></a>
-                  </section>
-                </div>
+                <section class="next-card">
+                  <span class="next-label">Doctor</span>
+                  <a class="next-title" href="#/doctor" x-text="doctorHeadline()"></a>
+                  <p x-text="doctorTop || 'Finds what keeps going wrong, and how to fix it.'"></p>
+                  <a class="btn btn-secondary btn-sm" href="#/doctor" x-text="doctorCount > 0 ? 'See the fixes' : 'Open Doctor'"></a>
+                </section>
               </div>
               <button class="icon-btn next-hide" type="button" @click="setNextCards(false)" aria-label="Hide this part" title="Hide this part"><svg class="icon icon-sm"><use href="#i-close"></use></svg></button>
             </div>
@@ -521,8 +497,8 @@
                             <tr @click="openHomeDetail('model:' + m.model)">
                               <td x-text="i + 1"></td>
                               <td class="grow">
-                                <button class="usage-model" type="button"><span class="usage-dot" :style="'background:' + familyColor(m.model_family)"></span><span x-text="m.model"></span></button>
-                                <span class="usage-bar"><span :style="'width:' + m.bar + '%;background:' + familyColor(m.model_family)"></span></span>
+                                <button class="usage-model" type="button"><span class="usage-dot" :style="'background:' + modelColor(m.model)"></span><span x-text="m.model"></span></button>
+                                <span class="usage-bar"><span :style="'width:' + m.bar + '%;background:' + modelColor(m.model)"></span></span>
                               </td>
                               <td class="strong" x-text="m.pricing_status === 'includes_unknown_model' && !m.estimated_cost_usd ? 'Unpriced' : fmtUsd(m.estimated_cost_usd)"></td>
                               <td x-text="formatShare(m.value, usageTotal())"></td>
@@ -999,7 +975,7 @@
                     <div class="section-header">
                       <h2 class="section-title">Work you did not finish</h2>
                     </div>
-                    <div class="state state-sm" x-show="projectAbandonedLoading">Loading unresolved work…</div>
+                    <div class="state state-sm" x-show="projectAbandonedLoading && !projectAbandoned.length">Loading unresolved work…</div>
                     <div class="state state-error state-sm" role="alert" x-text="projectAbandonedError" x-show="projectAbandonedError"></div>
                     <div class="state state-sm" x-show="!projectAbandonedLoading && !projectAbandonedError && (projectAbandoned || []).length === 0">No abandoned work detected for this project.</div>
                     <div class="intel-list" x-show="(projectAbandoned || []).length > 0">
@@ -1110,7 +1086,7 @@
               <h2 class="section-title">Project sessions</h2>
               <button class="btn btn-secondary btn-sm" type="button" @click="openProjectSessions(selectedProjectId)">Open in Sessions workspace</button>
             </div>
-            <div class="state" x-show="projectSessionsLoading">Loading sessions…</div>
+            <div class="state" x-show="projectSessionsLoading && !projectSessions.length">Loading sessions…</div>
             <div class="state state-error" role="alert" x-show="projectSessionsError">
               <span x-text="projectSessionsError"></span>
               <button class="btn btn-secondary btn-sm" type="button" @click="loadProjectSessions(selectedProjectId)">Retry</button>
@@ -1136,7 +1112,7 @@
                       <td class="mono" x-text="formatShortDate(s.started_at)"></td>
                       <td class="mono" x-text="s.primary_model || 'unknown'"></td>
                       <td x-text="sourceLabel(s.source_name)"></td>
-                      <td class="num" x-text="fmtUsd(s.estimated_cost_usd)"></td>
+                      <td class="num" x-text="sessionCost(s)" :title="sessionCostTitle(s)"></td>
                     </tr>
                   </template>
                 </tbody>
@@ -1195,7 +1171,7 @@
                 </div>
               </div>
 
-              <div class="session-list" id="session-list" ref="sessionList">
+              <div class="session-list" id="session-list" x-ref="sessionList">
                 <template x-if="sessionsError">
                   <div class="state state-error state-pad" role="alert">
                     <span x-text="sessionsError"></span>
@@ -1208,7 +1184,8 @@
                 <template x-if="!sessionsLoading && !sessionsError && sessions.length === 0">
                   <div class="state state-pad">No sessions match these filters.</div>
                 </template>
-                <template x-for="s in sessions" :key="s.id">
+                <template x-for="{ s, depth } in sessionRows()" :key="s.id">
+                  <div class="session-item" :class="{ 'session-child': depth > 0 }" :style="'--depth:' + depth">
                   <button
                     class="session-row"
                     type="button"
@@ -1221,6 +1198,7 @@
                     <span class="session-row-main">
                       <span class="session-row-title" x-text="headingText(s.title || s.id)"></span>
                       <span class="session-row-meta">
+                        <span x-show="s.parent_kind === 'subagent' && depth === 0">subagent ·</span>
                         <span x-text="s.project_name || 'No project'"></span>
                         <span aria-hidden="true">·</span>
                         <span x-text="formatShortDate(s.started_at)"></span>
@@ -1232,10 +1210,15 @@
                       </span>
                     </span>
                     <span class="session-row-side">
-                      <span class="session-row-cost" x-text="fmtUsd(s.estimated_cost_usd)"></span>
+                      <span class="session-row-cost" x-text="sessionCost(s)" :title="sessionCostTitle(s)"></span>
                       <span class="session-row-source" x-text="sourceLabel(s.source_name)"></span>
                     </span>
                   </button>
+                  <button class="child-toggle" type="button" x-show="s.child_count > 0 && isSessionListNested()" :aria-expanded="openChildren[s.id] ? 'true' : 'false'" @click="toggleChildren(s)">
+                    <svg class="icon tool-chevron" :class="{ open: openChildren[s.id] }"><use href="#i-chevron-right"></use></svg>
+                    <span x-text="childrenLabel(s)"></span>
+                  </button>
+                  </div>
                 </template>
               </div>
 
@@ -1278,10 +1261,24 @@
                             <span aria-hidden="true">·</span>
                             <span x-text="selectedSession.session.project_name || 'No project'"></span>
                             <span aria-hidden="true">·</span>
-                            <span x-text="formatFullDate(selectedSession.session.started_at)"></span>
+                            <span x-text="formatFullDate(selectedSession.session.started_at) + (sessionDuration() ? ', ' + sessionDuration() : '')"></span>
                             <span aria-hidden="true">·</span>
-                            <span x-text="fmtUsd(selectedSession.session.estimated_cost_usd)"></span>
+                            <span x-text="sessionTokens()"></span>
+                            <span aria-hidden="true">·</span>
+                            <span x-text="sessionCost(selectedSession.session)" :title="sessionCostTitle(selectedSession.session)"></span>
+                            <span x-show="sessionGit()" aria-hidden="true">·</span>
+                            <span class="mono" x-show="sessionGit()" x-text="sessionGit()" :title="sessionGitTitle()"></span>
                           </div>
+                          <div class="detail-meta" x-show="selectedSession.parent">
+                            <span x-text="selectedSession.session.parent_kind === 'subagent' ? 'Subagent of' : 'Continued from'"></span>
+                            <button class="link-btn" type="button" @click="selectSession(selectedSession.parent.id)" x-text="linkedTitle(selectedSession.parent, selectedSession.session.parent_kind)"></button>
+                          </div>
+                          <details class="detail-children" x-show="selectedSession.children?.length">
+                            <summary x-text="childrenLabel(selectedSession.session)"></summary>
+                            <template x-for="child in selectedSession.children || []" :key="child.id">
+                              <button class="link-btn" type="button" @click="selectSession(child.id)" x-text="linkedTitle(child, child.parent_kind) + ' · ' + sessionCost(child)"></button>
+                            </template>
+                          </details>
                           <div class="detail-path mono" :title="selectedSession.cwd || ''" x-text="selectedSession.cwd || 'No working directory recorded'"></div>
                           <div class="workbench-actions" role="group" aria-label="Workbench actions for this session">
                             <button class="btn btn-secondary btn-sm raven-eval-btn" type="button" :disabled="sessionRavenBusy" :title="isOpenRouterConfigured() ? 'Run raven-1 trajectory evaluation on a redacted trace' : 'Configure OpenRouter in Settings to evaluate with raven-1'" @click="onEvaluateTrajectoryClick()" x-text="ravenEvaluateButtonLabel()"></button>
@@ -1420,48 +1417,77 @@
                     </section>
                   </template>
 
-                  <div class="event-stream" id="event-stream" ref="eventStream" x-show="selectedSession && !sessionDetailLoading && !sessionDetailError">
-                    <template x-for="ev in (selectedSession?.events || [])" :key="ev.seq">
-                      <article class="event-item" :class="['event-' + ev.role, ev.event_type === 'message' && ev.role === 'user' ? 'event-user-turn' : '', ev.is_error ? 'event-error' : '']">
-                        <template x-if="isToolEvent(ev)">
+                  <div class="event-stream" id="event-stream" x-ref="eventStream" x-show="selectedSession && !sessionDetailLoading && !sessionDetailError">
+                    <template x-for="b in sessionBlocks" :key="b.key">
+                      <article class="event-item" :class="['event-' + b.type, b.type === 'message' && b.event.role === 'user' ? 'event-user-turn' : '', b.event?.is_error ? 'event-error' : '']">
+                        <template x-if="b.type === 'message'">
+                          <div class="message-event">
+                            <div class="event-header">
+                              <span class="event-role" x-text="roleLabel(b.event.role)"></span>
+                              <span class="event-error-label" x-show="b.event.is_error">error</span>
+                              <span class="event-time" x-text="formatTime(b.event.timestamp)"></span>
+                            </div>
+                            <div class="event-content">
+                              <div class="md" x-html="messageHtml(b)"></div>
+                              <button class="link-btn" type="button" x-show="isLongBlock(b) || isEventExpanded(b.key)" @click="toggleMessage(b)" x-text="isEventExpanded(b.key) ? 'Show less' : showAllLabel(b.event)"></button>
+                            </div>
+                          </div>
+                        </template>
+                        <template x-if="b.type === 'note'">
                           <div class="tool-event">
-                            <button
-                              class="tool-toggle"
-                              type="button"
-                              @click="toggleEvent(ev.seq)"
-                              :aria-expanded="isEventExpanded(ev.seq) ? 'true' : 'false'"
-                              :aria-controls="'ev-body-' + ev.seq"
-                            >
-                              <svg class="icon tool-chevron" :class="{ open: isEventExpanded(ev.seq) }"><use href="#i-chevron-right"></use></svg>
-                              <template x-if="ev.tool_name">
-                                <span class="tool-label-group">
-                                  <span class="tool-name mono" x-text="ev.tool_name"></span>
-                                  <span class="tool-kind" x-text="ev.event_type === 'tool_use' ? 'call' : 'result'"></span>
-                                </span>
-                              </template>
-                              <template x-if="!ev.tool_name">
-                                <span class="tool-name" x-text="ev.event_type === 'tool_use' ? 'Tool call' : 'Tool result'"></span>
-                              </template>
-                              <span class="event-error-label" x-show="ev.is_error">error</span>
-                              <span class="tool-preview" x-show="!isEventExpanded(ev.seq)" x-text="eventPreview(ev)"></span>
-                              <span class="event-time" x-text="formatTime(ev.timestamp)"></span>
+                            <button class="tool-toggle note-toggle" type="button" @click="toggleEvent(b.key)" :aria-expanded="isEventExpanded(b.key) ? 'true' : 'false'">
+                              <svg class="icon tool-chevron" :class="{ open: isEventExpanded(b.key) }"><use href="#i-chevron-right"></use></svg>
+                              <span x-text="b.label"></span>
                             </button>
-                            <template x-if="isEventExpanded(ev.seq)">
-                              <pre class="event-body tool-body" :id="'ev-body-' + ev.seq" x-text="ev.content || '(no content)'"></pre>
+                            <template x-if="isEventExpanded(b.key)">
+                              <div class="note-body">
+                                <div class="md" x-html="markdownHtml(isPartial(b.event) || b.label !== 'Thinking' ? b.text : eventText(b.event))"></div>
+                                <button class="link-btn" type="button" x-show="b.label === 'Thinking' && isPartial(b.event)" @click="loadFullText(b.event)" x-text="showAllLabel(b.event)"></button>
+                              </div>
                             </template>
                           </div>
                         </template>
-                        <template x-if="!isToolEvent(ev)">
-                          <div class="message-event">
-                            <div class="event-header">
-                              <span class="event-role" x-text="roleLabel(ev.role)"></span>
-                              <span class="event-error-label" x-show="ev.is_error">error</span>
-                              <span class="event-time" x-text="formatTime(ev.timestamp)"></span>
-                            </div>
-                            <div class="event-content">
-                              <pre class="event-body prose" x-text="displayEventContent(ev)"></pre>
-                              <button class="link-btn" type="button" x-show="isLongEvent(ev)" @click="toggleEvent(ev.seq)" x-text="isEventExpanded(ev.seq) ? 'Show less' : 'Show more'"></button>
-                            </div>
+                        <template x-if="b.type === 'tools'">
+                          <div class="tool-event">
+                            <template x-for="c in b.calls" :key="c.key">
+                              <div class="call" :class="{ 'call-failed': c.failed }">
+                                <div class="call-together" x-show="c.together" x-text="c.together + ' calls at the same time'"></div>
+                                <button class="tool-toggle" type="button" @click="toggleCall(c)" :aria-expanded="openCalls[c.key] ? 'true' : 'false'" :title="c.name">
+                                  <svg class="icon tool-chevron" :class="{ open: openCalls[c.key] }"><use href="#i-chevron-right"></use></svg>
+                                  <span class="call-kind" x-text="c.kind || c.name"></span>
+                                  <span class="call-text" x-text="c.text"></span>
+                                  <span class="event-error-label" x-show="c.failed">failed</span>
+                                  <span class="call-took" x-text="c.took" title="Time from the call to its result"></span>
+                                  <span class="event-time" x-text="formatTime(c.time)"></span>
+                                </button>
+                                <template x-for="child in c.children" :key="child.id">
+                                  <button class="link-btn call-child" type="button" @click="selectSession(child.id)" x-text="'Open subagent: ' + headingText(child.title || '')"></button>
+                                </template>
+                                <template x-if="openCalls[c.key]">
+                                  <div class="call-body">
+                                    <template x-if="c.call">
+                                      <div>
+                                        <div class="call-label">
+                                          <span class="mono" x-text="c.name"></span>
+                                          <button class="link-btn" type="button" @click="rawCalls = { ...rawCalls, [c.key]: !rawCalls[c.key] }" x-text="rawCalls[c.key] ? 'Show readable' : 'Show as recorded'"></button>
+                                        </div>
+                                        <pre class="event-body tool-body" x-html="callInputHtml(c)"></pre>
+                                      </div>
+                                    </template>
+                                    <template x-if="c.result">
+                                      <div>
+                                        <div class="call-label">
+                                          <span>Result</span>
+                                          <button class="link-btn" type="button" x-show="isPartial(c.result)" @click="loadFullText(c.result)" x-text="showAllLabel(c.result)"></button>
+                                        </div>
+                                        <pre class="event-body tool-body" x-text="eventText(c.result) || '(empty)'"></pre>
+                                      </div>
+                                    </template>
+                                    <div class="call-label" x-show="!c.result">No result in the log.</div>
+                                  </div>
+                                </template>
+                              </div>
+                            </template>
                           </div>
                         </template>
                       </article>
@@ -2930,7 +2956,6 @@
                   <h2 class="section-title" x-text="shownRunTitle()"></h2>
                   <span class="status-pill" x-show="!shownRun()?.example" :class="'status-' + shownRun()?.run?.status" x-text="arenaRunStatusLabel(shownRun()?.run?.status)"></span>
                   <span class="scope-note" x-text="shownRunMeta()"></span>
-                  <button class="btn btn-secondary btn-sm race-replay" type="button" x-show="!raceVisible() && raceLength() > 0" @click="playRace()">▶ Replay the race</button>
                 </div>
                 <p class="example-note" x-show="shownRun()?.example">These are real results that we recorded on December 21, 2026. They are not from your computer. Run a test to replace them with your own.</p>
                 <div class="progress-row" x-show="arenaIsRunning() && !shownRun()?.example">
@@ -2942,9 +2967,7 @@
                 <template x-if="raceVisible()">
                   <div class="race">
                     <div class="race-head">
-                      <span class="race-clock mono" x-show="racePlaying" x-text="raceClockLabel()"></span>
-                      <span class="scope-note" x-text="raceCaption()"></span>
-                      <button class="link-btn" type="button" x-show="racePlaying" @click="stopRace()">Skip to the result</button>
+                      <span class="scope-note">Live. A square is one answer, checked as soon as it arrives.</span>
                     </div>
                     <template x-for="lane in raceLanes()" :key="lane.model">
                       <div class="race-lane" :class="{ finished: lane.finished }">
@@ -2956,7 +2979,6 @@
                         </span>
                         <span class="race-score" x-text="lane.passed + ' passed'"></span>
                         <span class="race-cost" x-text="lane.cost ? fmtSmallUsd(lane.cost) : ''"></span>
-                        <span class="race-place" x-text="racePlaying && lane.place === 1 ? 'first to finish' : ''"></span>
                       </div>
                     </template>
                   </div>
@@ -3594,6 +3616,30 @@
                 </div>
                 <div class="scope-note" x-show="openrouterSettings && openrouterSettings.config_path" x-text="'Config file: ' + ((openrouterSettings && openrouterSettings.config_path) || '')"></div>
               </div>
+            </div>
+
+            <div class="settings-section" id="app-config" x-show="desktopApp?.desktop">
+              <div class="section-header">
+                <h2 class="section-title">Windows app</h2>
+              </div>
+              <p class="scope-note">Palinex stays in the tray when you close the window, and reads new messages while your agents write them.</p>
+              <div class="form-actions">
+                <button class="btn btn-secondary btn-sm" type="button" role="switch" :aria-checked="desktopApp?.start_at_sign_in ? 'true' : 'false'" :disabled="desktopBusy" @click="saveStartAtSignIn(!desktopApp.start_at_sign_in)" x-text="desktopApp?.start_at_sign_in ? 'Turn off start at sign-in' : 'Turn on start at sign-in'"></button>
+              </div>
+            </div>
+
+            <div class="settings-section" id="price-config" x-show="priceSettings">
+              <div class="section-header">
+                <h2 class="section-title">Model prices</h2>
+                <span class="scope-note" x-text="fmtNum(priceSettings?.models) + ' models · updated ' + formatRelative(priceSettings?.updated_at)"></span>
+              </div>
+              <p class="scope-note">Palinex downloads the public LiteLLM price list once a day. It sends nothing about you or your models.</p>
+              <p class="scope-note" x-show="priceSettings?.unpriced?.length" x-text="'No price: ' + (priceSettings?.unpriced || []).join(', ')"></p>
+              <div class="form-actions">
+                <button class="btn btn-secondary btn-sm" type="button" :disabled="priceBusy" @click="savePriceSettings({ update: true })" x-text="priceBusy ? 'Updating…' : 'Update now'"></button>
+                <button class="btn btn-secondary btn-sm" type="button" role="switch" :aria-checked="priceSettings?.auto_update ? 'true' : 'false'" :disabled="priceBusy" @click="savePriceSettings({ auto_update: !priceSettings.auto_update })" x-text="priceSettings?.auto_update ? 'Turn off daily updates' : 'Turn on daily updates'"></button>
+              </div>
+              <div class="state state-error state-sm" role="alert" x-show="priceError" x-text="priceError"></div>
             </div>
 
             <details class="advanced settings-fold">

@@ -140,12 +140,16 @@ fn handle(conn: &Connection, project: Option<i64>, message: &Value) -> Option<Va
 }
 
 /// Index new sessions in a separate process, so answers never wait for it and
-/// its progress lines cannot corrupt the protocol on stdout.
-fn start_background_scan() {
-    use std::process::{Command, Stdio};
+/// its progress lines cannot corrupt the protocol on stdout. An engine or
+/// another scan that holds the lock already does this work.
+fn start_background_scan(database: &std::path::Path) {
+    use std::process::Stdio;
+    if crate::engine::lock::holder(database).is_some() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
-            .arg("scan")
+        let _ = crate::process::command(exe)
+            .args(["scan", "--background"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -160,7 +164,7 @@ pub fn run_mcp(args: &[String]) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let explicit = super::parse_project_id(args)?;
     if !super::has_flag(args, "--no-scan") {
-        start_background_scan();
+        start_background_scan(&db.path);
     }
     let mut project = explicit;
     let mut stdout = std::io::stdout().lock();

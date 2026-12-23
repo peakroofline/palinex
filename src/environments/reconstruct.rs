@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::discovery::get_environment;
@@ -244,7 +244,7 @@ pub fn update_environment(
 }
 
 fn check_docker_daemon() -> (bool, Option<String>) {
-    let mut child = match Command::new("docker")
+    let mut child = match crate::process::command("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -620,6 +620,7 @@ mod tests {
         discover_and_upsert, get_environment_detail, list_environments,
     };
     use std::fs;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_db() -> Connection {

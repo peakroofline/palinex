@@ -3,10 +3,11 @@
 //! The rules are ported from T3 Code (MIT, see NOTICE): LiteLLM's public price
 //! list, matched by model name, with separate prices for long prompts and for
 //! fast service. A model the list does not contain stays unpriced. A copy of
-//! the list is built in; when T3 Code is installed, its daily copy is used.
+//! the list is built in. The newest of that copy, the one Palinex downloads
+//! (see `price_list`) and the one T3 Code keeps is used.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
 
@@ -57,32 +58,91 @@ pub struct Usage<'a> {
 
 pub struct RateTable {
     rates: HashMap<String, ModelRate>,
-    version: String,
+    version: &'static str,
 }
 
-/// The table used by this process.
-pub fn table() -> &'static RateTable {
-    static TABLE: OnceLock<RateTable> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let bundled = zstd::decode_all(BUNDLED).expect("built-in price list");
-        let bundled = serde_json::from_slice(&bundled).expect("built-in price list");
-        local_copy()
-            .and_then(|document| RateTable::parse(&document))
-            .or_else(|| RateTable::parse(&bundled))
-            .expect("built-in price list")
+struct Current {
+    table: Arc<RateTable>,
+    fetched_at_ms: i64,
+}
+
+static CURRENT: RwLock<Option<Current>> = RwLock::new(None);
+
+/// 2026-12-22T08:45Z, when the built-in list was fetched.
+const BUNDLED_AT_MS: i64 = 1_797_929_140_000;
+
+/// The table in use.
+pub fn table() -> Arc<RateTable> {
+    with_current(|current| current.table.clone())
+}
+
+/// When the list in use was fetched.
+pub fn list_time_ms() -> i64 {
+    with_current(|current| current.fetched_at_ms)
+}
+
+fn with_current<T>(read: impl Fn(&Current) -> T) -> T {
+    if let Some(current) = CURRENT.read().unwrap().as_ref() {
+        return read(current);
+    }
+    read(CURRENT.write().unwrap().get_or_insert_with(load))
+}
+
+fn load() -> Current {
+    let mut copies = Vec::new();
+    if !cfg!(test) {
+        copies.extend(crate::price_list::saved().map(|l| (l.fetched_at_ms, l.document)));
+        copies.extend(t3_copy());
+    }
+    copies.retain(|(time, _)| *time > BUNDLED_AT_MS);
+    copies.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    let newest = copies.into_iter().find_map(|(fetched_at_ms, document)| {
+        Some(Current {
+            table: Arc::new(RateTable::parse(&document)?),
+            fetched_at_ms,
+        })
+    });
+    newest.unwrap_or_else(|| Current {
+        table: Arc::new(bundled()),
+        fetched_at_ms: BUNDLED_AT_MS,
     })
 }
 
-/// The list T3 Code keeps up to date, if it is newer than the built-in one.
-fn local_copy() -> Option<Value> {
-    // 2026-12-20T08:05Z, when the built-in list was fetched.
-    const BUNDLED_AT_MS: i64 = 1_797_753_925_826;
-    if cfg!(test) {
-        return None;
-    }
+fn bundled() -> RateTable {
+    let bytes = zstd::decode_all(BUNDLED).expect("built-in price list");
+    let document = serde_json::from_slice(&bytes).expect("built-in price list");
+    RateTable::parse(&document).expect("built-in price list")
+}
+
+/// The list that T3 Code keeps up to date, with the time of its download.
+fn t3_copy() -> Option<(i64, Value)> {
     let path = crate::discovery::home_dir()?.join(".t3/userdata/usage-model-rates.json");
     let mut file: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (file.get("fetchedAtMs")?.as_i64()? > BUNDLED_AT_MS).then(|| file["document"].take())
+    Some((file.get("fetchedAtMs")?.as_i64()?, file["document"].take()))
+}
+
+/// Use a newly downloaded list. Returns whether any price changed.
+pub fn replace(document: &Value, fetched_at_ms: i64) -> anyhow::Result<bool> {
+    let new = RateTable::parse(document).unwrap_or(RateTable {
+        rates: HashMap::new(),
+        version: "",
+    });
+    let old = table();
+    // Half a list means a broken file, not that the models are gone.
+    if new.len() * 2 < old.len() {
+        anyhow::bail!("the downloaded price list is incomplete");
+    }
+    let changed = new.version != old.version;
+    *CURRENT.write().unwrap() = Some(Current {
+        table: if changed { Arc::new(new) } else { old },
+        fetched_at_ms,
+    });
+    Ok(changed)
+}
+
+#[cfg(test)]
+pub fn version_of(document: &Value) -> Option<&'static str> {
+    RateTable::parse(document).map(|t| t.version)
 }
 
 fn number(entry: &Map<String, Value>, key: &str) -> Option<f64> {
@@ -313,17 +373,85 @@ impl RateTable {
         add_bare_names(&mut rates);
 
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(format!("{rates:?}"));
-        let version = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+        // The number counts changes to the matching of names, so that stored
+        // usage is priced again after one.
+        let digest = Sha256::digest(format!("2 {rates:?}"));
+        let version: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
         Some(Self {
             rates: rates.into_iter().collect(),
-            version,
+            // Stored with every price. A new list comes once a day at most, so
+            // the few bytes are not worth a counter.
+            version: Box::leak(version.into_boxed_str()),
         })
     }
 
     /// Changes when any price changes.
-    pub fn version(&self) -> &str {
-        &self.version
+    pub fn version(&self) -> &'static str {
+        self.version
+    }
+
+    /// Number of model names with a price.
+    pub fn len(&self) -> usize {
+        self.rates.len()
+    }
+
+    /// Agents write model names in their own way. Try the spellings that stand
+    /// for the same model at the same price: without the provider, with
+    /// Claude's own word order, and without the effort level.
+    fn lookup_variant(&self, model: &str) -> Option<&ModelRate> {
+        // Models on the user's own computer have no list price.
+        const LOCAL: [&str; 6] = [
+            "ollama",
+            "lmstudio",
+            "lm-studio",
+            "llamacpp",
+            "vllm",
+            "local",
+        ];
+        let name = normalize(model);
+        let name = name.split('[').next().unwrap_or_default();
+        if name.split('/').any(|part| LOCAL.contains(&part)) {
+            return None;
+        }
+        let mut name = name.rsplit('/').next().unwrap_or_default().to_string();
+        if let Some(rest) = name.strip_prefix("claude-") {
+            // "claude-4.5-sonnet" is "claude-sonnet-4-5".
+            let mut parts: Vec<&str> = rest.split(['-', '.']).collect();
+            let digits = |p: &&str| p.len() < 3 && p.bytes().all(|b| b.is_ascii_digit());
+            let version = parts.iter().take_while(|p| digits(p)).count();
+            if version > 0 && version < parts.len() {
+                parts[..=version].rotate_right(1);
+            }
+            name = format!("claude-{}", parts.join("-"));
+        }
+        if let Some(rate) = self.lookup(&name) {
+            return Some(rate);
+        }
+        // Other makers use these words for the size of a model.
+        if !["claude-", "gemini-", "gpt-"]
+            .iter()
+            .any(|m| name.starts_with(m))
+        {
+            return None;
+        }
+        let mut base = name.as_str();
+        while let Some(shorter) = [
+            "-thinking",
+            "-minimal",
+            "-low",
+            "-medium",
+            "-high",
+            "-xhigh",
+        ]
+        .iter()
+        .find_map(|effort| base.strip_suffix(effort))
+        {
+            base = shorter;
+            if let Some(rate) = self.lookup(base) {
+                return Some(rate);
+            }
+        }
+        self.lookup(&format!("{base}-preview"))
     }
 
     fn lookup(&self, model: &str) -> Option<&ModelRate> {
@@ -357,6 +485,7 @@ impl RateTable {
             .rate_model
             .and_then(|model| self.lookup(model))
             .or_else(|| self.lookup(usage.model))
+            .or_else(|| self.lookup_variant(usage.model))
         else {
             let name = normalize(usage.model);
             let free = name.ends_with(":free") || name.ends_with("-free");
@@ -453,9 +582,52 @@ mod tests {
     }
 
     #[test]
+    fn agents_spell_the_same_model_in_different_ways() {
+        let price = |n: f64| json!({"input_cost_per_token": n, "output_cost_per_token": n});
+        let t = table(json!({
+            "claude-sonnet-4-5": price(3e-6), "claude-opus-5": price(5e-6),
+            "gemini/gemini-3.1-pro-preview": price(2e-6), "gpt-5-codex": price(1e-6),
+            "moonshot/kimi-k2.6": price(4e-6), "mistral/mistral-5": price(9e-6),
+            "x/llama-4": price(9e-6)
+        }));
+        for (model, expected) in [
+            ("claude-sonnet-4.5", Some(3.0)),
+            ("claude-4.5-sonnet", Some(3.0)),
+            ("claude-4.5-sonnet-high-thinking", Some(3.0)),
+            ("github-copilot/claude-sonnet-4.5", Some(3.0)),
+            ("claude-5-opus", Some(5.0)),
+            ("gpt-5-codex-xhigh", Some(1.0)),
+            ("gemini-3.1-pro-low", Some(2.0)),
+            ("moonshotai/kimi-k2.6", Some(4.0)),
+            // A size, a new version, a local model and a router get no guess.
+            ("mistral-5-medium", None),
+            ("claude-sonnet-4.6", None),
+            ("ollama/llama-4", None),
+            ("default", None),
+        ] {
+            let cost = t.cost(&million(model));
+            assert_eq!(cost.map(|c| (c * 1e6).round() / 1e6), expected, "{model}");
+        }
+    }
+
+    #[test]
+    fn a_broken_download_does_not_replace_the_list() {
+        let before = super::table().version();
+        assert!(replace(&json!({}), 1).is_err());
+        assert!(replace(
+            &json!({"m": {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0}}),
+            1
+        )
+        .is_err());
+        assert_eq!(super::table().version(), before);
+    }
+
+    #[test]
     fn built_in_list_has_current_models() {
         for (model, per_million) in [
             ("claude-opus-5-5", 4.0),
+            ("claude-opus-5-6", 4.0),
+            ("claude-sonnet-5-6", 2.0),
             ("claude-fable-5-2", 8.0),
             ("gemini-4-neon", 3.0),
         ] {

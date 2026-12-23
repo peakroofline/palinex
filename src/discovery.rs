@@ -234,12 +234,25 @@ impl TrimDashes for str {
     }
 }
 
+/// The sources of this system and of WSL, for a scan. Call `wsl::scan_ended`
+/// after it.
 pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
+    find_sources(cfg, &crate::wsl::homes(&cfg.wsl))
+}
+
+/// Only the sources of this system. Palinex does not watch WSL: Windows
+/// reports no changes there, and each look could keep a distro awake.
+pub fn local_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
+    let mut sources = find_sources(cfg, &[]);
+    sources.retain(|s| crate::wsl::distro_of(&s.root_path.to_string_lossy()).is_none());
+    sources
+}
+
+fn find_sources(cfg: &AppConfig, wsl_homes: &[PathBuf]) -> Vec<DiscoveredSource> {
     let mut out = Vec::new();
     let Some(home) = home_dir() else {
         return out;
     };
-    let wsl_homes = crate::wsl::homes(&cfg.wsl);
 
     for (name, label) in SOURCE_NAMES {
         let custom = cfg.expanded_paths(name);
@@ -259,7 +272,7 @@ pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
         };
         let mut roots: Vec<PathBuf> = first_existing(&candidates).into_iter().collect();
         let selected = roots.first().unwrap_or(&candidates[0]).clone();
-        for home in &wsl_homes {
+        for home in wsl_homes {
             if let Some(root) = first_existing(&default_candidates(name, home, false)) {
                 push_unique(&mut roots, root);
             }
@@ -449,6 +462,40 @@ pub(crate) fn linked_git_folder(root: &Path, target: &str) -> PathBuf {
         // `join` keeps a full path as it is.
         None => root.join(target),
     }
+}
+
+/// Branch and commit that a folder has checked out now. Reads the files of
+/// git, because starting `git` for each session is slow.
+pub fn read_git_head(folder: &Path) -> Option<(Option<String>, Option<String>)> {
+    let root = folder.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dotgit = root.join(".git");
+    let gitdir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        linked_git_folder(root, text.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let Some(name) = head.trim().strip_prefix("ref: ") else {
+        return Some((None, Some(head.trim().to_string())));
+    };
+    // A worktree keeps its branches in the main repository.
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(path) => gitdir.join(path.trim()),
+        Err(_) => gitdir,
+    };
+    let commit = std::fs::read_to_string(common.join(name))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .or_else(|| {
+            let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+            packed
+                .lines()
+                .find_map(|line| line.strip_suffix(name)?.strip_suffix(' '))
+                .map(str::to_string)
+        });
+    let branch = name.strip_prefix("refs/heads/").unwrap_or(name);
+    Some((Some(branch.to_string()), commit))
 }
 
 fn resolve_worktree_root(root: &Path) -> Option<PathBuf> {
@@ -846,6 +893,47 @@ mod tests {
             folder.to_string_lossy().replace('\\', "/"),
             "//wsl.localhost/Ubuntu/home/ann/app/.git/worktrees/fix"
         );
+    }
+
+    #[test]
+    fn reads_the_checked_out_branch_and_commit() {
+        let base = std::env::temp_dir().join(format!("palinex_git_head_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = |path: &str, text: &str| {
+            let path = base.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let head = |branch: Option<&str>, commit: Option<&str>| {
+            Some((branch.map(str::to_string), commit.map(str::to_string)))
+        };
+        write("repo/.git/HEAD", "ref: refs/heads/feature/x\n");
+        write("repo/.git/refs/heads/feature/x", "aaa\n");
+        write("repo/sub/file", "");
+        let repo = base.join("repo");
+        assert_eq!(
+            read_git_head(&repo.join("sub")),
+            head(Some("feature/x"), Some("aaa"))
+        );
+
+        write("repo/.git/HEAD", "ref: refs/heads/main\n");
+        write(
+            "repo/.git/packed-refs",
+            "# pack-refs\nbbb refs/heads/main\n",
+        );
+        assert_eq!(read_git_head(&repo), head(Some("main"), Some("bbb")));
+
+        write("repo/.git/HEAD", "ccc\n");
+        assert_eq!(read_git_head(&repo), head(None, Some("ccc")));
+
+        write("tree/.git", "gitdir: ../repo/.git/worktrees/tree\n");
+        write("repo/.git/worktrees/tree/HEAD", "ref: refs/heads/main\n");
+        write("repo/.git/worktrees/tree/commondir", "../..\n");
+        assert_eq!(
+            read_git_head(&base.join("tree")),
+            head(Some("main"), Some("bbb"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1260,7 +1260,7 @@ struct PythonLauncher {
 }
 
 fn record_spawn_and_build_cmd(program: &str, args: &[String]) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::process::command(program);
     cmd.args(args);
     apply_clean_env(&mut cmd);
     cmd
@@ -1490,7 +1490,7 @@ fn run_unittest_in_dir(
                     #[cfg(windows)]
                     {
                         let pid = child.id().to_string();
-                        let _ = Command::new("taskkill")
+                        let _ = crate::process::command("taskkill")
                             .args(["/F", "/T", "/PID", &pid])
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())

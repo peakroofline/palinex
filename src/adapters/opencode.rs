@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::{
-    fingerprint_changed, mark_fingerprint_indexed, normalize_model_name,
-    open_external_sqlite_readonly, persist_parsed_session, sql_text, sqlite_fingerprint,
-    table_columns, table_exists, truncate_event_content, ParsedEvent, ParsedSession, ScanSummary,
+    content_text, fingerprint_changed, mark_fingerprint_indexed, normalize_model_name,
+    open_external_sqlite_readonly, persist_parsed_session, session_key, sql_text,
+    sqlite_fingerprint, table_columns, table_exists, ParsedEvent, ParsedSession, ScanSummary,
 };
 
 pub fn index_opencode_dir(
@@ -59,43 +59,134 @@ pub fn index_opencode_dir(
                 &["time_updated", "timeUpdated", "updated_at", "updatedAt"],
             )
             .map(|s| maybe_ms_to_iso(&s));
+            s.parent = [("fork_session_id", "fork"), ("parent_id", "subagent")]
+                .iter()
+                .find_map(|(col, kind)| {
+                    let parent = sql_text(row, &[col])?;
+                    Some((format!("opencode:{parent}"), *kind))
+                });
             sessions.insert(id, s);
         }
     }
 
-    if table_exists(&ext, "session_message")? {
-        parse_v2(&ext, &key, &mut sessions)?;
-    } else if table_exists(&ext, "message")? {
-        parse_v1(&ext, &key, &mut sessions)?;
-    } else if table_exists(&ext, "session_part")? || table_exists(&ext, "part")? {
-        // v2 without session_message: still attempt parts.
-        parse_v2(&ext, &key, &mut sessions)?;
-    }
-
-    for (_, mut s) in sessions {
-        if s.events.is_empty() {
+    // One database has every session. Read only those that changed.
+    let Some(versions) = session_versions(&ext)? else {
+        read_messages(&ext, &key, None, &mut sessions)?;
+        for s in sessions.into_values() {
+            save_session(conn, s, summary)?;
+        }
+        mark_fingerprint_indexed(conn, &key, "opencode", size, mtime)?;
+        summary.files_scanned += 1;
+        return Ok(());
+    };
+    for (id, (count, updated)) in versions {
+        let session = session_key(&key, &id);
+        if !fingerprint_changed(conn, &session, count, updated)? {
             continue;
         }
-        if s.title.is_none() {
-            s.title = s
-                .events
-                .iter()
-                .find(|e| e.role == "user" && !e.content.trim().is_empty())
-                .map(|e| {
-                    e.content
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(120)
-                        .collect()
-                });
+        let mut one: BTreeMap<String, ParsedSession> =
+            sessions.remove_entry(&id).into_iter().collect();
+        read_messages(&ext, &key, Some(&id), &mut one)?;
+        for s in one.into_values() {
+            save_session(conn, s, summary)?;
         }
-        persist_parsed_session(conn, s, summary)?;
+        mark_fingerprint_indexed(conn, &session, "opencode", count, updated)?;
     }
     mark_fingerprint_indexed(conn, &key, "opencode", size, mtime)?;
     summary.files_scanned += 1;
     Ok(())
+}
+
+/// Number of records and latest change of each session. `None` when the
+/// database is from a version that does not keep these.
+fn session_versions(ext: &Connection) -> Result<Option<BTreeMap<String, (i64, i64)>>> {
+    let messages = match table_exists(ext, "session_message")? {
+        true => "session_message",
+        false => "message",
+    };
+    let mut versions: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for (table, id) in [
+        (messages, "session_id"),
+        ("session_part", "session_id"),
+        ("part", "session_id"),
+        ("session_v2", "id"),
+        ("session", "id"),
+    ] {
+        if !table_exists(ext, table)? {
+            if table == messages {
+                return Ok(None);
+            }
+            continue;
+        }
+        let cols = table_columns(ext, table)?;
+        if ![id, "time_updated"]
+            .iter()
+            .all(|c| cols.iter().any(|x| x == c))
+        {
+            return Ok(None);
+        }
+        let mut stmt = ext.prepare(&format!(
+            "SELECT \"{id}\", COUNT(*), CAST(COALESCE(MAX(time_updated), 0) AS INTEGER)
+             FROM \"{table}\" WHERE \"{id}\" IS NOT NULL GROUP BY 1"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let version = versions.entry(row.get(0)?).or_default();
+            version.0 += row.get::<_, i64>(1)?;
+            version.1 = version.1.max(row.get(2)?);
+        }
+    }
+    Ok(Some(versions))
+}
+
+/// Read the messages of one session, or of all.
+fn read_messages(
+    ext: &Connection,
+    key: &str,
+    only: Option<&str>,
+    sessions: &mut BTreeMap<String, ParsedSession>,
+) -> Result<()> {
+    if table_exists(ext, "session_message")? {
+        parse_v2(ext, key, only, sessions)?;
+    } else if table_exists(ext, "message")? {
+        parse_v1(ext, key, only, sessions)?;
+    } else if table_exists(ext, "session_part")? || table_exists(ext, "part")? {
+        // v2 without session_message: still attempt parts.
+        parse_v2(ext, key, only, sessions)?;
+    }
+
+    Ok(())
+}
+
+/// Limits a query to one session.
+fn session_filter(only: Option<&str>) -> &'static str {
+    match only {
+        Some(_) => "WHERE session_id = ?1",
+        None => "",
+    }
+}
+
+fn save_session(
+    conn: &mut Connection,
+    mut s: ParsedSession,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    if s.title.is_none() {
+        s.title = s
+            .events
+            .iter()
+            .find(|e| e.role == "user" && !e.content.trim().is_empty())
+            .map(|e| {
+                e.content
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect()
+            });
+    }
+    persist_parsed_session(conn, s, summary)
 }
 
 fn resolve_db_path(root: &Path) -> Option<PathBuf> {
@@ -149,6 +240,7 @@ fn part_query_plan(ext: &Connection) -> Result<(Vec<String>, Vec<String>)> {
 fn parse_v1(
     ext: &Connection,
     key: &str,
+    only: Option<&str>,
     sessions: &mut BTreeMap<String, ParsedSession>,
 ) -> Result<()> {
     let msg_cols = table_columns(ext, "message")?;
@@ -168,8 +260,12 @@ fn parse_v1(
     }
     let mut session_parts_done: BTreeSet<String> = BTreeSet::new();
 
-    let mut stmt = ext.prepare(&format!("SELECT * FROM message ORDER BY {}", order_col))?;
-    let mut rows = stmt.query([])?;
+    let mut stmt = ext.prepare(&format!(
+        "SELECT * FROM message {} ORDER BY {}",
+        session_filter(only),
+        order_col
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(only))?;
     let mut seq_by_session: BTreeMap<String, i64> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let sid = sql_text(row, &["session_id", "sessionId", "session"])
@@ -198,7 +294,7 @@ fn parse_v1(
                     prow,
                     &["id", "type", "text", "tool", "state", "content", "error"],
                 );
-                parts.push(sanitize_part_value(part));
+                parts.push(part);
             }
         }
         if link_stmts.is_empty() && session_parts_done.insert(sid.clone()) {
@@ -209,7 +305,7 @@ fn parse_v1(
                         prow,
                         &["id", "type", "text", "tool", "state", "content", "error"],
                     );
-                    parts.push(sanitize_part_value(part));
+                    parts.push(part);
                 }
             }
         }
@@ -249,7 +345,7 @@ fn parse_v1(
                 } else {
                     "message"
                 },
-                content.chars().take(16_000).collect::<String>(),
+                content,
             );
             ev.timestamp = ts;
             ev.model = model;
@@ -263,6 +359,7 @@ fn parse_v1(
 fn parse_v2(
     ext: &Connection,
     key: &str,
+    only: Option<&str>,
     sessions: &mut BTreeMap<String, ParsedSession>,
 ) -> Result<()> {
     let mut seq_by_session: BTreeMap<String, i64> = BTreeMap::new();
@@ -287,8 +384,12 @@ fn parse_v2(
             "rowid ASC"
         };
         let copies = ForkCopies::read(ext)?;
-        let mut stmt = ext.prepare(&format!("SELECT * FROM session_message ORDER BY {}", order))?;
-        let mut rows = stmt.query([])?;
+        let mut stmt = ext.prepare(&format!(
+            "SELECT * FROM session_message {} ORDER BY {}",
+            session_filter(only),
+            order
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(only))?;
         while let Some(row) = rows.next()? {
             let sid = sql_text(row, &["session_id", "sessionId", "session"])
                 .unwrap_or_else(|| "default".to_string());
@@ -341,7 +442,7 @@ fn parse_v2(
                             "name",
                         ],
                     );
-                    parts.push(sanitize_part_value(part));
+                    parts.push(part);
                 }
             }
             if link_stmts.is_empty() && session_parts_done.insert(sid.clone()) {
@@ -361,7 +462,7 @@ fn parse_v2(
                                 "name",
                             ],
                         );
-                        parts.push(sanitize_part_value(part));
+                        parts.push(part);
                     }
                 }
             }
@@ -396,8 +497,16 @@ fn parse_v2(
                     } else {
                         "message"
                     },
-                    content.chars().take(16_000).collect::<String>(),
+                    content,
                 );
+                ev.timestamp = ts;
+                ev.model = model;
+                usage.move_to(&mut ev);
+                entry.events.push(ev);
+            } else if usage.tokens != (0, 0, 0, 0) {
+                // The reply has thinking only.
+                *seq += 1;
+                let mut ev = ParsedEvent::new(*seq, "assistant", "usage", "");
                 ev.timestamp = ts;
                 ev.model = model;
                 usage.move_to(&mut ev);
@@ -413,9 +522,12 @@ fn parse_v2(
             }
         }
         for table in part_tables {
-            let mut stmt =
-                ext.prepare(&format!("SELECT * FROM \"{}\" ORDER BY rowid ASC", table))?;
-            let mut rows = stmt.query([])?;
+            let mut stmt = ext.prepare(&format!(
+                "SELECT * FROM \"{}\" {} ORDER BY rowid ASC",
+                table,
+                session_filter(only)
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(only))?;
             while let Some(row) = rows.next()? {
                 let sid = sql_text(row, &["session_id", "sessionId"])
                     .unwrap_or_else(|| "default".to_string());
@@ -433,7 +545,6 @@ fn parse_v2(
                         "name",
                     ],
                 );
-                let part = sanitize_part_value(part);
                 let entry = sessions.entry(sid.clone()).or_insert_with(|| {
                     let mut s = ParsedSession::new(format!("opencode:{sid}"), "opencode");
                     s.file_path = Some(key.to_string());
@@ -456,34 +567,6 @@ fn parse_v2(
         }
     }
     Ok(())
-}
-
-fn sanitize_part_value(mut v: Value) -> Value {
-    const HARD_LIMIT: usize = 256 * 1024;
-    fn scrub(v: &mut Value) {
-        match v {
-            Value::String(s) => {
-                if s.starts_with("data:") && s.len() > 256 {
-                    *s = "[omitted data URI]".to_string();
-                } else if s.len() > HARD_LIMIT {
-                    *s = truncate_event_content(s);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    scrub(item);
-                }
-            }
-            Value::Object(map) => {
-                for (_, item) in map.iter_mut() {
-                    scrub(item);
-                }
-            }
-            _ => {}
-        }
-    }
-    scrub(&mut v);
-    v
 }
 
 fn map_role(raw: &str) -> &'static str {
@@ -533,18 +616,23 @@ fn append_part_events(
             if text.trim().is_empty() && *emitted {
                 return;
             }
+            if ptype != "text" && ptype != "message" {
+                if !text.trim().is_empty() {
+                    *seq += 1;
+                    let mut ev = ParsedEvent::new(*seq, "assistant", "thinking", text);
+                    ev.timestamp = ts;
+                    ev.model = model;
+                    events.push(ev);
+                }
+                return;
+            }
             *seq += 1;
             let role = if default_role == "user" && ptype == "text" {
                 "user"
             } else {
                 "assistant"
             };
-            let mut ev = ParsedEvent::new(
-                *seq,
-                role,
-                "message",
-                text.chars().take(16_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(*seq, role, "message", text);
             ev.timestamp = ts;
             ev.model = model;
             usage.move_to(&mut ev);
@@ -575,14 +663,16 @@ fn append_part_events(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("opencode:part:{}", s))
                 .unwrap_or_else(|| format!("opencode:seq:{}", *seq + 1));
+            // Newer versions keep the times beside the state.
+            let time = |old: &str, new: &[&str]| {
+                let old = state.map(|s| &s["time"][old]);
+                let new = new.iter().map(|key| &part["time"][*key]);
+                let ms = old.into_iter().chain(new).find_map(Value::as_i64)?;
+                Some(maybe_ms_to_iso(&ms.to_string()))
+            };
             *seq += 1;
-            let mut ev = ParsedEvent::new(
-                *seq,
-                "assistant",
-                "tool_use",
-                input.chars().take(4_000).collect::<String>(),
-            );
-            ev.timestamp = ts.clone();
+            let mut ev = ParsedEvent::new(*seq, "assistant", "tool_use", input);
+            ev.timestamp = time("start", &["ran", "created"]).or_else(|| ts.clone());
             ev.model = model.clone();
             ev.tool_name = Some(name);
             ev.tool_call_id = Some(call_id.clone());
@@ -610,17 +700,12 @@ fn append_part_events(
                         .or_else(|| s.get("error"))
                 })
                 .or_else(|| part.get("content").or_else(|| part.get("error")))
-                .map(value_to_text)
+                .map(content_text)
                 .unwrap_or_default();
             if !output.is_empty() || err {
                 *seq += 1;
-                let mut rev = ParsedEvent::new(
-                    *seq,
-                    "tool",
-                    "tool_result",
-                    output.chars().take(4_000).collect::<String>(),
-                );
-                rev.timestamp = ts;
+                let mut rev = ParsedEvent::new(*seq, "tool", "tool_result", output);
+                rev.timestamp = time("end", &["completed"]).or(ts);
                 rev.model = model;
                 rev.tool_result_for = Some(call_id);
                 rev.is_error = err;
@@ -631,7 +716,7 @@ fn append_part_events(
             let out = part
                 .get("content")
                 .or_else(|| part.get("text"))
-                .map(value_to_text)
+                .map(content_text)
                 .unwrap_or_default();
             let err = part
                 .get("is_error")
@@ -647,12 +732,7 @@ fn append_part_events(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("opencode:part:{}", s));
             *seq += 1;
-            let mut ev = ParsedEvent::new(
-                *seq,
-                "tool",
-                "tool_result",
-                out.chars().take(4_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(*seq, "tool", "tool_result", out);
             ev.timestamp = ts;
             ev.model = model;
             ev.tool_result_for = result_for;
@@ -1042,7 +1122,7 @@ mod tests {
             .unwrap();
             db.execute(
                 "INSERT INTO part VALUES ('p2', 'm2', ?1)",
-                [r#"{"type":"tool","tool":"read","state":{"input":{"path":"a"},"output":"ok","status":"completed"}}"#],
+                [r#"{"type":"tool","tool":"read","state":{"input":{"path":"a"},"output":"ok","status":"completed","time":{"start":1767225605000,"end":1767225607500}}}"#],
             )
             .unwrap();
             db.execute(
@@ -1057,7 +1137,7 @@ mod tests {
             .unwrap();
             db.execute(
                 "INSERT INTO part VALUES ('p3', 'm4', ?1)",
-                [r#"{"type":"tool","tool":"shell","state":{"input":{"cmd":"cargo test"},"error":"exit 1"}}"#],
+                [r#"{"type":"tool","tool":"shell","state":{"input":{"cmd":"cargo test"},"error":"exit 1"},"time":{"created":1767225615000,"completed":1767225616000}}"#],
             )
             .unwrap();
         }
@@ -1073,6 +1153,17 @@ mod tests {
         assert_eq!(count(&conn, "events_fts"), count(&conn, "events"));
         assert_eq!(count(&conn, "tool_calls"), 2);
         assert_eq!(count(&conn, "model_usage"), 1);
+        let ended: String = conn
+            .query_row(
+                "SELECT GROUP_CONCAT(timestamp) FROM events WHERE event_type = 'tool_result'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ended,
+            "2026-01-01T00:00:07.500+00:00,2026-01-01T00:00:16+00:00"
+        );
 
         let (cwd, corr, err): (String, i64, i64) = conn
             .query_row(

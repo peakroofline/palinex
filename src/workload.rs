@@ -298,7 +298,7 @@ pub fn compute_workload_fingerprint(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<WorkloadFingerprint> {
-    let build = build_workload(conn, from, to)?;
+    let build = build_workload(conn, from, to, false)?;
     Ok(aggregate_fingerprint(
         &build.meta,
         &build.episodes,
@@ -326,7 +326,7 @@ pub async fn refine_workload_fingerprint(
         let conn = db
             .lock()
             .map_err(|_| anyhow!("workload database lock poisoned"))?;
-        let build = build_workload(&conn, from, to)?;
+        let build = build_workload(&conn, from, to, true)?;
         let candidates = select_refinement_candidates(&build.episodes);
         (build, candidates)
     };
@@ -466,10 +466,13 @@ pub async fn refine_workload_fingerprint(
 // Deterministic build
 // ---------------------------------------------------------------------------
 
+/// Only the refinement needs the events of an episode after this. They hold
+/// the text of the whole history, so other callers do not keep them.
 fn build_workload(
     conn: &Connection,
     from: Option<&str>,
     to: Option<&str>,
+    keep_events: bool,
 ) -> Result<WorkloadBuild> {
     let generated_at = Utc::now().to_rfc3339();
     let mut notes = Vec::new();
@@ -605,6 +608,11 @@ fn build_workload(
                 .cmp(&b.event_start_seq)
                 .then_with(|| a.task_key.cmp(&b.task_key))
         });
+        if !keep_events {
+            for episode in &mut session_episodes {
+                episode.events = Vec::new();
+            }
+        }
         episodes.extend(session_episodes);
     }
 

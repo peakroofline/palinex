@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -376,7 +375,7 @@ fn refresh_sessions(conn: &Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let current: Vec<(String, String)> = conn
-        .prepare("SELECT session_id, COUNT(*), MAX(seq) FROM main.events GROUP BY session_id")?
+        .prepare("SELECT session_id, COUNT(*), MAX(id) FROM main.events GROUP BY session_id")?
         .query_map([], |r| {
             let stamp = format!("{RULES}|{}|{}", r.get::<_, i64>(1)?, r.get::<_, i64>(2)?);
             Ok((r.get(0)?, stamp))
@@ -456,7 +455,7 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
     // Git does not accept the long-path form that Windows returns.
     let path = crate::discovery::strip_verbatim_prefix(folder);
     let path = path.display();
-    let output = Command::new("git")
+    let output = crate::process::command("git")
         .args([
             "-c",
             "log.showSignature=false",
@@ -567,7 +566,8 @@ fn refresh_repos(conn: &Connection) -> Result<()> {
         )?;
     }
     for key in stored.keys().filter(|key| !alive.contains(*key)) {
-        if crate::wsl::asleep(Path::new(key)) {
+        let is_test_data = cfg!(debug_assertions) && key.starts_with("seed:");
+        if is_test_data || crate::wsl::asleep(Path::new(key)) {
             continue;
         }
         tx.execute("DELETE FROM trend_repos WHERE repo = ?1", [key])?;
@@ -804,6 +804,7 @@ pub fn facts(conn: &Connection) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn event(at: i64, role: &str, kind: &str, content: &str) -> Event {
         Event {

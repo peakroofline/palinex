@@ -32,7 +32,7 @@ Palinex is one Rust binary with a web dashboard inside it. It runs on your compu
 
 ## Install
 
-Download a binary for Windows, macOS or Linux from [Releases](https://github.com/peakroofline/palinex/releases).
+Download a binary for Windows, macOS or Linux from [Releases](https://github.com/peakroofline/palinex/releases). The Windows file is an app with its own window and a tray icon.
 
 To build from source, install [Rust](https://rustup.rs) 1.85 or later, then run:
 
@@ -50,7 +50,16 @@ Start Palinex:
 
 On Windows, use `.\target\release\palinex.exe`. Palinex also reads the agents that you use in WSL. See [WSL](./docs/configuration.md#wsl).
 
-Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. Home shows its progress, and a short guide that you can hide. Later scans read only the changes.
+On Windows, build the app with:
+
+```powershell
+cargo build --release --features desktop
+.\target\release\palinex.exe
+```
+
+The app continues to read new messages when you close its window. Right-click the tray icon to pause it or to quit. `palinex serve` starts the browser version.
+
+Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. Home shows its progress, and a short guide that you can hide. After that, Palinex reads new messages while your agents write them. If another program uses port 8472, Palinex uses one from 8473 to 8480.
 
 ## The dashboard
 
@@ -65,7 +74,7 @@ Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`
 
 ```bash
 palinex                      # scan, then open the dashboard
-palinex --no-scan            # open the dashboard without a scan
+palinex --no-scan            # open the dashboard without the full scan at the start
 palinex scan                 # scan, then stop
 palinex scan --wsl           # on Windows: also start and read stopped WSL systems
 palinex status               # show what Palinex knows about this project
@@ -106,11 +115,15 @@ The agent gets two tools. `palinex_context` gives project context at the start o
 
 Palinex opens agent databases read-only. It keeps its own database in your app data folder, never in a project. Gemini CLI is retired, but Palinex still reads its old logs.
 
+[T3 Code](https://github.com/pingdotgg/t3code) runs some of these agents. Palinex reads its threads, and shows the sessions of one thread together with the title and branch from T3 Code. The tokens still come from the log of each agent.
+
 ## How cost is counted
 
 Each agent records the tokens of each request: new input, cached input, cache writes and output. Palinex prices each request with the [LiteLLM](https://github.com/BerriAI/litellm) price list. If the agent recorded a cost, Palinex uses that cost.
 
-The result is an estimate at API list prices. It is not your bill, and subscriptions are not included. A model that is not on the price list counts as $0, and its tokens show as unpriced. Copilot CLI and Hermes do not record token counts, so their usage shows as zero.
+Palinex downloads this price list once a day while it runs, and again when it finds a model without a price. The request sends nothing about you or your models. When a price changes, Palinex calculates the stored costs again. To stop the downloads, turn off daily updates in **Settings**, or set `PALINEX_PRICE_UPDATE=off`. Palinex then uses the list that it already has.
+
+The result is an estimate at API list prices. It is not your bill, and subscriptions are not included. A model that is not on the price list counts as $0, and its tokens show as unpriced. Hermes, and Copilot CLI for input tokens, record only a total for each session. A Copilot CLI session that did not close normally shows only its output tokens.
 
 ## Optional keys
 

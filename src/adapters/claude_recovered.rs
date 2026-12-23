@@ -343,6 +343,7 @@ pub fn index_recovered_usage(
         let mut parsed = ParsedSession::new(session_id, "claude_code");
         parsed.title = Some("Deleted session (usage only)".to_string());
         parsed.cwd = projects.get(&folder).cloned();
+        parsed.project_missing_reason = Some("usage_only_log");
         parsed.file_path = Some(path.clone());
         parsed.events = events;
         persist_parsed_session(conn, parsed, summary)?;

@@ -18,6 +18,21 @@ pub struct AppConfig {
     pub fireworks: FireworksConfig,
     #[serde(default)]
     pub wsl: crate::wsl::WslConfig,
+    #[serde(default)]
+    pub prices: PriceConfig,
+}
+
+/// The daily download of the public model price list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriceConfig {
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+}
+
+impl Default for PriceConfig {
+    fn default() -> Self {
+        Self { auto_update: true }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

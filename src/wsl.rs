@@ -3,7 +3,7 @@
 //! distro, so nothing here touches a stopped distro unless the user asks.
 
 use std::path::{Path, PathBuf, MAIN_SEPARATOR_STR};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -78,19 +78,13 @@ fn decode(bytes: &[u8]) -> String {
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
+    let mut command = crate::process::command(program);
     command
         .args(args)
         .env("WSL_UTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = command.spawn().ok()?;
     // The lists are short, so the program never waits for a reader.
     let started = Instant::now();

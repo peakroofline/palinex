@@ -14,6 +14,7 @@ On Windows, Palinex reads the agents on Windows and the agents in WSL. You do no
 
 - A scan reads each WSL system that runs. It reads the default folders of each agent in each home folder.
 - A scan does not start a stopped system. To start it and read it, select **Start and read** in Settings, or run `palinex scan --wsl`.
+- While Palinex is open, it reads WSL at the start, every 30 minutes, and when you select **Rescan**. It shows new messages of agents on Windows sooner, because Windows reports no changes in WSL files.
 - Palinex keeps the history of a system that is stopped.
 - Palinex only reads the files. It copies an agent database to a temporary folder before it opens it, because SQLite is not reliable over the WSL file share.
 - If you set `paths` for an agent, they replace the default folders on Windows only. Palinex still reads the default folders in WSL.

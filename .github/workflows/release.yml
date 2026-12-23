@@ -22,6 +22,7 @@ jobs:
             bin_name: palinex.exe
             asset_name: palinex-windows-x86_64.exe
             archive_name: palinex-windows-x86_64.zip
+            build_args: --features desktop
           - os: macos-latest
             target: aarch64-apple-darwin
             bin_name: palinex
@@ -56,10 +57,10 @@ jobs:
             ${{ runner.os }}-${{ matrix.target }}-cargo-
 
       - name: Run tests
-        run: cargo test --locked --target ${{ matrix.target }}
+        run: cargo test --locked --target ${{ matrix.target }} ${{ matrix.build_args }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.build_args }}
 
       - name: Package artifacts (Windows)
         if: runner.os == 'Windows'

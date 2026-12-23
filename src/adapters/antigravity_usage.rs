@@ -736,7 +736,9 @@ pub fn attach(events: Vec<ParsedEvent>, requests: &[Request]) -> Vec<ParsedEvent
         event.output_tokens = 0;
         event.cache_read_tokens = 0;
         event.cache_write_tokens = 0;
-        if let Some(time) = time_of(&event) {
+        // Thinking comes with the reply after it, which takes the usage.
+        let thinking = event.event_type == "thinking";
+        if let Some(time) = time_of(&event).filter(|_| !thinking) {
             let reply = event.role == "assistant" && event.event_type == "message";
             // Transcript times have whole seconds.
             while let Some(request) = requests.next_if(|r| r.time_ms < time + 1000) {

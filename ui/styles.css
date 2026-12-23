@@ -7616,10 +7616,6 @@ button.home-detail-row:hover {
   }
 }
 
-.race-replay {
-  margin-left: auto;
-}
-
 .race {
   display: flex;
   flex-direction: column;
@@ -7636,20 +7632,9 @@ button.home-detail-row:hover {
   gap: var(--space-3);
 }
 
-.race-head .link-btn {
-  margin-left: auto;
-}
-
-.race-clock {
-  min-width: 64px;
-  font-size: 22px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
 .race-lane {
   display: grid;
-  grid-template-columns: minmax(90px, 150px) minmax(0, 1fr) 66px 52px 92px;
+  grid-template-columns: minmax(90px, 150px) minmax(0, 1fr) 66px 52px;
   align-items: center;
   gap: 10px;
   min-height: 30px;
@@ -7709,12 +7694,6 @@ button.home-detail-row:hover {
 
 .race-cost {
   color: var(--text-muted);
-}
-
-.race-place {
-  color: var(--accent);
-  font-size: 12px;
-  white-space: nowrap;
 }
 
 .value-chart {
@@ -7883,15 +7862,17 @@ button.home-detail-row:hover {
   margin-top: var(--space-5);
 }
 
+/* ===== The question about start at sign-in ===== */
+
+.sign-in-question {
+  margin: var(--space-4) 20px 0;
+}
+
 /* ===== Home: what Palinex is, before the numbers ===== */
 
 .home-top {
   position: relative;
   margin-bottom: var(--space-6);
-}
-
-.first-run + .home-top {
-  margin-top: var(--space-5);
 }
 
 .home-top .next-hide {
@@ -7906,85 +7887,13 @@ button.home-detail-row:hover {
 
 .home-top-grid {
   display: grid;
-  grid-template-columns: minmax(0, 2.2fr) minmax(250px, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
-}
-
-.home-top-grid.single {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.home-hero {
-  min-width: 0;
-  min-height: 292px;
-  padding: var(--space-4) var(--space-5);
-  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
-  border-radius: var(--radius-lg);
-  background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 9%, var(--surface)), var(--surface) 60%);
-}
-
-.home-hero-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  height: 20px;
-}
-
-.home-hero .race-clock {
-  font-size: 18px;
-  text-align: right;
-}
-
-.home-hero-title {
-  margin: 4px 0 2px;
-  font-size: 20px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-}
-
-.home-hero-lead {
-  min-height: 20px;
-  margin: 0 0 var(--space-3);
-  color: var(--text-secondary);
-}
-
-.home-lanes {
-  margin-bottom: var(--space-3);
-}
-
-.home-lanes .race-lane {
-  grid-template-columns: minmax(90px, 150px) minmax(0, 1fr) 66px 52px;
-  min-height: 26px;
-}
-
-.home-lanes .race-cells i {
-  height: 18px;
-}
-
-.home-lanes .winner .race-model,
-.home-lanes .winner .race-score {
-  color: var(--success);
-  font-weight: 600;
-}
-
-.home-side {
-  display: grid;
-  gap: var(--space-3);
-}
-
-@media (max-width: 1000px) {
-  .home-top-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (max-width: 640px) {
-  .home-lanes .race-lane {
-    grid-template-columns: 90px minmax(0, 1fr) 60px;
-  }
-
-  .home-lanes .race-cost {
-    display: none;
+  .home-top-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -7995,11 +7904,7 @@ button.home-detail-row:hover {
 }
 
 .run-result .race-lane {
-  grid-template-columns: minmax(110px, 220px) minmax(0, 1fr) 66px 52px 92px;
-}
-
-.home-lanes .race-lane {
-  grid-template-columns: minmax(90px, 210px) minmax(0, 1fr) 66px 52px;
+  grid-template-columns: minmax(110px, 220px) minmax(0, 1fr) 66px 52px;
 }
 
 .trend-compare .comparison-current {

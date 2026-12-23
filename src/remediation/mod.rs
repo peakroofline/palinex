@@ -714,6 +714,8 @@ pub(crate) struct EventRow {
     pub is_error: bool,
 }
 
+/// All events, with the text of failed tool results only: the text of the
+/// whole history is large.
 pub(crate) fn load_events_scoped(
     conn: &Connection,
     project_id: Option<i64>,
@@ -724,7 +726,10 @@ pub(crate) fn load_events_scoped(
     }
     let mut stmt = conn.prepare(
         "SELECT id, session_id, seq, timestamp, COALESCE(role,''), COALESCE(event_type,''),
-                model, COALESCE(content,''), tool_name, COALESCE(is_error,0)
+                model,
+                CASE WHEN event_type = 'tool_result' AND is_error <> 0
+                     THEN COALESCE(content,'') ELSE '' END,
+                tool_name, COALESCE(is_error,0)
          FROM events ORDER BY session_id ASC, seq ASC, id ASC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -751,6 +756,16 @@ pub(crate) fn load_events_scoped(
     Ok((out, sessions))
 }
 
+struct ToolEvent {
+    id: i64,
+    seq: i64,
+    timestamp: Option<String>,
+    event_type: String,
+    content: String,
+    tool_name: Option<String>,
+    is_error: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ToolUseInfo {
     pub session_id: String,
@@ -761,6 +776,7 @@ pub(crate) struct ToolUseInfo {
     pub seq: i64,
     pub timestamp: Option<String>,
     pub tool_name: String,
+    /// Kept while there is no result.
     pub content: String,
     pub file_display: Option<String>,
     pub file_key: Option<String>,
@@ -770,6 +786,7 @@ pub(crate) struct ToolUseInfo {
     pub is_shell: bool,
     pub is_error: bool,
     pub result_event_id: Option<i64>,
+    /// Kept for failures and for reads of files.
     pub result_content: Option<String>,
 }
 
@@ -777,8 +794,8 @@ pub(crate) fn load_tool_uses(
     conn: &Connection,
     project_id: Option<i64>,
 ) -> Result<Vec<ToolUseInfo>> {
-    let (events, sessions) = load_events_scoped(conn, project_id)?;
-    if events.is_empty() {
+    let sessions = load_session_scopes(conn, project_id)?;
+    if sessions.is_empty() || !crate::adapters::table_exists(conn, "events")? {
         return Ok(Vec::new());
     }
     let roots = load_project_roots(conn)?;
@@ -802,26 +819,34 @@ pub(crate) fn load_tool_uses(
         }
     }
 
-    let mut by_session: BTreeMap<String, Vec<EventRow>> = BTreeMap::new();
-    for ev in events {
-        by_session
-            .entry(ev.session_id.clone())
-            .or_default()
-            .push(ev);
-    }
-
-    let mut out = Vec::new();
-    for (session_id, session_events) in by_session {
-        let Some(scope) = sessions.get(&session_id) else {
-            continue;
-        };
+    let mut stmt = conn.prepare(
+        "SELECT id, seq, timestamp, COALESCE(event_type,''), COALESCE(content,''), tool_name,
+                COALESCE(is_error,0)
+         FROM events
+         WHERE session_id = ?1 AND event_type IN ('tool_use','tool_result')
+         ORDER BY seq ASC, id ASC",
+    )?;
+    let mut out: Vec<ToolUseInfo> = Vec::new();
+    for (session_id, scope) in &sessions {
         let root = scope
             .project_id
             .and_then(|pid| roots.get(&pid))
             .map(String::as_str)
             .unwrap_or("");
         let mut pending: Vec<usize> = Vec::new();
-        for ev in session_events {
+        let events = stmt.query_map([session_id], |r| {
+            Ok(ToolEvent {
+                id: r.get(0)?,
+                seq: r.get(1)?,
+                timestamp: r.get(2)?,
+                event_type: r.get(3)?,
+                content: r.get(4)?,
+                tool_name: r.get(5)?,
+                is_error: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        for ev in events {
+            let ev = ev?;
             if ev.event_type == "tool_use" {
                 let tool_name = ev.tool_name.clone().unwrap_or_default();
                 let (file_display, file_key) = match extract_file_path(&ev.content, root) {
@@ -844,9 +869,9 @@ pub(crate) fn load_tool_uses(
                     session_model: scope.primary_model.clone(),
                     event_id: ev.id,
                     seq: ev.seq,
-                    timestamp: ev.timestamp.clone(),
+                    timestamp: ev.timestamp,
                     tool_name,
-                    content: ev.content.clone(),
+                    content: ev.content,
                     file_display,
                     file_key,
                     command,
@@ -874,10 +899,10 @@ pub(crate) fn load_tool_uses(
                 };
                 let idx = pending.remove(pos);
                 out[idx].result_event_id = Some(ev.id);
-                out[idx].result_content = Some(ev.content.clone());
-                if ev.is_error {
-                    out[idx].is_error = true;
-                }
+                let tool = &mut out[idx];
+                tool.is_error |= ev.is_error;
+                tool.content = String::new();
+                tool.result_content = (tool.is_error || tool.is_read).then_some(ev.content);
             }
         }
     }

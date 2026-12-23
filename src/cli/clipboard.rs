@@ -7,10 +7,10 @@
 
 use anyhow::{anyhow, bail, Result};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn pipe_to_command(program: &str, args: &[&str], bytes: &[u8]) -> Result<()> {
-    let mut child = Command::new(program)
+    let mut child = crate::process::command(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

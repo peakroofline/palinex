@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -61,7 +62,8 @@ impl Home {
             .env("LOCALAPPDATA", self.0.join("AppData/Local"))
             .env("PALINEX_DB_PATH", self.database())
             .env("PALINEX_CONFIG_PATH", self.0.join("palinex/config.toml"))
-            .env("PALINEX_WSL_ROOT", self.0.join("wsl"));
+            .env("PALINEX_WSL_ROOT", self.0.join("wsl"))
+            .env("PALINEX_PRICE_UPDATE", "off");
         command
     }
 
@@ -671,6 +673,8 @@ fn a_stopped_wsl_system_is_read_only_on_request() {
 
     // It stops again. Its sessions, folder and project stay.
     home.write("wsl/Ubuntu.stopped", "");
+    // A scan compares the times of a database in seconds.
+    std::thread::sleep(Duration::from_millis(1100));
     drop(wsl_history(&home, "Ubuntu", 1));
     let text = home.scan();
     assert!(text.contains(" 0 file(s) indexed"), "{text}");
@@ -690,6 +694,26 @@ fn a_stopped_wsl_system_is_read_only_on_request() {
 }
 
 #[test]
+fn an_open_palinex_starts_wsl_only_when_the_command_asks() {
+    let home = Home::new("wsl_open");
+    claude_code(&home);
+    drop(wsl_history(&home, "Ubuntu", 0));
+    home.write("wsl/Ubuntu.stopped", "");
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    let text = home.scan();
+    assert!(text.contains(server.address.as_str()), "{text}");
+    assert!(text.contains("Ubuntu (WSL) is not running"), "{text}");
+    assert!(home.0.join("wsl/Ubuntu.stopped").exists());
+
+    let output = home.palinex(&["scan", "--wsl"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(" 2 session(s)"), "{text}");
+    assert!(!text.contains("is not running"), "{text}");
+    assert_eq!(server.json("/api/status")["total_sessions"], 4);
+}
+
+#[test]
 fn wsl_can_be_turned_off() {
     let home = Home::new("wsl_off");
     drop(wsl_history(&home, "Ubuntu", 0));
@@ -697,6 +721,304 @@ fn wsl_can_be_turned_off() {
     let text = home.scan();
     assert!(text.contains(" 0 session(s)"), "{text}");
     assert!(!text.contains("WSL"), "{text}");
+}
+
+#[test]
+fn a_session_shows_its_calls_its_subagents_and_its_full_text() {
+    let home = Home::new("session");
+    let entry = |session: &str, second: i64, kind: &str, content: Value| {
+        json!({"type": kind, "sessionId": "s1", "cwd": "/work/demo", "gitBranch": "topic",
+               "agentId": session, "isSidechain": session != "s1", "uuid": format!("{session}{second}"),
+               "timestamp": format!("2026-01-05T10:00:{second:02}.000Z"),
+               "requestId": format!("req-{session}{second}"),
+               "message": {"id": format!("m-{session}{second}"), "role": kind,
+                           "model": "house-model-nobody-knows", "content": content,
+                           "usage": {"input_tokens": 100, "output_tokens": 10}}})
+    };
+    let long = "zebra ".repeat(20_000);
+    let result =
+        |id: &str, text: &str| json!([{"type": "tool_result", "tool_use_id": id, "content": text}]);
+    home.write(
+        ".claude/projects/-work-demo/s1.jsonl",
+        lines(&[
+            entry(
+                "s1",
+                1,
+                "user",
+                json!("<some-context>rules</some-context>\nFix the parser"),
+            ),
+            entry(
+                "s1",
+                2,
+                "assistant",
+                json!([
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}},
+                {"type": "tool_use", "id": "t2", "name": "Agent", "input": {"prompt": "Look"}}]),
+            ),
+            entry("s1", 5, "user", result("t1", &long)),
+            entry("s1", 9, "user", result("t2", "Found")),
+        ]),
+    );
+    home.write(
+        ".claude/projects/-work-demo/s1/subagents/agent-a1.jsonl",
+        lines(&[
+            entry("a1", 3, "user", json!("Look at the parser")),
+            entry(
+                "a1",
+                4,
+                "assistant",
+                json!([{"type": "text", "text": "Found"}]),
+            ),
+        ]),
+    );
+    home.scan();
+    let server = Server::start(&home, &["--no-scan"]);
+
+    let flat = server.json("/api/sessions?limit=10");
+    assert_eq!(flat.as_array().unwrap().len(), 2);
+    let top = server.json("/api/sessions?limit=10&nest=1");
+    let top = top.as_array().unwrap();
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0]["title"], "Fix the parser");
+    assert_eq!(top[0]["child_count"], 1);
+    assert_eq!(top[0]["unpriced"], true);
+    let parent = top[0]["id"].as_str().unwrap();
+    let below = server.json(&format!("/api/sessions?limit=10&parent={parent}"));
+    assert_eq!(below[0]["title"], "Look at the parser");
+
+    let detail = server.json(&format!("/api/sessions/{parent}"));
+    assert_eq!(detail["git_branch"], "topic");
+    assert_eq!(detail["children"][0]["id"], below[0]["id"]);
+    let child = below[0]["id"].as_str().unwrap();
+    let child = server.json(&format!("/api/sessions/{child}"));
+    assert_eq!(child["parent"]["title"], "Fix the parser");
+
+    // A page that ends after the calls still brings their results.
+    let events = detail["events"].as_array().unwrap();
+    let calls = events.iter().filter(|e| e["event_type"] == "tool_use");
+    let last_call = events
+        .iter()
+        .rposition(|e| e["event_type"] == "tool_use")
+        .unwrap();
+    assert_eq!(calls.count(), 2);
+    let page = server.json(&format!("/api/sessions/{parent}?limit={}", last_call + 1));
+    let later = page["later_results"].as_array().unwrap();
+    assert_eq!(later.len(), 2);
+    assert_eq!(later[0]["tool_call_id"], "t1");
+    assert_eq!(later[0]["is_cut"], true);
+    assert!(later[0]["content"].as_str().unwrap().len() < long.len());
+    let body = server.json(&format!("/api/events/{}/body", later[0]["id"]));
+    assert_eq!(body["text"].as_str().unwrap().trim(), long.trim());
+}
+
+/// Threads in the layout of T3 Code. Thread `t` starts in session `one` and
+/// goes on in `two`. Thread `u` is a subagent of a run in `two`.
+fn t3_code(home: &Home) {
+    let db = Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads
+             (thread_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_threads
+             (provider_thread_id TEXT, thread_id TEXT, first_run_ordinal INTEGER, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_runs
+             (run_id TEXT, thread_id TEXT, ordinal INTEGER, provider_thread_id TEXT, status TEXT,
+              requested_at TEXT, completed_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_checkpoints
+             (checkpoint_id TEXT, payload_json TEXT);",
+    )
+    .unwrap();
+    for (id, title, payload) in [
+        (
+            "t",
+            "Parser work",
+            json!({"branch": "from-t3", "lineage": {"relationshipToParent": null},
+                   "pullRequests": [{"number": 7, "url": "https://example.test/7", "snapshot": {"body": "x"}}]}),
+        ),
+        (
+            "u",
+            "New thread",
+            json!({"lineage": {"relationshipToParent": "subagent", "parentThreadId": "t"},
+                   "forkedFrom": {"runId": "r2"}}),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, ?2, '2026-01-05', '2026-01-05', ?3)",
+            params![id, title, payload.to_string()],
+        )
+        .unwrap();
+    }
+    for (thread, ordinal, native) in [
+        ("t", 2, "two"),
+        ("t", 1, "one"),
+        ("u", 1, "three"),
+        ("t", 3, "gone"),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1, ?2, ?3, ?4)",
+            params![
+                format!("p-{native}"),
+                thread,
+                ordinal,
+                json!({"nativeThreadRef": {"nativeId": native}}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    for (run, ordinal, native, status) in [
+        ("r1", 1, "one", "rolled_back"),
+        ("r2", 2, "two", "completed"),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?1, 't', ?2, ?3, ?4, 'a', 'b', ?5)",
+            params![
+                run,
+                ordinal,
+                format!("p-{native}"),
+                status,
+                json!({"modelSelection": {"model": "m"}, "checkpointId": "c1"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let checkpoint = json!({"ref": "refs/t3/c1", "files": [{"path": "a.rs", "additions": 3}]});
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_checkpoints VALUES ('c1', ?1)",
+        [checkpoint.to_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn t3_code_threads_join_the_sessions_of_the_agents() {
+    let home = Home::new("t3");
+    let handoff = format!(
+        "Context handoff (full_thread_summary):\n{}\n\nUser message:\nNow add tests",
+        "revert zebra ".repeat(3_000)
+    );
+    for (minute, session, text) in [
+        (1, "one", "Fix the parser"),
+        (2, "two", &handoff),
+        (3, "three", "Look at it"),
+    ] {
+        let entry = |kind: &str, second: i64, content: &str| {
+            json!({"type": kind, "sessionId": session, "cwd": "/work/demo",
+                   "uuid": format!("{session}{second}"), "requestId": format!("r{session}{second}"),
+                   "timestamp": format!("2026-01-05T10:{minute:02}:{second:02}.000Z"),
+                   "message": {"id": format!("m{session}{second}"), "role": kind, "model": "m",
+                               "content": content, "usage": {"input_tokens": 100, "output_tokens": 10}}})
+        };
+        home.write(
+            &format!(".claude/projects/-work-demo/{session}.jsonl"),
+            lines(&[entry("user", 1, text), entry("assistant", 2, "Done")]),
+        );
+    }
+    home.scan();
+    let tokens = |home: &Home| -> i64 {
+        let db = Connection::open(home.database()).unwrap();
+        db.query_row(
+            "SELECT SUM(input_tokens + output_tokens) FROM model_usage",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before = tokens(&home);
+
+    t3_code(&home);
+    // The logs did not change, so only the threads are new. A third scan
+    // changes nothing.
+    for _ in 0..2 {
+        home.scan();
+        assert_eq!(tokens(&home), before);
+        let server = Server::start(&home, &["--no-scan"]);
+        let top = server.json("/api/sessions?limit=10&nest=1");
+        assert_eq!(top.as_array().unwrap().len(), 1, "{top}");
+        assert_eq!(top[0]["id"], "claude:one");
+        assert_eq!(top[0]["title"], "Parser work");
+        assert_eq!(
+            (&top[0]["child_count"], &top[0]["continued_count"]),
+            (&json!(1), &json!(1))
+        );
+
+        let two = server.json("/api/sessions/claude:two");
+        assert_eq!(two["session"]["title"], "Parser work");
+        assert_eq!(two["session"]["parent_kind"], "thread");
+        assert_eq!(two["session"]["correction_signals"], 0);
+        assert_eq!(two["parent"]["source_name"], "claude_code");
+        assert_eq!(two["git_branch"], "from-t3");
+        assert_eq!(two["git_source"], "t3_code");
+        assert_eq!(two["children"][0]["id"], "claude:three");
+        assert_eq!(two["children"][0]["title"], "Look at it");
+        assert_eq!(two["children"][0]["parent_kind"], "subagent");
+        let first = two["events"][0]["content"].as_str().unwrap();
+        assert!(first.starts_with("<user_request>\nNow add tests\n</user_request>"));
+        let body = server.json(&format!("/api/events/{}/body", two["events"][0]["id"]));
+        assert!(body["text"].as_str().unwrap().len() > handoff.len());
+    }
+
+    let db = Connection::open(home.database()).unwrap();
+    let run: (String, String, String) = db
+        .query_row(
+            "SELECT session_id, status, checkpoint_files_json FROM app_thread_runs WHERE id = 'r1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (run.0.as_str(), run.1.as_str()),
+        ("claude:one", "rolled_back")
+    );
+    assert!(run.2.contains("a.rs"));
+    let links: String = db
+        .query_row(
+            "SELECT pull_requests_json FROM app_threads WHERE id = 't'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(links.contains("example.test/7") && !links.contains("snapshot"));
+
+    // A thread can change agents. A list of one agent still has its session.
+    db.execute(
+        "UPDATE sessions SET source_name = 'codex_cli' WHERE id = 'claude:two'",
+        [],
+    )
+    .unwrap();
+    let server = Server::start(&home, &["--no-scan"]);
+    let codex = server.json("/api/sessions?limit=10&nest=1&source=codex_cli");
+    assert_eq!(codex[0]["id"], "claude:two", "{codex}");
+    drop(server);
+
+    // A layout that Palinex does not know leaves the sessions as they are.
+    let t3 = Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    t3.execute_batch("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN status TO state;")
+        .unwrap();
+    home.scan();
+    let issues: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM scan_issues WHERE source_name = 't3_code'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(issues, 1);
+    let title: String = db
+        .query_row(
+            "SELECT title FROM sessions WHERE id = 'claude:two'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "Parser work");
+
+    // Nothing of a thread stays when its sessions are gone.
+    db.execute("DELETE FROM sessions", []).unwrap();
+    for table in ["app_threads", "app_thread_sessions", "app_thread_runs"] {
+        let left: i64 = db
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
 }
 
 #[test]
@@ -717,4 +1039,185 @@ fn test_data_needs_its_own_database() {
     let output = command.env_remove("PALINEX_DB_PATH").output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("PALINEX_DB_PATH"));
+}
+
+// ---- the engine ----
+
+impl Server {
+    /// The status line of a request with these headers.
+    fn status(&self, method: &str, path: &str, headers: &str) -> String {
+        let mut stream = TcpStream::connect(&self.address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line.trim().to_string()
+    }
+
+    fn wait_for_first_check(&self) {
+        for _ in 0..200 {
+            let status = self.json("/api/status");
+            if !status["background_scan"]["last_completed_at"].is_null() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the first check did not end: {}", self.json("/api/status"));
+    }
+}
+
+fn claude_message(session: &str, id: &str, text: &str) -> String {
+    let message = json!({"type": "assistant", "sessionId": session, "cwd": "/work/demo",
+        "requestId": format!("req-{id}"), "timestamp": "2026-01-05T10:05:00.000Z",
+        "message": {"id": id, "role": "assistant", "model": "claude-opus-5-5",
+                    "content": [{"type": "text", "text": text}],
+                    "usage": {"input_tokens": 1, "output_tokens": 2}}});
+    format!("{message}\n")
+}
+
+#[test]
+fn a_live_session_keeps_its_t3_code_thread() {
+    let home = Home::new("live_t3");
+    t3_code(&home);
+    let log = |session: &str| format!(".claude/projects/-work-demo/{session}.jsonl");
+    for session in ["one", "two"] {
+        home.write(&log(session), claude_message(session, session, "Started"));
+    }
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    let wait_for = |text: &str, known: i64| {
+        let start = Instant::now();
+        while server.json(&format!("/api/search?q={text}")) == json!([])
+            || server.json("/api/changes")["number"].as_i64().unwrap() <= known
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "{text}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let known = server.json("/api/changes")["number"].as_i64().unwrap();
+    let two = home.path(&log("two"));
+    let mut file = std::fs::OpenOptions::new().append(true).open(two).unwrap();
+    file.write_all(claude_message("two", "live-2", "A quokka arrived").as_bytes())
+        .unwrap();
+    drop(file);
+    wait_for("quokka", known);
+    let two = server.json("/api/sessions/claude:two");
+    assert_eq!(two["session"]["title"], "Parser work");
+    assert_eq!(two["session"]["parent_session_id"], "claude:one");
+    assert_eq!(two["git_branch"], "from-t3");
+
+    // A session that starts now joins its thread at once.
+    let known = server.json("/api/changes")["number"].as_i64().unwrap();
+    home.write(&log("three"), claude_message("three", "live-3", "A wombat"));
+    wait_for("wombat", known);
+    let three = server.json("/api/sessions/claude:three");
+    assert_eq!(three["session"]["parent_session_id"], "claude:two");
+}
+
+#[test]
+fn a_new_message_appears_without_a_scan() {
+    let home = Home::new("live");
+    claude_code(&home);
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    let known = server.json("/api/changes")["number"].as_i64().unwrap();
+
+    let log = home.path(".claude/projects/-work-demo/b.jsonl");
+    let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    // The file stays open, as some agents keep it.
+    file.write_all(claude_message("b", "live-1", "A quokka arrived").as_bytes())
+        .unwrap();
+    file.flush().unwrap();
+    let written = Instant::now();
+    let mut number = known;
+    while server.json("/api/search?q=quokka") == json!([]) {
+        assert!(written.elapsed() < Duration::from_secs(20), "no new data");
+        number = server.json(&format!("/api/changes?after={number}"))["number"]
+            .as_i64()
+            .unwrap();
+    }
+    assert!(number > known);
+
+    // A new session needs no scan either.
+    home.write(
+        ".claude/projects/-work-demo/c.jsonl",
+        claude_message("c", "live-2", "A numbat arrived"),
+    );
+    let written = Instant::now();
+    while server.json("/api/search?q=numbat") == json!([]) {
+        assert!(written.elapsed() < Duration::from_secs(20), "no new data");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn agents_that_start_together_cause_one_scan() {
+    let home = Home::new("one_scan");
+    claude_code(&home);
+    let scans = || {
+        let children: Vec<Child> = (0..5)
+            .map(|_| {
+                let mut scan = home.palinex(&["scan", "--background"]);
+                scan.stdout(Stdio::piped()).stderr(Stdio::null());
+                scan.spawn().unwrap()
+            })
+            .collect();
+        let outputs = children.into_iter().map(|c| c.wait_with_output().unwrap());
+        outputs
+            .filter(|o| {
+                assert!(o.status.success());
+                String::from_utf8_lossy(&o.stdout).contains("session(s)")
+            })
+            .count()
+    };
+    assert_eq!(scans(), 1);
+
+    let _ = std::fs::remove_file(home.database());
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    assert_eq!(scans(), 0);
+}
+
+#[test]
+fn one_engine_serves_a_database() {
+    let home = Home::new("one_engine");
+    claude_code(&home);
+    let server = Server::start(&home, &[]);
+    server.wait_for_first_check();
+    let address = &server.address;
+
+    let second = home.palinex(&["--no-open"]).output().unwrap();
+    let text = String::from_utf8_lossy(&second.stdout).into_owned();
+    assert!(second.status.success(), "{text}");
+    assert!(
+        text.contains(&format!("already open at http://{address}")),
+        "{text}"
+    );
+
+    // This is the browser version, so there is no window to open.
+    let host = format!("Host: {address}\r\n");
+    assert!(server.get("/api/app").contains(r#"{"desktop":false}"#));
+    let no_window = server.status("POST", "/api/app/window", &host);
+    assert_eq!(no_window, "HTTP/1.1 404 Not Found");
+
+    // The open engine does the scan of the command.
+    let text = home.scan();
+    assert!(text.contains(address.as_str()), "{text}");
+    assert!(text.contains("0 session(s), 0 event(s)"), "{text}");
+
+    let port = address.rsplit_once(':').unwrap().1;
+    let refused = "HTTP/1.1 403 Forbidden";
+    let other_name = format!("Host: attacker.example:{port}\r\n");
+    assert_eq!(server.status("GET", "/api/status", &other_name), refused);
+    let other_site = format!("{host}Origin: https://attacker.example\r\n");
+    assert_eq!(server.status("POST", "/api/scan", &other_site), refused);
+    let own_page = format!("{host}Origin: http://{address}\r\n");
+    assert_eq!(
+        server.status("POST", "/api/scan", &own_page),
+        "HTTP/1.1 200 OK"
+    );
 }

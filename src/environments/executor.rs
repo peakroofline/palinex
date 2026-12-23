@@ -35,7 +35,7 @@ static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static WORKTREE_GIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn git_command(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::process::command("git");
     cmd.arg("-C").arg(repo).args(args);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -1243,7 +1243,7 @@ pub(crate) fn docker_available() -> bool {
 }
 
 fn probe_docker_daemon() -> bool {
-    let mut child = match Command::new("docker")
+    let mut child = match crate::process::command("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1332,7 +1332,7 @@ pub(crate) fn run_shell_command_with_env(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "python:3.12-slim".to_string());
         let mount = format!("{}:/workspace", dir.to_string_lossy());
-        let mut c = Command::new("docker");
+        let mut c = crate::process::command("docker");
         c.args([
             "run",
             "--rm",
@@ -1350,11 +1350,11 @@ pub(crate) fn run_shell_command_with_env(
         ]);
         c
     } else if cfg!(windows) {
-        let mut c = Command::new("cmd");
+        let mut c = crate::process::command("cmd");
         c.arg("/C").arg(effective_cmd);
         c
     } else {
-        let mut c = Command::new("sh");
+        let mut c = crate::process::command("sh");
         c.arg("-c").arg(effective_cmd);
         c
     };
@@ -1392,7 +1392,7 @@ pub(crate) fn run_shell_command_with_env(
                     #[cfg(windows)]
                     {
                         let pid = child.id().to_string();
-                        let _ = Command::new("taskkill")
+                        let _ = crate::process::command("taskkill")
                             .args(["/F", "/T", "/PID", &pid])
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
