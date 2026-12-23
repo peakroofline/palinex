@@ -338,16 +338,17 @@ impl Watch {
         let mut wall_clock = SystemTime::now();
         let (mut looked, mut checked) = (now, now);
         let mut checks = self.writer.checks();
+        let mut check = false;
         self.refresh(&mut watcher, now);
         if check_first {
             self.writer.check();
         }
         loop {
             let next = looked + LOOK_EVERY;
-            let next = self.waiting.next().map_or(next, |due| due.min(next));
+            let due = self.waiting.next().filter(|_| !self.writer.is_paused());
+            let next = due.map_or(next, |due| due.min(next));
             let signal = signals.recv_timeout(next.saturating_duration_since(now));
             now = Instant::now();
-            let mut check = false;
             match signal {
                 Ok(Signal::Files(Ok(event))) => {
                     // Windows lost some events, because there were too many.
@@ -363,16 +364,21 @@ impl Watch {
                 self.look(now);
                 looked = now;
             }
-            let due = self.waiting.take(now);
-            if !due.is_empty() {
-                self.writer.read(due);
-            }
             // This loop never waits for a minute, so the computer slept.
             check |= wall_clock
                 .elapsed()
                 .is_ok_and(|t| t > Duration::from_secs(60));
             wall_clock = SystemTime::now();
+            // Changes wait while the user pauses scanning.
+            if self.writer.is_paused() {
+                continue;
+            }
+            let due = self.waiting.take(now);
+            if !due.is_empty() {
+                self.writer.read(due);
+            }
             if check || now >= checked + CHECK_EVERY {
+                check = false;
                 checked = now;
                 self.writer.check();
             }

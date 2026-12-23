@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -554,7 +554,7 @@ fn create_repo_bundle(repo_path: &Path, base_commit: &str) -> Result<PathBuf> {
         std::process::id()
     );
     let git_cmd = |args: Vec<&str>| {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::process::command("git");
         cmd.arg("-C")
             .arg(repo_path)
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -577,7 +577,7 @@ fn create_repo_bundle(repo_path: &Path, base_commit: &str) -> Result<PathBuf> {
                 .collect::<String>()
         ));
     }
-    let has_parent = Command::new("git")
+    let has_parent = crate::process::command("git")
         .arg("-C")
         .arg(repo_path)
         .args([
@@ -1047,6 +1047,7 @@ mod tests {
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener};
+    use std::process::Command;
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{SystemTime, UNIX_EPOCH};

@@ -931,12 +931,17 @@ fn one_engine_serves_a_database() {
         "{text}"
     );
 
+    // This is the browser version, so there is no window to open.
+    let host = format!("Host: {address}\r\n");
+    assert!(server.get("/api/app").contains(r#"{"desktop":false}"#));
+    let no_window = server.status("POST", "/api/app/window", &host);
+    assert_eq!(no_window, "HTTP/1.1 404 Not Found");
+
     // The open engine does the scan of the command.
     let text = home.scan();
     assert!(text.contains(address.as_str()), "{text}");
     assert!(text.contains("0 session(s), 0 event(s)"), "{text}");
 
-    let host = format!("Host: {address}\r\n");
     let port = address.rsplit_once(':').unwrap().1;
     let refused = "HTTP/1.1 403 Forbidden";
     let other_name = format!("Host: attacker.example:{port}\r\n");

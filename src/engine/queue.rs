@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +58,7 @@ pub struct Writer {
     status: Arc<Mutex<ScanRuntimeStatus>>,
     pub changes: Arc<Changes>,
     checks: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
 }
 
 impl Writer {
@@ -73,6 +74,7 @@ impl Writer {
             status: status.clone(),
             changes: Arc::default(),
             checks: Arc::default(),
+            paused: Arc::default(),
         };
         let worker = Worker {
             db,
@@ -118,6 +120,17 @@ impl Writer {
     /// The number of finished checks.
     pub fn checks(&self) -> u64 {
         self.checks.load(Ordering::Relaxed)
+    }
+
+    /// Read no logs until the user continues. A check that the user asks for
+    /// still runs.
+    #[cfg_attr(not(all(windows, feature = "desktop")), allow(dead_code))]
+    pub fn pause(&self, on: bool) {
+        self.paused.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn read(&self, changes: Vec<Change>) {

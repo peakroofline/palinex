@@ -51,6 +51,15 @@ Start Palinex:
 
 On Windows, use `.\target\release\palinex.exe`.
 
+On Windows, you can also build Palinex as an app with its own window and a tray icon:
+
+```powershell
+cargo build --release --features desktop
+.\target\release\palinex.exe
+```
+
+The app continues to read new messages when you close its window. Right-click the tray icon to pause it or to quit. `palinex serve` starts the browser version.
+
 Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. After that, Palinex reads new messages while your agents write them. If another program uses port 8472, Palinex uses one from 8473 to 8480.
 
 ## The dashboard

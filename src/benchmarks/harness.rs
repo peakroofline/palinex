@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -485,7 +485,7 @@ impl Drop for Folder {
 
 fn stop(child: &mut std::process::Child) {
     if cfg!(windows) {
-        let _ = Command::new("taskkill")
+        let _ = crate::process::command("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -558,7 +558,7 @@ fn run(
     limit: Duration,
     cancel: &CancellationToken,
 ) -> Result<Finished> {
-    let mut command = Command::new(program);
+    let mut command = crate::process::command(program);
     command
         .args(&call.args)
         .current_dir(folder)
@@ -639,7 +639,7 @@ fn complaint(stderr: &str) -> String {
 }
 
 fn git(folder: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
+    let mut command = crate::process::command("git");
     command.arg("-C").arg(folder).args(args);
     command.env("GIT_TERMINAL_PROMPT", "0");
     for (key, value) in envs {

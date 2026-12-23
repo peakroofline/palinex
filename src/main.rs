@@ -9,6 +9,8 @@ mod context_retrieval;
 mod database;
 mod date_range;
 mod demo_mode;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop;
 mod discovery;
 mod engine;
 mod environments;
@@ -22,6 +24,7 @@ mod optimizer;
 mod prepared;
 mod price_list;
 mod pricing;
+mod process;
 mod project_intel;
 mod project_memory;
 mod provenance;
@@ -47,11 +50,17 @@ use crate::config::AppConfig;
 use crate::database::Database;
 use crate::engine::{Engine, Started};
 
+#[cfg(all(windows, feature = "desktop"))]
+const START_USAGE: &str = "palinex [--hidden]             Open the app; --hidden starts it in the tray without a window\n\
+palinex serve [OPTIONS]        Start only the local dashboard and open the browser\n";
+#[cfg(not(all(windows, feature = "desktop")))]
+const START_USAGE: &str = "palinex [serve] [OPTIONS]      Start the local dashboard (127.0.0.1:8472, or the next free port) and open the browser\n";
+
 fn print_usage() {
     println!(
         "palinex {} — local-first AI programming intelligence\n\n\
 USAGE:\n\
-  palinex [serve] [OPTIONS]      Start the local dashboard (127.0.0.1:8472, or the next free port) and open the browser\n\
+{START_USAGE}\
   palinex scan [OPTIONS]         Run an incremental scan and exit\n\
   palinex status [--project-id <id>] [--json]\n\
                                   Show repository intelligence for the current directory or project\n\
@@ -97,8 +106,12 @@ ENVIRONMENT:\n\
     );
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn port_of(args: &[String]) -> Option<u16> {
+    let mut pairs = args.windows(2);
+    pairs.find(|w| w[0] == "--port")?[1].parse().ok()
+}
+
+fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
@@ -109,6 +122,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(all(windows, feature = "desktop"))]
+    if desktop::is_wanted(&args) {
+        return desktop::run(&args);
+    }
+    run(args)
+}
+
+#[tokio::main]
+async fn run(args: Vec<String>) -> Result<()> {
     match cli::subcommand_of(&args) {
         Some("status") => return cli::run_status(&args),
         Some("resume") => return cli::run_resume(&args),
@@ -124,10 +146,7 @@ async fn main() -> Result<()> {
     let demo_flag = args.iter().any(|a| a == "--demo");
     let no_open = args.iter().any(|a| a == "--no-open");
     let no_scan = args.iter().any(|a| a == "--no-scan");
-    let port: Option<u16> = args
-        .windows(2)
-        .find(|w| w[0] == "--port")
-        .and_then(|w| w[1].parse().ok());
+    let port = port_of(&args);
 
     println!("Palinex v{}", env!("CARGO_PKG_VERSION"));
 
@@ -167,6 +186,7 @@ async fn main() -> Result<()> {
         port,
         demo: demo_flag,
         check_first: !no_scan,
+        app: None,
     };
     let (url, running) = match Engine::start(options).await? {
         Started::Running(engine) => (engine.url.clone(), Some(engine)),

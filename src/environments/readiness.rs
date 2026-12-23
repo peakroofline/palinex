@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::{
     CandidateCommit, ChecklistItem, ChecklistStatus, ReadinessSummary,
@@ -62,7 +61,7 @@ fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
     if !is_git_repo(repo) {
         return None;
     }
-    let output = Command::new("git")
+    let output = crate::process::command("git")
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -136,7 +135,7 @@ pub fn commit_exists(repo: &Path, commit: &str) -> bool {
         return false;
     }
     let spec = format!("{commit}^{{commit}}");
-    Command::new("git")
+    crate::process::command("git")
         .arg("-C")
         .arg(repo)
         .args(["cat-file", "-e", &spec])
@@ -723,6 +722,7 @@ fn evaluate_checklist(
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {

@@ -305,6 +305,14 @@
         </div>
       </div>
 
+      <section class="next-card sign-in-question" x-show="desktopApp?.ask_about_sign_in" x-cloak aria-label="Start at sign-in">
+        <strong>Start Palinex when you sign in to Windows?</strong>
+        <p>It waits in the tray and keeps your sessions up to date. You can change this in Settings.</p>
+        <div class="form-actions">
+          <button class="btn btn-primary btn-sm" type="button" :disabled="desktopBusy" @click="saveStartAtSignIn(true)">Yes, start it</button>
+          <button class="btn btn-secondary btn-sm" type="button" :disabled="desktopBusy" @click="saveStartAtSignIn(false)">No</button>
+        </div>
+      </section>
       <main class="content" id="main-content" :class="{ 'work-content': view === 'projects' }">
         <!-- Home -->
         <section class="view view-home" x-show="view === 'home'" x-cloak>
@@ -3558,6 +3566,16 @@
                   <strong>Privacy &amp; storage.</strong> Saved locally to your OS Palinex config file (never inside project repos). Redacted session traces are sent to OpenRouter only when you explicitly click Evaluate.
                 </div>
                 <div class="scope-note" x-show="openrouterSettings && openrouterSettings.config_path" x-text="'Config file: ' + ((openrouterSettings && openrouterSettings.config_path) || '')"></div>
+              </div>
+            </div>
+
+            <div class="settings-section" id="app-config" x-show="desktopApp?.desktop">
+              <div class="section-header">
+                <h2 class="section-title">Windows app</h2>
+              </div>
+              <p class="scope-note">Palinex stays in the tray when you close the window, and reads new messages while your agents write them.</p>
+              <div class="form-actions">
+                <button class="btn btn-secondary btn-sm" type="button" role="switch" :aria-checked="desktopApp?.start_at_sign_in ? 'true' : 'false'" :disabled="desktopBusy" @click="saveStartAtSignIn(!desktopApp.start_at_sign_in)" x-text="desktopApp?.start_at_sign_in ? 'Turn off start at sign-in' : 'Turn on start at sign-in'"></button>
               </div>
             </div>
 

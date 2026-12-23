@@ -816,6 +816,8 @@ function palinexApp() {
     sessionRavenEvidenceOpen: false,
     sessionRavenShowAllEvidence: false,
 
+    desktopApp: null,
+    desktopBusy: false,
     priceSettings: null,
     priceBusy: false,
     priceError: "",
@@ -1208,7 +1210,7 @@ function palinexApp() {
         this.nowTick = Date.now();
       }, 30000);
       this.watchChanges();
-      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings(), this.loadPriceSettings()]);
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings(), this.loadPriceSettings(), this.loadDesktopApp()]);
       await this.applyRoute();
       await this.loadDoctorCount();
     },
@@ -1670,6 +1672,29 @@ function palinexApp() {
     applyFireworksSettings(data) {
       this.fireworksSettings = data || {};
       this.fireworksModel = data?.configured ? data.model || "" : "";
+    },
+
+    async loadDesktopApp() {
+      try {
+        this.desktopApp = await fetchJson("/api/app");
+      } catch {
+        this.desktopApp = null;
+      }
+    },
+
+    async saveStartAtSignIn(on) {
+      this.desktopBusy = true;
+      try {
+        this.desktopApp = await fetchJson("/api/app", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start_at_sign_in: on }),
+        });
+      } catch (err) {
+        this.setToast("Windows did not save the change: " + err.message, true);
+      } finally {
+        this.desktopBusy = false;
+      }
     },
 
     async loadPriceSettings() {

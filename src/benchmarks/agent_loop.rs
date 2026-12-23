@@ -280,7 +280,7 @@ fn test_patch_paths(test_patch: &str) -> Vec<String> {
 }
 
 fn git_output(worktree: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = crate::process::command("git")
         .arg("-C")
         .arg(worktree)
         .args(args)

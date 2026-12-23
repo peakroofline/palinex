@@ -1,6 +1,7 @@
 //! The part of Palinex that keeps running: it reads logs as they grow, does
 //! all writing to the session data, and serves the dashboard.
 
+pub mod app;
 pub mod changes;
 pub mod lock;
 pub mod queue;
@@ -39,6 +40,8 @@ pub struct Options {
     pub demo: bool,
     /// Check every log at the start.
     pub check_first: bool,
+    /// `None` for the browser version.
+    pub app: Option<Arc<dyn app::DesktopApp>>,
 }
 
 pub enum Started {
@@ -49,6 +52,8 @@ pub enum Started {
 
 pub struct Engine {
     pub url: String,
+    #[cfg_attr(not(all(windows, feature = "desktop")), allow(dead_code))]
+    pub writer: Writer,
     stop: StopHandle,
     server: JoinHandle<std::io::Result<()>>,
     price_updates: Option<JoinHandle<()>>,
@@ -72,6 +77,7 @@ impl Engine {
             port,
             demo,
             check_first,
+            app,
         } = options;
         let mut held = EngineLock::take(&db.path);
         if held.is_none() {
@@ -111,12 +117,13 @@ impl Engine {
             demo_mode: demo,
         });
         let price_updates = (!demo).then(|| crate::price_list::spawn_updates(state.clone()));
-        let watching = (!demo).then(|| watch::start(writer, db, config, check_first));
+        let watching = (!demo).then(|| watch::start(writer.clone(), db, config, check_first));
 
         let (stop, mut stopped) = signal::channel(false);
-        let app = guard(build_router(state), address.port());
+        let router = build_router(state).merge(app::routes(app));
+        let router = guard(router, address.port());
         let server = tokio::spawn(async move {
-            let serve = axum::serve(listener, app).with_graceful_shutdown({
+            let serve = axum::serve(listener, router).with_graceful_shutdown({
                 let mut stopped = stopped.clone();
                 async move {
                     let _ = stopped.wait_for(|stop| *stop).await;
@@ -133,6 +140,7 @@ impl Engine {
         });
         Ok(Started::Running(Self {
             url: format!("http://{address}"),
+            writer,
             stop: StopHandle(stop),
             server,
             price_updates,

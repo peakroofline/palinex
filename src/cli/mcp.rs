@@ -143,12 +143,12 @@ fn handle(conn: &Connection, project: Option<i64>, message: &Value) -> Option<Va
 /// its progress lines cannot corrupt the protocol on stdout. An engine or
 /// another scan that holds the lock already does this work.
 fn start_background_scan(database: &std::path::Path) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     if crate::engine::lock::holder(database).is_some() {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
+        let _ = crate::process::command(exe)
             .args(["scan", "--background"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

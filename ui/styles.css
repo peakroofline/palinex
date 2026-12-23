@@ -7818,6 +7818,12 @@ button.home-detail-row:hover {
   margin-top: var(--space-5);
 }
 
+/* ===== The question about start at sign-in ===== */
+
+.sign-in-question {
+  margin: var(--space-4) 20px 0;
+}
+
 /* ===== Home: what Palinex is, before the numbers ===== */
 
 .home-top {

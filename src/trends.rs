@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -457,7 +456,7 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
     let path = folder.to_string_lossy();
     // Git does not accept the long-path form that Windows returns.
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-    let output = Command::new("git")
+    let output = crate::process::command("git")
         .args([
             "-c",
             "log.showSignature=false",
@@ -804,6 +803,7 @@ pub fn facts(conn: &Connection) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn event(at: i64, role: &str, kind: &str, content: &str) -> Event {
         Event {
