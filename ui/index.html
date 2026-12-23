@@ -452,8 +452,8 @@
                             <tr @click="openHomeDetail('model:' + m.model)">
                               <td x-text="i + 1"></td>
                               <td class="grow">
-                                <button class="usage-model" type="button"><span class="usage-dot" :style="'background:' + familyColor(m.model_family)"></span><span x-text="m.model"></span></button>
-                                <span class="usage-bar"><span :style="'width:' + m.bar + '%;background:' + familyColor(m.model_family)"></span></span>
+                                <button class="usage-model" type="button"><span class="usage-dot" :style="'background:' + modelColor(m.model)"></span><span x-text="m.model"></span></button>
+                                <span class="usage-bar"><span :style="'width:' + m.bar + '%;background:' + modelColor(m.model)"></span></span>
                               </td>
                               <td class="strong" x-text="m.pricing_status === 'includes_unknown_model' && !m.estimated_cost_usd ? 'Unpriced' : fmtUsd(m.estimated_cost_usd)"></td>
                               <td x-text="formatShare(m.value, usageTotal())"></td>

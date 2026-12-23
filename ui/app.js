@@ -386,6 +386,16 @@ function chartSeries(style, { name, color, data, share = false }) {
   };
 }
 
+/** Round the top of each stacked bar. */
+function roundBarTops(series) {
+  const totals = (series[0]?.data || []).map((_, i) => series.reduce((sum, s) => sum + s.data[i], 0));
+  const visible = Math.max(0, ...totals) / 100;
+  totals.forEach((_, i) => {
+    const top = series.findLast((s) => s.data[i] > visible);
+    if (top) top.data[i] = { value: top.data[i], itemStyle: { borderRadius: [4, 4, 0, 0] } };
+  });
+}
+
 function chartPointer(style, color) {
   return style === "bars"
     ? { type: "shadow", shadowStyle: { color, opacity: 0.12 } }
@@ -495,13 +505,33 @@ function roleLabel(role) {
   return r.charAt(0).toUpperCase() + r.slice(1);
 }
 
-const MODEL_FAMILY_PALETTES = {
-  claude: ["#d97706", "#ea580c", "#f59e0b", "#b45309", "#fb923c"],
-  gemini: ["#2563eb", "#3b82f6", "#4f46e5", "#0284c7", "#60a5fa"],
-  openai: ["#059669", "#10b981", "#16a34a", "#34d399"],
-  deepseek: ["#0891b2", "#06b6d4", "#0d9488", "#22d3ee"],
-  open: ["#7c3aed", "#9333ea", "#db2777", "#a855f7", "#c026d3"],
-  other: ["#64748b"],
+// Each family drifts between neighboring hues: Claude is gold, coral and rose,
+// Gemini is sky, blue and violet. Versions that follow each other are far apart.
+const MODEL_COLORS = {
+  dark: {
+    claude: ["#f4795b", "#ffb84d", "#ffb3a0", "#b4639a", "#e0527a", "#e08a2e", "#b8433d"],
+    gemini: ["#4a63d9", "#5b8cff", "#a7b8ff", "#45c4f0", "#8b7bff"],
+    openai: ["#2bb3a3", "#a5d65a", "#3ecf8e", "#7fe0c0", "#1f8a63"],
+    deepseek: ["#2aa7b8", "#7fdbe0", "#1c7480"],
+    open: ["#b07cff", "#e07ad0", "#7f5bd6", "#d9a8f5", "#a8559c"],
+    other: ["#4a4f58", "#8a919d", "#b5bbc5"],
+  },
+  light: {
+    claude: ["#ec6a49", "#f2a01f", "#f59a86", "#a8558d", "#d6406b", "#c9741a", "#a63a34"],
+    gemini: ["#3f55cf", "#4478f5", "#8c9ff5", "#1fa9db", "#7563f0"],
+    openai: ["#1f9c8e", "#86bd35", "#27b575", "#5cc7a4", "#17734f"],
+    deepseek: ["#1b8fa0", "#58c0c8", "#155f6a"],
+    open: ["#9a5ff0", "#cf5cbd", "#6a45c2", "#bd85e0", "#8f4085"],
+    other: ["#c3c8d0", "#7d8592", "#a0a7b3"],
+  },
+};
+
+// Where each line starts in its family, so that lines people use together get
+// different colors. The first word found in the name counts.
+const MODEL_LINE_START = {
+  claude: { opus: 3, fable: 4, sonnet: 0, haiku: 2 },
+  gemini: { neon: 0, hydrogen: 2, helium: 3, pro: 1, flash: 0 },
+  openai: { mini: 1, luna: 2, gpt: 0 },
 };
 
 const FAMILY_LABELS = {
@@ -526,32 +556,44 @@ function modelFamily(name) {
 
 function modelHash(name) {
   let hash = 2166136261;
-  const text = String(name || "");
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
+  for (const char of name) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
   return hash >>> 0;
 }
 
+/** The model without its provider and effort level. */
+function baseModel(name) {
+  return String(name || "Other")
+    .replace(/^.*\//, "")
+    .replace(/(-(tiered|minimal|low|medium|high|xhigh|thinking|preview|n|h))+$/i, "");
+}
+
+/** Models of one family side by side, in the order they came. */
+function groupModels(names) {
+  const families = [...new Set(names.map(modelFamily))];
+  return families.flatMap((family) => names.filter((name) => modelFamily(name) === family));
+}
+
 function familyPalette(family) {
-  return MODEL_FAMILY_PALETTES[family] || MODEL_FAMILY_PALETTES.other;
+  const colors = MODEL_COLORS[document.documentElement.dataset.theme === "dark" ? "dark" : "light"];
+  return colors[family] || colors.other;
 }
 
-function fallbackModelColor(name) {
-  const family = modelFamily(name);
-  const palette = familyPalette(family);
-  const key = String(name || "Other");
-  return palette[modelHash(key) % palette.length];
-}
-
+// The color depends only on the name, so a new model never repaints the others.
+// Each next version takes the next color of its family.
 function modelColor(name) {
-  return fallbackModelColor(name);
+  const key = baseModel(name).toLowerCase();
+  const family = modelFamily(key);
+  const palette = familyPalette(family);
+  if (key === "other") return palette[0];
+  const [, major = 0, minor = 0] = key.match(/(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/) || [];
+  const starts = MODEL_LINE_START[family] || {};
+  const known = Object.keys(starts).find((word) => key.includes(word));
+  const start = known ? starts[known] : modelHash(key.replace(/[^a-z]+/g, " ").trim());
+  return palette[(start + 4 * Number(major) + Number(minor)) % palette.length];
 }
 
 function familyColor(family) {
-  const palette = familyPalette(family);
-  return palette[0] || MODEL_FAMILY_PALETTES.other[0];
+  return familyPalette(family)[0];
 }
 
 function familyLabel(family) {
@@ -725,7 +767,6 @@ function palinexApp() {
     modelSort: "cost",
     modelFamilyFilter: "all",
     modelsExpanded: false,
-    modelColorMap: {},
 
     projects: [],
     projectsLoaded: false,
@@ -1334,6 +1375,7 @@ function palinexApp() {
       this.$nextTick(() => {
         this.renderCharts();
         this.renderEvolutionChart();
+        if (this.trendsShown) this.loadTrends();
       });
     },
 
@@ -2495,7 +2537,6 @@ function palinexApp() {
         if (this.homeDetailKey && this.homeDetailNeedsSessions(this.homeDetailKey)) {
           this.loadHomeDetailSessions();
         }
-        this.registerModelNames((data.top_models || []).map((m) => m.model));
         await this.$nextTick(() => {
           this.setupChartObserver();
           this.renderCharts();
@@ -2705,7 +2746,6 @@ function palinexApp() {
         if (token !== sessionsReq) return;
         const rows = Array.isArray(data) ? data.slice(0, this.sessionLimit) : [];
         this.sessions = rows;
-        this.registerModelNames(rows.map((s) => s.primary_model).filter(Boolean));
         const hasMoreHeader = res.headers.get("x-palinex-has-more");
         this.hasMore = hasMoreHeader !== null ? hasMoreHeader === "true" : rows.length === this.sessionLimit;
         if (resetScroll) {
@@ -2757,7 +2797,6 @@ function palinexApp() {
     applySessionDetail(data) {
       this.selectedSession = data;
       if (data.session?.primary_model) {
-        this.registerModelNames([data.session.primary_model]);
       }
       const events = Array.isArray(data.events) ? data.events : [];
       this.sessionEventTotal = Number(data.event_total ?? events.length);
@@ -3844,7 +3883,6 @@ function palinexApp() {
         const rows = await fetchJson("/api/sessions?project_id=" + encodeURIComponent(projectId) + "&limit=50");
         if (Number(this.selectedProjectId) !== projectId) return;
         this.projectSessions = Array.isArray(rows) ? rows : [];
-        this.registerModelNames(this.projectSessions.map((s) => s.primary_model).filter(Boolean));
       } catch (err) {
         if (Number(this.selectedProjectId) !== projectId) return;
         this.projectSessions = [];
@@ -5007,36 +5045,16 @@ function palinexApp() {
         }));
     },
 
-    registerModelNames(names) {
-      const all = new Set(Object.keys(this.modelColorMap));
-      for (const name of names || []) {
-        const value = String(name || "").trim();
-        if (value) all.add(value);
-      }
-      const byFamily = new Map();
-      for (const name of all) {
-        const family = modelFamily(name);
-        if (!byFamily.has(family)) byFamily.set(family, []);
-        byFamily.get(family).push(name);
-      }
-      const map = {};
-      for (const [family, list] of byFamily.entries()) {
-        list.sort((a, b) => a.localeCompare(b));
-        const palette = familyPalette(family);
-        list.forEach((name, idx) => {
-          map[name] = palette[idx % palette.length];
-        });
-      }
-      this.modelColorMap = map;
-    },
-
     modelColor(name) {
-      const key = String(name || "Other");
-      return this.modelColorMap[key] || fallbackModelColor(key);
+      void this.theme; // Alpine draws the dots again when the theme changes.
+      return modelColor(name);
     },
 
     modelFamily,
-    familyColor,
+    familyColor(family) {
+      void this.theme;
+      return familyColor(family);
+    },
     familyLabel,
 
     dailyUsageRows() {
@@ -5239,8 +5257,8 @@ function palinexApp() {
       // Agents are few, so all are shown. Models keep a cap so the legend
       // stays readable.
       if (byAgent) return sorted;
-      if (sorted.length <= 15) return sorted;
-      return [...sorted.slice(0, 15), "Other"];
+      if (sorted.length <= 8) return groupModels(sorted);
+      return [...groupModels(sorted.slice(0, 7)), "Other"];
     },
 
     chartLegend() {
@@ -5289,7 +5307,7 @@ function palinexApp() {
     },
 
     chartSeriesKey(row) {
-      return this.chartGrouping === "agent" ? row.source : row.model;
+      return this.chartGrouping === "agent" ? row.source : baseModel(row.model);
     },
 
     chartSeriesLabel(key) {
@@ -5470,6 +5488,7 @@ function palinexApp() {
         const data = buckets.map((bucket) => values.get(bucket + "|" + name) || 0);
         return chartSeries(this.chartStyle, { name, color, data });
       });
+      if (this.chartStyle === "bars") roundBarTops(series);
 
       const text = cssVar("--text");
       const muted = cssVar("--text-muted");

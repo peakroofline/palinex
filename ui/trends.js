@@ -22,20 +22,20 @@ const PalinexTrends = (() => {
     hermes: ["Hermes", "hermesagent"],
     pi: ["Pi", ""],
   };
-  // Maker: what its models are called, its logo, and the hue of its models.
+  // Maker: what its models are called, and its logo.
   const MAKERS = [
-    [/claude/, "claude-color", "#d97757"],
-    [/gemini|gemma/, "gemini-color", "#3987e5"],
-    [/gpt|codex/, "openai", "#8f959e"],
-    [/deepseek/, "deepseek-color", "#8a78e0"],
-    [/stral/, "mistral-color", "#d55181"],
-    [/^auto$/, "", "#1f9e78"],
-    [/glm/, "zai", "#c08a10"],
-    [/kimi/, "kimi", "#c08a10"],
-    [/minimax/, "minimax-color", "#c08a10"],
-    [/nemotron/, "nvidia-color", "#c08a10"],
-    [/qwen/, "qwen-color", "#c08a10"],
-    [/./, "", "#c08a10"],
+    [/claude/, "claude-color"],
+    [/gemini|gemma/, "gemini-color"],
+    [/gpt|codex/, "openai"],
+    [/deepseek/, "deepseek-color"],
+    [/stral/, "mistral-color"],
+    [/^auto$/, ""],
+    [/glm/, "zai"],
+    [/kimi/, "kimi"],
+    [/minimax/, "minimax-color"],
+    [/nemotron/, "nvidia-color"],
+    [/qwen/, "qwen-color"],
+    [/./, ""],
   ];
   const PRESETS = [
     ["prev", "The period before"],
@@ -217,7 +217,6 @@ const PalinexTrends = (() => {
   let root = null;
   let slot = null;
   let state = { ...DEFAULTS };
-  let modelShade = {};
   let calendarMonth = null;
 
   const groupKey = (row, group) =>
@@ -234,14 +233,7 @@ const PalinexTrends = (() => {
     if (id === OTHER) return "var(--tr-rest)";
     if (group === "agent") return agentColor(id);
     if (group === "weights") return WEIGHTS[id].color;
-    const hue = makerOf(id)[2];
-    // Models of one maker share a hue, in a fixed order of shades.
-    return [
-      hue,
-      `color-mix(in srgb, ${hue} 55%, var(--text))`,
-      `color-mix(in srgb, ${hue} 55%, var(--background))`,
-      `color-mix(in srgb, ${hue} 28%, var(--text))`,
-    ][(modelShade[id] || 0) % 4];
+    return modelColor(id);
   }
 
   function logo(group, id) {
@@ -408,7 +400,8 @@ const PalinexTrends = (() => {
     const f = focus();
     const group = f ? f.group : state.by;
     const at = steps(now);
-    const keep = f ? [f.id] : ranked(now[group]).map(([id]) => id).slice(0, group === "model" ? 8 : 7);
+    const top = ranked(now[group]).map(([id]) => id).slice(0, group === "model" ? 8 : 7);
+    const keep = f ? [f.id] : group === "model" ? groupModels(top) : top;
     const within = (t, s) => t >= s.t0 && t < s.t1;
     const stacks = at.map((s) =>
       total(now.rows.filter((u) => within(u[0], s)), (u) => (keep.includes(groupKey(u, group)) ? groupKey(u, group) : OTHER), (u) => u[3])
@@ -847,12 +840,6 @@ const PalinexTrends = (() => {
 
   function show(options) {
     ({ facts, range, root, slot } = options);
-    modelShade = {};
-    const seen = {};
-    for (const [id] of ranked(total(facts.daily, (u) => u[2], (u) => u[3]))) {
-      const hue = makerOf(id)[2];
-      modelShade[id] = seen[hue] = (seen[hue] ?? -1) + 1;
-    }
     calendarMonth = null;
     read();
     if (!root.dataset.ready) {

@@ -47,6 +47,40 @@ const day = (source, model, date, tokens, cache, cost) => ({
   cost_usd: cost,
 });
 
+test("each version of a model line has its own color", () => {
+  const { modelColor } = load();
+  const colors = (names) => new Set(names.map((name) => modelColor(name))).size;
+  assert.equal(colors(["4-6", "4-7", "4-8", "5", "5-5", "5-6"].map((v) => `claude-opus-${v}`)), 6);
+  assert.equal(colors(["5.3", "5.4", "5.5", "5.6"].map((v) => `gpt-${v}`)), 4);
+  assert.equal(colors(["3.8-flash", "4-neon", "4-hydrogen", "4-helium"].map((v) => `gemini-${v}`)), 4);
+  // Effort levels, dates and providers belong to the same model.
+  for (const name of ["claude-opus-5-5-medium", "claude-opus-5-5-20261001", "anthropic/claude-opus-5-5"]) {
+    assert.equal(modelColor(name), modelColor("claude-opus-5-5"), name);
+  }
+});
+
+test("the model chart joins effort levels and puts each company together", () => {
+  const ui = app({
+    daily_usage: [
+      day("claude_code", "claude-opus-5-5", "2026-01-01", 5, 0, 5),
+      day("codex_cli", "gpt-5.5", "2026-01-01", 5, 0, 4),
+      day("claude_code", "claude-opus-5-6", "2026-01-01", 5, 0, 1),
+      day("claude_code", "claude-opus-5-6-medium", "2026-01-01", 5, 0, 1),
+    ],
+  });
+  ui.chartGrouping = "model";
+  assert.deepEqual(Array.from(ui.chartModelNames()), ["claude-opus-5-5", "claude-opus-5-6", "gpt-5.5"]);
+});
+
+test("only the top of a stacked bar is round", () => {
+  const { roundBarTops } = load();
+  const series = [{ data: [5, 5] }, { data: [5, 0] }];
+  roundBarTops(series);
+  assert.equal(series[0].data[0], 5);
+  assert.equal(series[1].data[0].value, 5);
+  assert.equal(series[0].data[1].value, 5);
+});
+
 test("the time step follows the length of the period", () => {
   const { stepForDays } = load();
   assert.equal(stepForDays([]), "daily");
