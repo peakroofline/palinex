@@ -159,7 +159,7 @@ fn mark_stale_missing_files(
     project_root: Option<&Path>,
     now: &str,
 ) -> Result<usize> {
-    let Some(root) = project_root else {
+    let Some(root) = project_root.filter(|root| !crate::wsl::asleep(root)) else {
         return Ok(0);
     };
     let mut stmt = conn.prepare(
@@ -259,7 +259,7 @@ fn mark_changed_manifests(
     project_root: Option<&Path>,
     now: &str,
 ) -> Result<usize> {
-    let Some(root) = project_root else {
+    let Some(root) = project_root.filter(|root| !crate::wsl::asleep(root)) else {
         return Ok(0);
     };
     let Some(current) = manifest_fingerprint(root) else {

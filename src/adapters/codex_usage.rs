@@ -46,7 +46,7 @@ impl Pending {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Reader {
     model: String,
     speed: Option<&'static str>,

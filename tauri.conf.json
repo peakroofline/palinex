@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Palinex",
+  "identifier": "dev.palinex.palinex",
+  "app": {
+    "windows": [],
+    "security": { "capabilities": [] }
+  },
+  "bundle": {
+    "icon": ["icons/icon.ico"]
+  }
+}

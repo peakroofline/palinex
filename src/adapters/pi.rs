@@ -8,8 +8,8 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 use super::{
-    file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent, ParsedSession,
-    ScanSummary,
+    content_text, file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
 pub fn index_pi_dir(conn: &mut Connection, root: &Path, summary: &mut ScanSummary) -> Result<()> {
@@ -65,6 +65,7 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
     let mut session_id = stem.clone();
     let mut cwd: Option<String> = None;
     let mut started_at: Option<String> = None;
+    let mut parent: Option<String> = None;
     let mut nodes: HashMap<String, Value> = HashMap::new();
     let mut node_order: Vec<String> = Vec::new();
     let mut last_id: Option<String> = None;
@@ -93,6 +94,12 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
             {
                 started_at = Some(t.to_string());
             }
+            // The path of the session this one was forked from. File names end
+            // with the session id.
+            parent = val["parentSession"].as_str().and_then(|p| {
+                let name = p.rsplit(['/', '\\']).next()?.strip_suffix(".jsonl")?;
+                Some(name.rsplit('_').next().unwrap_or(name).to_string())
+            });
             continue;
         }
         let id = val
@@ -169,6 +176,8 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
         }
 
         let mut text_parts: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut thinking: Vec<&str> = Vec::new();
         let mut tool_uses: Vec<(Option<String>, String, String)> = Vec::new();
         let mut tool_result: Option<(Option<String>, String, bool)> = None;
         let msg_result_id = msg
@@ -189,7 +198,12 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
                 for block in arr {
                     let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     match btype {
-                        "text" | "thinking" => {
+                        "thinking" => {
+                            let text = block["thinking"].as_str().or(block["text"].as_str());
+                            thinking.extend(text.filter(|t| !t.trim().is_empty()));
+                        }
+                        "image" => notes.push(content_text(block)),
+                        "text" => {
                             if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
                                 text_parts.push(t.to_string());
                             }
@@ -234,11 +248,7 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
                                 .filter(|s| !s.is_empty())
                                 .map(|s| s.to_string())
                                 .or_else(|| msg_result_id.clone());
-                            let out = match block.get("content") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => serde_json::to_string(other).unwrap_or_default(),
-                                None => String::new(),
-                            };
+                            let out = content_text(&block["content"]);
                             tool_result = Some((id, out, is_error));
                         }
                         _ => {}
@@ -248,6 +258,7 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
             _ => {}
         }
 
+        text_parts.append(&mut notes);
         if raw_role == "toolResult" || raw_role == "tool" {
             let (result_id, out) = if let Some((ref id, ref s, _)) = tool_result {
                 (id.clone().or_else(|| msg_result_id.clone()), s.clone())
@@ -255,12 +266,7 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
                 (msg_result_id.clone(), text_parts.join("\n"))
             };
             seq += 1;
-            let mut ev = ParsedEvent::new(
-                seq,
-                "tool",
-                "tool_result",
-                out.chars().take(4_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(seq, "tool", "tool_result", out);
             ev.timestamp = ts;
             ev.model = model;
             ev.tool_result_for = result_id;
@@ -302,32 +308,30 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
             "cacheWriteTokens",
         ]);
 
+        if !thinking.is_empty() {
+            seq += 1;
+            let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking.join("\n"));
+            ev.timestamp = ts.clone();
+            ev.model = model.clone();
+            events.push(ev);
+        }
+        let mut usage_pending = (in_tok, out_tok, cache_r, cache_w);
         if !text.trim().is_empty() || tool_uses.is_empty() {
             seq += 1;
-            let mut ev = ParsedEvent::new(
-                seq,
-                role,
-                "message",
-                text.chars().take(16_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(seq, role, "message", text);
             ev.timestamp = ts.clone();
             ev.model = model.clone();
             ev.input_tokens = in_tok;
             ev.output_tokens = out_tok;
             ev.cache_read_tokens = cache_r;
             ev.cache_write_tokens = cache_w;
+            usage_pending = (0, 0, 0, 0);
             events.push(ev);
         }
 
-        let mut usage_pending = (in_tok, out_tok, cache_r, cache_w);
         for (id, name, args) in tool_uses {
             seq += 1;
-            let mut ev = ParsedEvent::new(
-                seq,
-                "assistant",
-                "tool_use",
-                args.chars().take(4_000).collect::<String>(),
-            );
+            let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", args);
             ev.timestamp = ts.clone();
             ev.model = model.clone();
             ev.tool_name = Some(name);
@@ -342,12 +346,7 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
         if let Some((id, out, err)) = tool_result {
             if raw_role != "toolResult" && raw_role != "tool" {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "tool",
-                    "tool_result",
-                    out.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "tool", "tool_result", out);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.tool_result_for = id.or_else(|| msg_result_id.clone());
@@ -365,6 +364,7 @@ fn index_pi_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) 
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title;
     session.cwd = cwd;
+    session.parent = parent.map(|id| (format!("pi:{id}"), "fork"));
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;

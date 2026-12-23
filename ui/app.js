@@ -6,6 +6,8 @@ const LONG_EVENT_CHARS = 2400;
 // is cleared on Rescan, Discover and on every non-GET mutation.
 const UI_API_CACHE_LIMIT = 32;
 const uiApiCache = new Map();
+// New reports that replace an older one on the screen. Each is used once.
+const readyReports = new Map();
 
 function clearUiApiCache() {
   uiApiCache.clear();
@@ -72,6 +74,10 @@ function uiApiCacheUrl(endpoint, params) {
 }
 
 async function fetchJson(url, options) {
+  return (await fetchOk(url, options)).json();
+}
+
+async function fetchOk(url, options) {
   const method = options && options.method ? String(options.method).toUpperCase() : "GET";
   if (method !== "GET") clearUiApiCache();
   const res = await fetch(url, options);
@@ -80,10 +86,12 @@ async function fetchJson(url, options) {
     try {
       const text = await res.text();
       if (text) message = text.slice(0, 240);
+      const reason = JSON.parse(text)?.error;
+      if (typeof reason === "string" && reason) message = reason;
     } catch {}
     throw new Error(message);
   }
-  return res.json();
+  return res;
 }
 
 function escapeHtml(value) {
@@ -380,6 +388,16 @@ function chartSeries(style, { name, color, data, share = false }) {
   };
 }
 
+/** Round the top of each stacked bar. */
+function roundBarTops(series) {
+  const totals = (series[0]?.data || []).map((_, i) => series.reduce((sum, s) => sum + s.data[i], 0));
+  const visible = Math.max(0, ...totals) / 100;
+  totals.forEach((_, i) => {
+    const top = series.findLast((s) => s.data[i] > visible);
+    if (top) top.data[i] = { value: top.data[i], itemStyle: { borderRadius: [4, 4, 0, 0] } };
+  });
+}
+
 function chartPointer(style, color) {
   return style === "bars"
     ? { type: "shadow", shadowStyle: { color, opacity: 0.12 } }
@@ -489,13 +507,33 @@ function roleLabel(role) {
   return r.charAt(0).toUpperCase() + r.slice(1);
 }
 
-const MODEL_FAMILY_PALETTES = {
-  claude: ["#d97706", "#ea580c", "#f59e0b", "#b45309", "#fb923c"],
-  gemini: ["#2563eb", "#3b82f6", "#4f46e5", "#0284c7", "#60a5fa"],
-  openai: ["#059669", "#10b981", "#16a34a", "#34d399"],
-  deepseek: ["#0891b2", "#06b6d4", "#0d9488", "#22d3ee"],
-  open: ["#7c3aed", "#9333ea", "#db2777", "#a855f7", "#c026d3"],
-  other: ["#64748b"],
+// Each family drifts between neighboring hues: Claude is gold, coral and rose,
+// Gemini is sky, blue and violet. Versions that follow each other are far apart.
+const MODEL_COLORS = {
+  dark: {
+    claude: ["#f4795b", "#ffb84d", "#ffb3a0", "#b4639a", "#e0527a", "#e08a2e", "#b8433d"],
+    gemini: ["#4a63d9", "#5b8cff", "#a7b8ff", "#45c4f0", "#8b7bff"],
+    openai: ["#2bb3a3", "#a5d65a", "#3ecf8e", "#7fe0c0", "#1f8a63"],
+    deepseek: ["#2aa7b8", "#7fdbe0", "#1c7480"],
+    open: ["#b07cff", "#e07ad0", "#7f5bd6", "#d9a8f5", "#a8559c"],
+    other: ["#4a4f58", "#8a919d", "#b5bbc5"],
+  },
+  light: {
+    claude: ["#ec6a49", "#f2a01f", "#f59a86", "#a8558d", "#d6406b", "#c9741a", "#a63a34"],
+    gemini: ["#3f55cf", "#4478f5", "#8c9ff5", "#1fa9db", "#7563f0"],
+    openai: ["#1f9c8e", "#86bd35", "#27b575", "#5cc7a4", "#17734f"],
+    deepseek: ["#1b8fa0", "#58c0c8", "#155f6a"],
+    open: ["#9a5ff0", "#cf5cbd", "#6a45c2", "#bd85e0", "#8f4085"],
+    other: ["#c3c8d0", "#7d8592", "#a0a7b3"],
+  },
+};
+
+// Where each line starts in its family, so that lines people use together get
+// different colors. The first word found in the name counts.
+const MODEL_LINE_START = {
+  claude: { opus: 3, fable: 4, sonnet: 0, haiku: 2 },
+  gemini: { neon: 0, hydrogen: 2, helium: 3, pro: 1, flash: 0 },
+  openai: { mini: 1, luna: 2, gpt: 0 },
 };
 
 const FAMILY_LABELS = {
@@ -520,32 +558,44 @@ function modelFamily(name) {
 
 function modelHash(name) {
   let hash = 2166136261;
-  const text = String(name || "");
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
+  for (const char of name) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
   return hash >>> 0;
 }
 
+/** The model without its provider and effort level. */
+function baseModel(name) {
+  return String(name || "Other")
+    .replace(/^.*\//, "")
+    .replace(/(-(tiered|minimal|low|medium|high|xhigh|thinking|preview|n|h))+$/i, "");
+}
+
+/** Models of one family side by side, in the order they came. */
+function groupModels(names) {
+  const families = [...new Set(names.map(modelFamily))];
+  return families.flatMap((family) => names.filter((name) => modelFamily(name) === family));
+}
+
 function familyPalette(family) {
-  return MODEL_FAMILY_PALETTES[family] || MODEL_FAMILY_PALETTES.other;
+  const colors = MODEL_COLORS[document.documentElement.dataset.theme === "dark" ? "dark" : "light"];
+  return colors[family] || colors.other;
 }
 
-function fallbackModelColor(name) {
-  const family = modelFamily(name);
-  const palette = familyPalette(family);
-  const key = String(name || "Other");
-  return palette[modelHash(key) % palette.length];
-}
-
+// The color depends only on the name, so a new model never repaints the others.
+// Each next version takes the next color of its family.
 function modelColor(name) {
-  return fallbackModelColor(name);
+  const key = baseModel(name).toLowerCase();
+  const family = modelFamily(key);
+  const palette = familyPalette(family);
+  if (key === "other") return palette[0];
+  const [, major = 0, minor = 0] = key.match(/(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/) || [];
+  const starts = MODEL_LINE_START[family] || {};
+  const known = Object.keys(starts).find((word) => key.includes(word));
+  const start = known ? starts[known] : modelHash(key.replace(/[^a-z]+/g, " ").trim());
+  return palette[(start + 4 * Number(major) + Number(minor)) % palette.length];
 }
 
 function familyColor(family) {
-  const palette = familyPalette(family);
-  return palette[0] || MODEL_FAMILY_PALETTES.other[0];
+  return familyPalette(family)[0];
 }
 
 function familyLabel(family) {
@@ -561,8 +611,6 @@ const HARNESS_NAMES = {
   "gemini-cli": "Gemini CLI",
 };
 
-// How long a replay of a run takes on screen.
-const RACE_SECONDS = 9;
 
 function palinexApp() {
   const charts = {
@@ -593,9 +641,9 @@ function palinexApp() {
   let arenaPollTimer = null;
   let abPollTimer = null;
   let backgroundScanTimer = null;
+  let isClosed = false;
   let handoffCopiedTimer = null;
   let toastTimer = null;
-  let raceTimer = null;
   let trendCompareReq = 0;
   let hashHandler = null;
   let nowTimer = null;
@@ -605,12 +653,14 @@ function palinexApp() {
   let initialDateRange = { kind: "all", from: "", to: "" };
   let initialCompareMode = "previous";
   let initialNextCards = true;
+  let initialGuide = true;
   let initialLocalExec = false;
   try {
     const savedTheme = localStorage.getItem("palinex-theme");
     if (savedTheme === "light" || savedTheme === "dark") initialTheme = savedTheme;
     initialCollapsed = localStorage.getItem("palinex-sidebar") === "collapsed";
     initialNextCards = localStorage.getItem("palinex-next-cards") !== "hidden";
+    initialGuide = localStorage.getItem("palinex-guide") !== "hidden";
     initialLocalExec = localStorage.getItem("palinex-allow-local-exec") === "yes";
     const savedRange = JSON.parse(localStorage.getItem("palinex-date-range") || "null");
     // Only periods that have a button; older versions offered more.
@@ -644,6 +694,8 @@ function palinexApp() {
     projectAbandonedLoading: false,
     projectAbandonedError: "",
     projectSessions: [],
+    projectSessionsFor: null,
+    projectAbandonedFor: null,
     projectSessionsLoading: false,
     projectSessionsError: "",
     projectHandoff: null,
@@ -672,9 +724,9 @@ function palinexApp() {
     homeDetailSessionsError: "",
     nowTick: Date.now(),
     nextCardsOn: initialNextCards,
+    guideOn: initialGuide,
     // Long lists that the user opened, by name.
     openLists: {},
-    homeRace: null,
     harnesses: [],
     harnessesLoading: false,
     harnessesLoaded: false,
@@ -720,7 +772,6 @@ function palinexApp() {
     modelSort: "cost",
     modelFamilyFilter: "all",
     modelsExpanded: false,
-    modelColorMap: {},
 
     projects: [],
     projectsLoaded: false,
@@ -770,6 +821,11 @@ function palinexApp() {
     sessionRavenEvidenceOpen: false,
     sessionRavenShowAllEvidence: false,
 
+    desktopApp: null,
+    desktopBusy: false,
+    priceSettings: null,
+    priceBusy: false,
+    priceError: "",
     fireworksSettings: null,
     fireworksApiKey: "",
     fireworksModel: "",
@@ -976,9 +1032,6 @@ function palinexApp() {
       python: { title: "Quick Python tests", note: "5 small tasks, done in a minute or two", tasks: 5 },
       hard: { title: "Hard Python tests", note: "6 demanding tasks that separate models. Takes minutes", tasks: 6 },
     },
-    racePlaying: false,
-    raceClock: 0,
-    raceAutoPlayed: false,
     execConfirmThen: "startTest",
     runShowAllSets: false,
     runPreparing: false,
@@ -1144,6 +1197,8 @@ function palinexApp() {
     envCompileContextMode: "blind_repo_tree",
 
     scanning: false,
+    newDataAvailable: false,
+    reportsUpdating: 0,
     scanNotice: "",
     scanNoticeIsError: false,
 
@@ -1159,12 +1214,14 @@ function palinexApp() {
       nowTimer = setInterval(() => {
         this.nowTick = Date.now();
       }, 30000);
-      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings()]);
+      this.watchChanges();
+      await Promise.all([this.loadStatus(), this.loadProjects(), this.loadSemanticStatus(), this.loadOpenRouterSettings(), this.loadFireworksSettings(), this.loadPriceSettings(), this.loadDesktopApp()]);
       await this.applyRoute();
       await this.loadDoctorCount();
     },
 
     destroy() {
+      isClosed = true;
       if (hashHandler) window.removeEventListener("hashchange", hashHandler);
       if (nowTimer) clearInterval(nowTimer);
       if (charts.observer) charts.observer.disconnect();
@@ -1179,10 +1236,6 @@ function palinexApp() {
       if (backgroundScanTimer) clearInterval(backgroundScanTimer);
       if (handoffCopiedTimer) clearTimeout(handoffCopiedTimer);
       if (toastTimer) clearTimeout(toastTimer);
-    },
-
-    isDemoMode() {
-      return Boolean(this.status?.demo_mode) || /(?:^|[\\/])palinex-demo\.db$/i.test(String(this.status?.db_path || ""));
     },
 
     setToast(message, isError = false) {
@@ -1233,40 +1286,6 @@ function palinexApp() {
           .replace(/\[\/match\]/g, "</mark>");
       }
       return html.replace(/\[([^\[\]]+)\]/g, '<mark class="search-match">$1</mark>');
-    },
-
-    isPersonalizedBenchmark(benchmark) {
-      if (!benchmark) return false;
-      return /personalized/i.test(String(benchmark.name || "")) || /personalized/i.test(String(benchmark.description || ""));
-    },
-
-    findPersonalizedBenchmark() {
-      const rows = this.benchmarks || [];
-      return (
-        rows.find((b) => /personalized daily driver suite/i.test(String(b.name || ""))) ||
-        rows.find((b) => this.isPersonalizedBenchmark(b)) ||
-        null
-      );
-    },
-
-    benchmarkIsDemoSeeded() {
-      const id = Number(this.leaderboardBenchmarkId);
-      const benchmark = (this.benchmarks || []).find((b) => Number(b.id) === id);
-      if (!benchmark) return false;
-      const split = splitBenchmarkDescription(benchmark.description);
-      return Boolean(split.manifest && split.manifest.demo_seeded);
-    },
-
-    isEscalationDemo() {
-      const sim = this.leaderboard?.escalation_simulation;
-      return Boolean(
-        this.isDemoMode() ||
-          sim?.demo_mode ||
-          sim?.seeded ||
-          sim?.seeded_demo ||
-          this.leaderboard?.demo_mode ||
-          this.benchmarkIsDemoSeeded()
-      );
     },
 
     fireworksModelReady() {
@@ -1325,6 +1344,7 @@ function palinexApp() {
       this.$nextTick(() => {
         this.renderCharts();
         this.renderEvolutionChart();
+        if (this.trendsShown) this.loadTrends();
       });
     },
 
@@ -1379,38 +1399,60 @@ function palinexApp() {
       return !(this.status.sources || []).some((s) => Number(s.sessions) > 0);
     },
 
-    // Home shows your largest comparison of coding agents, or else of plain
-    // models. The demo and a new installation show the recorded one.
-    async loadHomeRace() {
-      try {
-        if (!this.isDemoMode()) {
-          await Promise.all([this.loadArenaRuns(), this.loadBenchmarks()]);
-          const best = this.arenaFinishedRuns()
-            .filter((r) => (r.models || []).length > 1 && !["failed", "cancelled"].includes(r.status))
-            .map((r) => ({ ...r, agents: r.models.filter((m) => this.harnessOf(m)).length > 1 }))
-            .sort((a, b) => Number(b.agents) - Number(a.agents) || b.completed_requests - a.completed_requests || b.id - a.id)[0];
-          if (best && best.id !== this.homeRace?.run?.id) {
-            this.homeRace = await fetchJson("/api/arena/runs/" + encodeURIComponent(best.id));
-          }
-        }
-      } catch {}
-      if (!this.homeRace) {
-        await this.loadExampleRun();
-        this.homeRace = this.exampleRun;
-      }
-      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-      if (this.view === "home" && this.homeRace && !calm && !this.raceAutoPlayed) {
-        this.raceAutoPlayed = true;
-        this.playRace();
-      }
+    firstScanRunning() {
+      return this.runBlockedByScan() && Boolean(this.status?.background_scan?.first_scan);
     },
 
-    homeRaceLabel() {
-      const race = this.homeRace;
-      if (!race) return "";
-      if (race.example) return "Find the best model · recorded example, December 21, 2026";
-      const name = (this.benchmarks || []).find((b) => b.id === race.run.benchmark_id)?.name;
-      return "Find the best model · your largest test" + (name ? ", " + this.headingText(name) : "");
+    // Numbers from half of a first scan look final, so Home waits for the end.
+    showFirstRun() {
+      return this.firstScanRunning() || this.isFirstRun();
+    },
+
+    scanError() {
+      return this.runBlockedByScan() ? "" : this.status?.background_scan?.last_error || "";
+    },
+
+    firstRunTitle() {
+      if (this.runBlockedByScan()) return "Reading your agent history…";
+      if (this.scanError()) return "Palinex could not read your agent history";
+      return (this.status?.sources || []).some((s) => s.detected) ? "No sessions read yet" : "No agent history found yet";
+    },
+
+    firstRunText() {
+      if (this.runBlockedByScan()) {
+        const read = (this.status?.sources || []).reduce((sum, s) => sum + Number(s.sessions || 0), 0);
+        return pluralize(read, "session") + " read so far. A long history can take several minutes. Your usage appears here when the scan is done.";
+      }
+      if (this.scanError()) return this.scanError();
+      return "Palinex reads the logs that coding agents already keep on this computer. If you just installed an agent, use it once, then scan again.";
+    },
+
+    firstRunState(src) {
+      if (!src.enabled) return "off";
+      if (!src.detected) return "not found";
+      if (src.last_scanned_at) return pluralize(src.sessions, "session");
+      if (!this.runBlockedByScan()) return "found";
+      return Number(src.sessions) > 0 ? "reading, " + pluralize(src.sessions, "session") : "waiting";
+    },
+
+    setGuide(on) {
+      this.guideOn = Boolean(on);
+      try {
+        localStorage.setItem("palinex-guide", on ? "shown" : "hidden");
+      } catch {}
+      if (!on) this.setToast("Guide hidden. You can show it again in Settings.");
+    },
+
+    // Only for agents that are on this computer.
+    agentCommands() {
+      const found = new Set((this.status?.sources || []).filter((s) => s.detected && s.enabled).map((s) => s.name));
+      return (this.status?.agent_commands || []).filter((item) => found.has(item.source));
+    },
+
+    async copyAgentCommand(item) {
+      const ok = await this.copyText(item.command);
+      if (ok) this.setToast(`Copied. Run it in your project folder, then restart ${item.agent}.`);
+      else this.setToast("Could not copy. Select the command and copy it.", true);
     },
 
     setNextCards(on) {
@@ -1418,8 +1460,7 @@ function palinexApp() {
       try {
         localStorage.setItem("palinex-next-cards", on ? "shown" : "hidden");
       } catch {}
-      if (on) this.loadHomeRace();
-      else this.setToast("Hidden. You can show it again in Settings.");
+      if (!on) this.setToast("Hidden. You can show it again in Settings.");
     },
 
     // Some agents record their own notifications as the last request.
@@ -1618,13 +1659,14 @@ function palinexApp() {
     },
 
     // For the menu and Home. It does not touch what the Doctor page shows.
+    // A new report takes much memory. So only the Doctor page makes one, and
+    // Home when there is none yet.
     async loadDoctorCount() {
       if (this.view === "doctor" || !this.projects.length) return;
       try {
-        const [recs, report] = await Promise.all([
-          fetchJson("/api/remediation?limit=100"),
-          fetchJson("/api/diagnostics"),
-        ]);
+        const last = async (url) =>
+          (await fetchJson(url + (url.includes("?") ? "&" : "?") + "last=1")) ?? (this.view === "home" ? fetchJson(url) : null);
+        const [recs, report] = await Promise.all([last("/api/remediation?limit=100"), last("/api/diagnostics")]);
         this.setDoctorCount(this.doctorItems(recs?.recommendations || [], report?.diagnostics || []));
       } catch {
         this.doctorCount = 0;
@@ -1653,6 +1695,54 @@ function palinexApp() {
     applyFireworksSettings(data) {
       this.fireworksSettings = data || {};
       this.fireworksModel = data?.configured ? data.model || "" : "";
+    },
+
+    async loadDesktopApp() {
+      try {
+        this.desktopApp = await fetchJson("/api/app");
+      } catch {
+        this.desktopApp = null;
+      }
+    },
+
+    async saveStartAtSignIn(on) {
+      this.desktopBusy = true;
+      try {
+        this.desktopApp = await fetchJson("/api/app", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start_at_sign_in: on }),
+        });
+      } catch (err) {
+        this.setToast("Windows did not save the change: " + err.message, true);
+      } finally {
+        this.desktopBusy = false;
+      }
+    },
+
+    async loadPriceSettings() {
+      try {
+        this.priceSettings = await fetchJson("/api/settings/prices");
+      } catch {
+        this.priceSettings = null;
+      }
+    },
+
+    async savePriceSettings(change) {
+      this.priceBusy = true;
+      this.priceError = "";
+      try {
+        this.priceSettings = await fetchJson("/api/settings/prices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(change),
+        });
+        if (change.update) this.loadOverview();
+      } catch (err) {
+        this.priceError = err.message;
+      } finally {
+        this.priceBusy = false;
+      }
     },
 
     async loadFireworksSettings() {
@@ -1945,7 +2035,6 @@ function palinexApp() {
         this.execConfirmOpen = true;
         return;
       }
-      this.stopRace();
       this.modelPickerOpen = false;
       this.runPreparing = true;
       try {
@@ -1971,21 +2060,20 @@ function palinexApp() {
       this.$nextTick(() => document.getElementById("run-result")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     },
 
-    // ---- The race: watch a run live, or replay a finished one ----
+    // ---- Watch a run live ----
 
     raceVisible() {
-      return this.racePlaying || (this.arenaIsRunning() && this.shownRun() === this.arenaDetail);
+      return this.arenaIsRunning() && this.shownRun() === this.arenaDetail;
     },
 
-    // One lane per model, one square per answer. In a replay, each model works
-    // through its own answers one after another, at the speed that was recorded.
+    // One lane per model, one square per answer.
     raceLanes(detail = this.shownRun()) {
       if (!detail) return [];
       const tasks = detail.tasks || [];
       const attempts = Math.max(1, Number(detail.run?.attempts_per_task) || 1);
       // Requests start in a fixed order, so the first open ones are running.
       const active = new Set();
-      if (!this.racePlaying && ["queued", "running"].includes(detail.run?.status)) {
+      if (["queued", "running"].includes(detail.run?.status)) {
         const done = new Set((detail.results || []).map((r) => [r.task_id, r.model, r.attempt].join()));
         for (const task of tasks) {
           for (const model of detail.run?.models || []) {
@@ -1996,26 +2084,18 @@ function palinexApp() {
           }
         }
       }
-      const lanes = (detail.run?.models || []).map((model) => {
+      return (detail.run?.models || []).map((model) => {
         const rows = (detail.results || []).filter((r) => r.model === model);
-        const lane = { model, cells: [], passed: 0, done: 0, cost: 0, seconds: 0, finished: false, place: 0 };
-        let clock = 0;
+        const lane = { model, cells: [], passed: 0, done: 0, cost: 0, finished: false };
         for (const task of tasks) {
           for (let attempt = 1; attempt <= attempts; attempt++) {
             const row = rows.find((r) => r.task_id === task.id && r.attempt === attempt);
             let state = "pending";
             if (row) {
-              const begin = clock;
-              clock += Number(row.latency_ms || 0) / 1000;
-              if (!this.racePlaying || this.raceClock >= clock) {
-                state = row.status === "passed" ? "passed" : "failed";
-                lane.done += 1;
-                lane.passed += state === "passed" ? 1 : 0;
-                lane.cost += Number(row.cost_usd || 0);
-                lane.seconds = clock;
-              } else if (this.raceClock >= begin) {
-                state = "running";
-              }
+              state = row.status === "passed" ? "passed" : "failed";
+              lane.done += 1;
+              lane.passed += state === "passed" ? 1 : 0;
+              lane.cost += Number(row.cost_usd || 0);
             } else if (active.has([task.id, model, attempt].join())) {
               state = "running";
             }
@@ -2025,65 +2105,6 @@ function palinexApp() {
         lane.finished = lane.done === lane.cells.length;
         return lane;
       });
-      const order = lanes.filter((l) => l.finished).sort((a, b) => a.seconds - b.seconds);
-      order.forEach((lane, i) => (lane.place = i + 1));
-      return lanes;
-    },
-
-    raceLength(detail = this.shownRun()) {
-      const totals = (detail?.run?.models || []).map((model) =>
-        (detail.results || []).filter((r) => r.model === model).reduce((sum, r) => sum + Number(r.latency_ms || 0) / 1000, 0)
-      );
-      return Math.max(0, ...totals);
-    },
-
-    raceCaption() {
-      if (!this.racePlaying) return "Live. A square is one answer, checked as soon as it arrives.";
-      const speed = Math.max(1, Math.round(this.raceLength() / RACE_SECONDS));
-      return "Replay at " + speed + "× speed. A square is one answer.";
-    },
-
-    raceClockLabel() {
-      const s = Math.floor(this.raceClock);
-      return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
-    },
-
-    playRace() {
-      const length = this.raceLength();
-      if (!length || this.arenaIsRunning()) return;
-      this.stopRace();
-      this.raceClock = 0;
-      this.racePlaying = true;
-      const started = Date.now();
-      raceTimer = setInterval(() => {
-        this.raceClock = ((Date.now() - started) / 1000 / RACE_SECONDS) * length;
-        if (this.raceClock >= length) {
-          this.raceClock = length;
-          this.stopRace(700);
-        }
-      }, 50);
-      this.showRunResult();
-    },
-
-    stopRace(wait = 0) {
-      if (raceTimer) clearInterval(raceTimer);
-      raceTimer = null;
-      if (!wait) {
-        this.racePlaying = false;
-        return;
-      }
-      // Leave the last square on screen for a moment.
-      setTimeout(() => {
-        if (!raceTimer) this.racePlaying = false;
-      }, wait);
-    },
-
-    // The example plays once by itself, unless the system asks for less motion.
-    autoPlayRace(asked) {
-      const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-      if (!asked && (this.raceAutoPlayed || calm || !this.shownRun()?.example)) return;
-      this.raceAutoPlayed = true;
-      this.playRace();
     },
 
     // Cost against quality. Neutral dots, and one color for the winner.
@@ -2200,7 +2221,6 @@ function palinexApp() {
     },
 
     shownRun() {
-      if (this.view === "home") return this.homeRace;
       if (this.arenaDetail) return this.arenaDetail;
       return this.experimentsTab === "runs" && this.runPageReady ? this.exampleRun : null;
     },
@@ -2223,7 +2243,7 @@ function palinexApp() {
 
     // One plain sentence about who won. It claims only what the rows show.
     runVerdict(detail = this.shownRun()) {
-      const none = { headline: "", detail: "", note: "", pick: "", lead: "" };
+      const none = { headline: "", detail: "", note: "", pick: "" };
       if (!detail || ["queued", "running"].includes(detail.run?.status)) return none;
       const all = this.arenaModelSummary(detail).filter((m) => m.runs > 0);
       // A model that never answered is not a bad model. Say why, and compare the others.
@@ -2289,7 +2309,7 @@ function palinexApp() {
       if (saver && saver !== pick && pick.cost / saver.cost >= 1.5) {
         details.push(name(pick) + " cost " + times(pick.cost, saver.cost) + " times as much as " + name(saver) + ", which passed " + score(saver) + ".");
       }
-      return { headline, detail: details.join(" "), note, pick: pick.model, lead: details[0] || "" };
+      return { headline, detail: details.join(" "), note, pick: pick.model };
     },
 
     fmtSmallUsd(value) {
@@ -2320,7 +2340,7 @@ function palinexApp() {
     syncBackgroundScanPolling() {
       if (this.backgroundScanning()) {
         if (!backgroundScanTimer) {
-          backgroundScanTimer = setInterval(() => this.pollBackgroundScan(), 3000);
+          backgroundScanTimer = setInterval(() => this.pollBackgroundScan(), this.firstScanRunning() ? 1000 : 3000);
         }
       } else if (backgroundScanTimer) {
         clearInterval(backgroundScanTimer);
@@ -2332,17 +2352,56 @@ function palinexApp() {
       try {
         const next = await fetchJson("/api/status");
         const wasScanning = this.backgroundScanning();
+        const wasFirst = this.firstScanRunning();
         this.status = next;
-        if (wasScanning && !this.backgroundScanning()) {
-          clearUiApiCache();
-          await this.loadProjects();
-          await this.refreshCurrentViewData();
-          this.setToast("Background indexing finished. Data refreshed.");
+        // `rescan` reports the end of a scan that this page started.
+        if (wasScanning && !this.backgroundScanning() && !this.scanning) {
+          if (this.scanError()) this.setToast("Scan failed: " + this.scanError(), true);
+          // Home was empty during a first scan, so nothing can jump.
+          else if (wasFirst || !this.projects.length) {
+            await this.showNewData();
+            await this.loadDoctorCount();
+          }
         }
         this.syncBackgroundScanPolling();
       } catch {
         // Keep polling silently; transient status errors should not interrupt work.
       }
+    },
+
+    // Each answer comes when an agent wrote something, or after 25 seconds.
+    async watchChanges() {
+      let known = null;
+      while (!isClosed) {
+        if (document.hidden) {
+          await new Promise((resolve) => document.addEventListener("visibilitychange", resolve, { once: true }));
+          continue;
+        }
+        try {
+          const next = await fetchJson("/api/changes" + (known === null ? "" : "?after=" + known));
+          if (known !== null && next.changed) await this.onNewData(next.sessions);
+          known = next.number;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+        }
+      }
+    },
+
+    // The open session gets its new messages. Anything else waits for a
+    // click, so that the screen does not change while the user reads it.
+    // `sessions` is null when any session can have changed.
+    async onNewData(sessions) {
+      clearUiApiCache();
+      const open = this.selectedSessionId;
+      if (open && (!sessions || sessions.includes(open))) await this.updateOpenSession();
+      if (!sessions || sessions.some((id) => id !== open)) this.newDataAvailable = true;
+    },
+
+    async showNewData() {
+      this.newDataAvailable = false;
+      clearUiApiCache();
+      await Promise.all([this.loadStatus(), this.loadProjects()]);
+      await this.refreshCurrentViewData();
     },
 
     async refreshCurrentViewData() {
@@ -2534,7 +2593,6 @@ function palinexApp() {
         if (this.homeDetailKey && this.homeDetailNeedsSessions(this.homeDetailKey)) {
           this.loadHomeDetailSessions();
         }
-        this.registerModelNames((data.top_models || []).map((m) => m.model));
         await this.$nextTick(() => {
           this.setupChartObserver();
           this.renderCharts();
@@ -2729,6 +2787,7 @@ function palinexApp() {
       if (this.sessionFilter.to) params.set("to", this.sessionFilter.to);
       if (this.sessionText.trim()) params.set("q", this.sessionText.trim());
       if (this.sessionSort) params.set("sort", this.sessionSort);
+      if (this.isSessionListNested()) params.set("nest", "1");
       try {
         const res = await fetch("/api/sessions?" + params.toString());
         if (!res.ok) {
@@ -2743,7 +2802,6 @@ function palinexApp() {
         if (token !== sessionsReq) return;
         const rows = Array.isArray(data) ? data.slice(0, this.sessionLimit) : [];
         this.sessions = rows;
-        this.registerModelNames(rows.map((s) => s.primary_model).filter(Boolean));
         const hasMoreHeader = res.headers.get("x-palinex-has-more");
         this.hasMore = hasMoreHeader !== null ? hasMoreHeader === "true" : rows.length === this.sessionLimit;
         if (resetScroll) {
@@ -2763,8 +2821,9 @@ function palinexApp() {
     },
 
     async loadSessionDetail(id) {
-      const token = ++detailReq;
       this.selectedSessionId = id;
+      if (this.selectedSession?.session?.id === id && !this.sessionDetailError) return this.updateOpenSession();
+      const token = ++detailReq;
       this.sessionDetailLoading = true;
       this.sessionDetailError = "";
       this.selectedSession = null;
@@ -2794,12 +2853,34 @@ function palinexApp() {
     applySessionDetail(data) {
       this.selectedSession = data;
       if (data.session?.primary_model) {
-        this.registerModelNames([data.session.primary_model]);
       }
       const events = Array.isArray(data.events) ? data.events : [];
       this.sessionEventTotal = Number(data.event_total ?? events.length);
       this.sessionEventOffset = Number(data.event_offset ?? 0);
       this.sessionEventsHasMore = Boolean(data.has_more_events);
+      this.expandedEvents = {};
+      this.resetSessionBlocks();
+    },
+
+    // Add new messages at the end, and keep what the user opened.
+    async updateOpenSession() {
+      const shown = this.selectedSession;
+      if (!shown || this.sessionDetailLoading) return;
+      const token = detailReq;
+      const count = (shown.events || []).length;
+      const limit = Math.min(1000, Math.max(this.sessionEventLimit, count + (this.sessionEventsHasMore ? 0 : this.sessionEventLimit)));
+      const url = `/api/sessions/${encodeURIComponent(shown.session.id)}?limit=${limit}&offset=${this.sessionEventOffset}`;
+      const data = await fetchJson(url).catch(() => null);
+      if (!data || token !== detailReq) return;
+      const stream = this.$refs.eventStream;
+      const atEnd = stream && stream.scrollHeight - stream.scrollTop - stream.clientHeight < 80;
+      this.selectedSession = data;
+      this.sessionEventTotal = Number(data.event_total ?? 0);
+      this.sessionEventsHasMore = Boolean(data.has_more_events);
+      this.updateSessionBlocks();
+      await this.$nextTick(() => {
+        if (atEnd) stream.scrollTop = stream.scrollHeight;
+      });
     },
 
     async loadSessionEventPage(offset, scrollMode = "top") {
@@ -2814,7 +2895,6 @@ function palinexApp() {
         const data = await fetchJson(url);
         if (token !== detailReq) return;
         this.applySessionDetail(data);
-        this.expandedEvents = {};
         await this.$nextTick(() => {
           const stream = this.$refs.eventStream;
           if (stream) stream.scrollTop = scrollMode === "bottom" ? stream.scrollHeight : 0;
@@ -2835,7 +2915,7 @@ function palinexApp() {
 
     nextTranscriptPage() {
       if (!this.sessionEventsHasMore) return;
-      const offset = this.sessionEventOffset + this.sessionEventLimit;
+      const offset = this.sessionEventOffset + (this.selectedSession?.events || []).length;
       this.loadSessionEventPage(offset, "top");
     },
 
@@ -3533,7 +3613,6 @@ function palinexApp() {
       this.view = view;
       this.activityTab = activityTab;
       this.experimentsTab = experimentsTab;
-      this.stopRace();
       this.settingsTab = settingsTab;
       this.insightsSection = insightsSection;
       this.projectTab = projectTab;
@@ -3706,13 +3785,12 @@ function palinexApp() {
             tasks.push(this.loadAbRun(Number(abRunParam), true));
           }
           await Promise.all(tasks);
-          // Your own latest result. The demo shows the recorded one, which is real.
-          if (!this.arenaDetail && !this.isDemoMode()) {
+          // Your own latest result.
+          if (!this.arenaDetail) {
             const latest = this.latestRunToShow();
             if (latest) await this.loadArenaRun(latest.id);
           }
           this.runPageReady = true;
-          this.autoPlayRace(params.get("play") === "1");
         } else if (experimentsTab === "leaderboard") {
           const benchParam = params.get("benchmark");
           this.leaderboardBenchmarkId = benchParam && /^\d+$/.test(benchParam) ? benchParam : "";
@@ -3723,11 +3801,11 @@ function palinexApp() {
           const modeParam = params.get("mode");
           this.leaderboardMode = modeParam === "exploratory" ? "exploratory" : "matched";
           await this.loadBenchmarks();
-          // Models are ranked on shared tasks, so open one task set: the demo's
-          // largest example, or the one you compared models on last.
+          // Models are ranked on shared tasks, so open one task set: the
+          // one you compared models on last.
           if (!this.leaderboardBenchmarkId && benchParam !== "all") {
-            if (!this.isDemoMode()) await this.loadArenaRuns();
-            const id = this.isDemoMode() ? this.findPersonalizedBenchmark()?.id : this.latestRunToShow()?.benchmark_id;
+            await this.loadArenaRuns();
+            const id = this.latestRunToShow()?.benchmark_id;
             if (id) this.leaderboardBenchmarkId = String(id);
           }
           await this.loadLeaderboard();
@@ -3835,7 +3913,8 @@ function palinexApp() {
       if (!projectId) return;
       this.projectAbandonedLoading = true;
       this.projectAbandonedError = "";
-      this.projectAbandoned = [];
+      if (this.projectAbandonedFor !== projectId) this.projectAbandoned = [];
+      this.projectAbandonedFor = projectId;
       try {
         const rows = await fetchJson("/api/abandoned-work?project_id=" + encodeURIComponent(projectId));
         if (Number(this.selectedProjectId) !== projectId) return;
@@ -3854,12 +3933,12 @@ function palinexApp() {
       if (!projectId) return;
       this.projectSessionsLoading = true;
       this.projectSessionsError = "";
-      this.projectSessions = [];
+      if (this.projectSessionsFor !== projectId) this.projectSessions = [];
+      this.projectSessionsFor = projectId;
       try {
         const rows = await fetchJson("/api/sessions?project_id=" + encodeURIComponent(projectId) + "&limit=50");
         if (Number(this.selectedProjectId) !== projectId) return;
         this.projectSessions = Array.isArray(rows) ? rows : [];
-        this.registerModelNames(this.projectSessions.map((s) => s.primary_model).filter(Boolean));
       } catch (err) {
         if (Number(this.selectedProjectId) !== projectId) return;
         this.projectSessions = [];
@@ -4405,7 +4484,6 @@ function palinexApp() {
 
     async loadHomeData() {
       if (!this.projectsLoaded && !this.projectsLoading) await this.loadProjects();
-      if (this.nextCardsOn) this.loadHomeRace();
     },
 
     async loadResumeCard() {
@@ -4419,7 +4497,7 @@ function palinexApp() {
       try {
         const params = new URLSearchParams({ limit: "100" });
         if (projectId) params.set("project_id", String(projectId));
-        const data = await fetchJson("/api/remediation?" + params.toString());
+        const data = await this.cachedApiJson("/api/remediation", params, () => this.loadDoctor());
         const rows = Array.isArray(data?.recommendations) ? data.recommendations : [];
         this.homeRemediation = rows.filter((r) => r && r.state !== "dismissed");
       } catch {
@@ -4518,9 +4596,8 @@ function palinexApp() {
       this.diagnosticsProjectId = pid;
       const params = new URLSearchParams();
       if (pid) params.set("project_id", pid);
-      const q = params.toString();
       try {
-        this.diagnosticsReport = await fetchJson("/api/diagnostics" + (q ? "?" + q : ""));
+        this.diagnosticsReport = await this.cachedApiJson("/api/diagnostics", params, () => this.loadDoctor());
       } catch (err) {
         this.diagnosticsReport = null;
         this.diagnosticsError = "Could not load diagnostics: " + err.message;
@@ -4805,12 +4882,13 @@ function palinexApp() {
     },
 
     selectAdjacentSession(delta) {
-      if (!this.sessions.length) return;
-      const current = this.sessions.findIndex((s) => s.id === this.selectedSessionId);
+      const rows = this.sessionRows().map((row) => row.s);
+      if (!rows.length) return;
+      const current = rows.findIndex((s) => s.id === this.selectedSessionId);
       let next;
-      if (current === -1) next = delta > 0 ? 0 : this.sessions.length - 1;
-      else next = Math.min(this.sessions.length - 1, Math.max(0, current + delta));
-      if (next !== current) this.selectSession(this.sessions[next].id);
+      if (current === -1) next = delta > 0 ? 0 : rows.length - 1;
+      else next = Math.min(rows.length - 1, Math.max(0, current + delta));
+      if (next !== current) this.selectSession(rows[next].id);
     },
 
     backToSessionList() {
@@ -5023,36 +5101,16 @@ function palinexApp() {
         }));
     },
 
-    registerModelNames(names) {
-      const all = new Set(Object.keys(this.modelColorMap));
-      for (const name of names || []) {
-        const value = String(name || "").trim();
-        if (value) all.add(value);
-      }
-      const byFamily = new Map();
-      for (const name of all) {
-        const family = modelFamily(name);
-        if (!byFamily.has(family)) byFamily.set(family, []);
-        byFamily.get(family).push(name);
-      }
-      const map = {};
-      for (const [family, list] of byFamily.entries()) {
-        list.sort((a, b) => a.localeCompare(b));
-        const palette = familyPalette(family);
-        list.forEach((name, idx) => {
-          map[name] = palette[idx % palette.length];
-        });
-      }
-      this.modelColorMap = map;
-    },
-
     modelColor(name) {
-      const key = String(name || "Other");
-      return this.modelColorMap[key] || fallbackModelColor(key);
+      void this.theme; // Alpine draws the dots again when the theme changes.
+      return modelColor(name);
     },
 
     modelFamily,
-    familyColor,
+    familyColor(family) {
+      void this.theme;
+      return familyColor(family);
+    },
     familyLabel,
 
     dailyUsageRows() {
@@ -5255,8 +5313,8 @@ function palinexApp() {
       // Agents are few, so all are shown. Models keep a cap so the legend
       // stays readable.
       if (byAgent) return sorted;
-      if (sorted.length <= 15) return sorted;
-      return [...sorted.slice(0, 15), "Other"];
+      if (sorted.length <= 8) return groupModels(sorted);
+      return [...groupModels(sorted.slice(0, 7)), "Other"];
     },
 
     chartLegend() {
@@ -5305,7 +5363,7 @@ function palinexApp() {
     },
 
     chartSeriesKey(row) {
-      return this.chartGrouping === "agent" ? row.source : row.model;
+      return this.chartGrouping === "agent" ? row.source : baseModel(row.model);
     },
 
     chartSeriesLabel(key) {
@@ -5486,6 +5544,7 @@ function palinexApp() {
         const data = buckets.map((bucket) => values.get(bucket + "|" + name) || 0);
         return chartSeries(this.chartStyle, { name, color, data });
       });
+      if (this.chartStyle === "bars") roundBarTops(series);
 
       const text = cssVar("--text");
       const muted = cssVar("--text-muted");
@@ -5889,13 +5948,33 @@ function palinexApp() {
       else this.navigate(q ? "#/work?q=" + encodeURIComponent(q) : "#/work");
     },
 
-    async rescan() {
-      if (this.scanning || this.isDemoMode()) return;
+    /** WSL systems that do not run, so a scan does not read them. */
+    stoppedWsl() {
+      return (this.status?.wsl || []).filter((d) => !d.running);
+    },
+
+    /** Whether the history has sessions from this WSL system. */
+    wslWasRead(distro) {
+      return (this.status?.sources || []).some((s) =>
+        String(s.root_path || "").split("\n").some((folder) => folder.replaceAll("\\", "/").includes(`/${distro.name}/`)));
+    },
+
+    wslState(distro) {
+      if (distro.running) return "Running. Each scan reads it.";
+      return this.wslWasRead(distro) ? "Stopped. Its earlier sessions stay in Palinex." : "Stopped. Not read yet.";
+    },
+
+    /** Scan again. `wsl` names a stopped WSL system to start and read. */
+    async rescan(wsl = "") {
+      if (this.runBlockedByScan()) return;
       this.scanning = true;
+      this.newDataAvailable = false;
       this.dismissToast();
       clearUiApiCache();
+      // Follow the progress while the request waits for the end of the scan.
+      const follow = setTimeout(() => this.loadStatus(), 300);
       try {
-        const s = await fetchJson("/api/scan", { method: "POST" });
+        const s = await fetchJson("/api/scan" + (wsl ? "?wsl=" + encodeURIComponent(wsl) : ""), { method: "POST" });
         let msg = `Scanned ${pluralize(s.files_scanned, "updated file")}, ${formatNumber(s.files_skipped)} unchanged; indexed ${pluralize(s.sessions_indexed, "session")}, ${pluralize(s.events_indexed, "event")}.`;
         const errors = Array.isArray(s.errors) ? s.errors : [];
         if (errors.length) {
@@ -5908,7 +5987,9 @@ function palinexApp() {
         await this.refreshCurrentViewData();
       } catch (err) {
         this.setToast("Scan failed: " + err.message, true);
+        await this.loadStatus();
       } finally {
+        clearTimeout(follow);
         this.scanning = false;
       }
     },
@@ -5953,7 +6034,7 @@ function palinexApp() {
       this.trendsLoading = true;
       this.trendsError = "";
       try {
-        const facts = await this.cachedApiJson("/api/trends/facts", new URLSearchParams());
+        const facts = await this.cachedApiJson("/api/trends/facts", null, () => this.loadTrends());
         if (this.view !== "activity" || this.activityTab !== "trends") return;
         PalinexTrends.show({ facts, range: this.dateRangeResolved(), root, slot });
         this.trendsShown = true;
@@ -5976,7 +6057,8 @@ function palinexApp() {
       try {
         this.harnessAttribution = await this.cachedApiJson(
           "/api/analytics/harness-attribution",
-          params
+          params,
+          () => this.loadHarnessAttribution()
         );
       } catch (err) {
         this.harnessAttribution = null;
@@ -6001,7 +6083,7 @@ function palinexApp() {
       params.set("breakdown", this.evolutionBreakdown);
       params.set("granularity", "auto");
       try {
-        const data = await this.cachedApiJson("/api/evolution", params);
+        const data = await this.cachedApiJson("/api/evolution", params, () => this.loadEvolution());
         if (token !== evolutionReq) return;
         this.evolution = data;
         this.hiddenEvolutionSeries = {};
@@ -6345,7 +6427,7 @@ function palinexApp() {
       if (this.insightProjectId) params.set("project_id", String(this.insightProjectId));
       if (this.insightSource) params.set("source", this.insightSource);
       try {
-        const data = await this.cachedApiJson("/api/insights", params);
+        const data = await this.cachedApiJson("/api/insights", params, () => this.loadInsights());
         if (token !== insightsReq) return;
         this.insights = Array.isArray(data) ? data : [];
         this.expandedInsights = {};
@@ -6669,7 +6751,7 @@ function palinexApp() {
       if (this.opportunityProjectId) params.set("project_id", String(this.opportunityProjectId));
       if (this.opportunitySource) params.set("source", this.opportunitySource);
       try {
-        const data = await this.cachedApiJson("/api/opportunities", params);
+        const data = await this.cachedApiJson("/api/opportunities", params, () => this.loadOpportunities());
         if (token !== opportunitiesReq) return;
         this.opportunities = data;
         const sections = data.sections || [];
@@ -8715,7 +8797,7 @@ function palinexApp() {
       this.workloadError = "";
       try {
         const params = this.workloadDateRangeParams();
-        this.workload = await this.cachedApiJson("/api/workload/fingerprint", params);
+        this.workload = await this.cachedApiJson("/api/workload/fingerprint", params, () => this.loadWorkloadFingerprint());
       } catch (err) {
         this.workload = null;
         this.workloadError = "Could not load workload fingerprint: " + err.message;
@@ -8729,7 +8811,7 @@ function palinexApp() {
       this.activityError = "";
       try {
         const params = this.workloadDateRangeParams();
-        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity", params);
+        this.activityMetrics = await this.cachedApiJson("/api/analytics/activity", params, () => this.loadActivityMetrics());
       } catch (err) {
         this.activityMetrics = null;
         this.activityError = "Could not load activity metrics: " + err.message;
@@ -9253,17 +9335,45 @@ function palinexApp() {
     // Cached GET for heavy analytics endpoints. Reuses the in-memory response
     // while (endpoint + query params + lastIndexedAt) is unchanged; cleared by
     // Rescan, Discover and write mutations via fetchJson/clearUiApiCache.
-    async cachedApiJson(endpoint, params) {
+    // The server can answer with an older report. `reload` runs when the new
+    // one is ready and the user is still at the same place.
+    async cachedApiJson(endpoint, params, reload) {
       const url = uiApiCacheUrl(endpoint, params);
+      if (readyReports.has(url)) {
+        const data = readyReports.get(url);
+        readyReports.delete(url);
+        return data;
+      }
       const key = url + "|" + (this.lastIndexedAt() || "");
       if (uiApiCache.has(key)) return uiApiCache.get(key);
-      const data = await fetchJson(url);
+      const res = await fetchOk(url);
+      const data = await res.json();
+      if (reload && res.headers.get("x-palinex-older")) {
+        this.updateReport(url, reload);
+        return data;
+      }
       if (uiApiCache.size >= UI_API_CACHE_LIMIT) {
         uiApiCache.delete(uiApiCache.keys().next().value);
       }
       // Numbers still change while indexing runs, so keep nothing from it.
       if (!this.backgroundScanning() && !this.scanning) uiApiCache.set(key, data);
       return data;
+    },
+
+    async updateReport(url, reload) {
+      const place = location.hash;
+      this.reportsUpdating++;
+      try {
+        const data = await fetchJson(url + (url.includes("?") ? "&" : "?") + "fresh=1");
+        if (location.hash !== place) return;
+        readyReports.set(url, data);
+        await reload();
+      } catch {
+        // The older report stays on the screen.
+      } finally {
+        readyReports.delete(url);
+        this.reportsUpdating--;
+      }
     },
 
     async setSourceEnabled(src, enabled) {
@@ -9324,9 +9434,8 @@ function palinexApp() {
       return "Last scanned " + formatRelativeShort(latest);
     },
 
-    isToolEvent(ev) {
-      return ev.event_type === "tool_use" || ev.event_type === "tool_result" || ev.role === "tool";
-    },
+    ...palinexSessionView,
+    markdownHtml: PalinexSession.markdown,
 
     isEventExpanded(seq) {
       return !!this.expandedEvents[seq];
@@ -9334,23 +9443,6 @@ function palinexApp() {
 
     toggleEvent(seq) {
       this.expandedEvents = { ...this.expandedEvents, [seq]: !this.expandedEvents[seq] };
-    },
-
-    isLongEvent(ev) {
-      return !!ev.content && ev.content.length > LONG_EVENT_CHARS;
-    },
-
-    displayEventContent(ev) {
-      const content = ev.content || "";
-      if (this.isLongEvent(ev) && !this.isEventExpanded(ev.seq)) {
-        return content.slice(0, LONG_EVENT_CHARS) + "\n…";
-      }
-      return content;
-    },
-
-    eventPreview(ev) {
-      const line = (ev.content || "").trim().split(/\r?\n/)[0] || "";
-      return line.length > 80 ? line.slice(0, 80) + "…" : line;
     },
 
     fmtPercent(share) {

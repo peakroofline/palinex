@@ -185,7 +185,10 @@ pub fn build_trajectory_messages(events: &[SessionEvent]) -> TrajectoryBuild {
     let mut pending_call_ids: VecDeque<String> = VecDeque::new();
     let mut truncated_events = 0usize;
 
-    let evaluable: Vec<&SessionEvent> = events.iter().filter(|e| e.event_type != "meta").collect();
+    let evaluable: Vec<&SessionEvent> = events
+        .iter()
+        .filter(|e| !matches!(e.event_type.as_str(), "meta" | "thinking"))
+        .collect();
     let capped: Vec<&SessionEvent> = if evaluable.len() > MAX_TRAJECTORY_EVENTS {
         let head = TRAJECTORY_HEAD_EVENTS.min(MAX_TRAJECTORY_EVENTS);
         let tail = MAX_TRAJECTORY_EVENTS.saturating_sub(head);

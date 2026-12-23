@@ -158,8 +158,11 @@ pub fn list(conn: &Connection) -> Result<Vec<RemovedProject>> {
 pub fn restore(conn: &mut Connection, root_key: &str) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute(
-        "DELETE FROM file_index WHERE file_path IN
-           (SELECT file_path FROM removed_project_files WHERE root_key = ?1)",
+        // A database with many sessions also has one key for each session.
+        "DELETE FROM file_index WHERE EXISTS
+           (SELECT 1 FROM removed_project_files r WHERE r.root_key = ?1
+             AND (file_index.file_path = r.file_path
+               OR substr(file_index.file_path, 1, length(r.file_path) + 1) = r.file_path || '#'))",
         [root_key],
     )?;
     tx.execute(

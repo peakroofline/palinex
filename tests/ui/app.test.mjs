@@ -26,6 +26,7 @@ function load(storage = {}) {
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
   });
   context.window = context;
+  vm.runInContext(read("session.js"), context);
   vm.runInContext(read("app.js"), context);
   return context;
 }
@@ -44,6 +45,40 @@ const day = (source, model, date, tokens, cache, cost) => ({
   tokens,
   cache_tokens: cache,
   cost_usd: cost,
+});
+
+test("each version of a model line has its own color", () => {
+  const { modelColor } = load();
+  const colors = (names) => new Set(names.map((name) => modelColor(name))).size;
+  assert.equal(colors(["4-6", "4-7", "4-8", "5", "5-5", "5-6"].map((v) => `claude-opus-${v}`)), 6);
+  assert.equal(colors(["5.3", "5.4", "5.5", "5.6"].map((v) => `gpt-${v}`)), 4);
+  assert.equal(colors(["3.8-flash", "4-neon", "4-hydrogen", "4-helium"].map((v) => `gemini-${v}`)), 4);
+  // Effort levels, dates and providers belong to the same model.
+  for (const name of ["claude-opus-5-5-medium", "claude-opus-5-5-20261001", "anthropic/claude-opus-5-5"]) {
+    assert.equal(modelColor(name), modelColor("claude-opus-5-5"), name);
+  }
+});
+
+test("the model chart joins effort levels and puts each company together", () => {
+  const ui = app({
+    daily_usage: [
+      day("claude_code", "claude-opus-5-5", "2026-01-01", 5, 0, 5),
+      day("codex_cli", "gpt-5.5", "2026-01-01", 5, 0, 4),
+      day("claude_code", "claude-opus-5-6", "2026-01-01", 5, 0, 1),
+      day("claude_code", "claude-opus-5-6-medium", "2026-01-01", 5, 0, 1),
+    ],
+  });
+  ui.chartGrouping = "model";
+  assert.deepEqual(Array.from(ui.chartModelNames()), ["claude-opus-5-5", "claude-opus-5-6", "gpt-5.5"]);
+});
+
+test("only the top of a stacked bar is round", () => {
+  const { roundBarTops } = load();
+  const series = [{ data: [5, 5] }, { data: [5, 0] }];
+  roundBarTops(series);
+  assert.equal(series[0].data[0], 5);
+  assert.equal(series[1].data[0].value, 5);
+  assert.equal(series[0].data[1].value, 5);
 });
 
 test("the time step follows the length of the period", () => {
@@ -151,31 +186,20 @@ test("a long command is shortened to the part that matters", () => {
   assert.equal(short(null), "—");
 });
 
-test("a replay shows each answer at its recorded time", () => {
+test("a running test shows which answers are in and which are open", () => {
   const ui = app(null);
   ui.view = "experiments";
-  const row = (model, task_id, status, ms) => ({ model, task_id, attempt: 1, status, latency_ms: ms, cost_usd: 0.01 });
+  const row = (model, task_id, status) => ({ model, task_id, attempt: 1, status, latency_ms: 1000, cost_usd: 0.01 });
   ui.arenaDetail = {
-    run: { models: ["a/slow", "a/quick"], status: "completed", attempts_per_task: 1 },
+    run: { models: ["a/slow", "a/quick"], status: "running", attempts_per_task: 1, concurrency: 1 },
     tasks: [{ id: 1 }, { id: 2 }],
-    results: [row("a/slow", 1, "passed", 8000), row("a/slow", 2, "failed", 2000), row("a/quick", 1, "passed", 1000), row("a/quick", 2, "passed", 1000)],
+    results: [row("a/slow", 1, "failed"), row("a/quick", 1, "passed")],
   };
-  assert.equal(ui.raceLength(), 10);
-  ui.racePlaying = true;
-  ui.raceClock = 2;
   const states = () => Array.from(ui.raceLanes(), (l) => Array.from(l.cells, (c) => c.state).join(" "));
-  assert.deepEqual(states(), ["running pending", "passed passed"]);
-  assert.equal(ui.raceLanes()[1].place, 1);
-  // Home shows its own run, with nothing left open when a run has ended early.
-  ui.view = "home";
-  ui.homeRace = { run: { models: ["a/slow", "a/quick"], status: "cancelled", concurrency: 2 }, tasks: [{ id: 1 }], results: [row("a/slow", 1, "passed", 1)] };
-  ui.racePlaying = false;
-  assert.deepEqual(states(), ["passed", "pending"]);
-  ui.view = "experiments";
-  ui.racePlaying = true;
-  ui.raceClock = 10;
-  assert.deepEqual(states(), ["passed failed", "passed passed"]);
-  assert.equal(ui.raceLanes()[0].place, 2);
+  assert.deepEqual(states(), ["failed running", "passed pending"]);
+  // Nothing stays open when a run has ended early.
+  ui.arenaDetail.run.status = "cancelled";
+  assert.deepEqual(states(), ["failed pending", "passed pending"]);
 });
 
 test("an agent that cannot start does not spoil the comparison", () => {
@@ -333,6 +357,140 @@ test("searching filters projects by name and folder", () => {
   assert.equal(ui.filteredProjects().length, 2);
 });
 
+const agent = (name, more = {}) => ({ name, display_name: name, detected: true, enabled: true, sessions: 0, last_scanned_at: null, ...more });
+
+function firstRun(scan, sources, storage) {
+  const ui = app({ total_sessions: 0 }, storage);
+  ui.projects = [];
+  ui.projectsLoaded = true;
+  ui.status = { background_scan: { scanning: false, first_scan: true, last_error: null, ...scan }, sources };
+  return ui;
+}
+
+test("Home waits for the end of the first scan, and not for later scans", () => {
+  const ui = firstRun({ scanning: true }, [agent("claude", { sessions: 70 })]);
+  // Part of the history is already in the database.
+  ui.overview = { total_sessions: 70 };
+  ui.projects = [{ id: 1 }];
+  assert.equal(ui.isFirstRun(), false);
+  assert.equal(ui.showFirstRun(), true);
+  ui.status.background_scan.scanning = false;
+  assert.equal(ui.showFirstRun(), false);
+  ui.status.background_scan = { scanning: true, first_scan: false };
+  assert.equal(ui.showFirstRun(), false);
+});
+
+test("the first scan shows its progress for each agent", () => {
+  const ui = firstRun({ scanning: true }, []);
+  const states = [
+    [agent("a", { sessions: 1200, last_scanned_at: "2026-01-05T10:00:00Z" }), "1,200 sessions"],
+    [agent("b", { sessions: 1 }), "reading, 1 session"],
+    [agent("c"), "waiting"],
+    [agent("d", { detected: false }), "not found"],
+    [agent("e", { enabled: false }), "off"],
+  ];
+  ui.status.sources = states.map(([source]) => source);
+  for (const [source, text] of states) assert.equal(ui.firstRunState(source), text);
+  assert.match(ui.firstRunTitle(), /^Reading/);
+  assert.match(ui.firstRunText(), /^1,201 sessions read so far/);
+  ui.status.background_scan.scanning = false;
+  assert.equal(ui.firstRunState(agent("c")), "found");
+});
+
+test("the first screen tells no agents, no scan and a failed scan apart", () => {
+  assert.equal(firstRun({}, [agent("a", { detected: false })]).firstRunTitle(), "No agent history found yet");
+  assert.equal(firstRun({}, [agent("a")]).firstRunTitle(), "No sessions read yet");
+  const failed = firstRun({ last_error: "disk is full" }, [agent("a")]);
+  assert.match(failed.firstRunTitle(), /could not read/);
+  assert.equal(failed.firstRunText(), "disk is full");
+});
+
+/** The page after a poll finds that the startup scan ended. */
+async function endOfScan(scan) {
+  const context = load();
+  const ui = context.palinexApp();
+  ui.status = { background_scan: { scanning: true, first_scan: true }, sources: [] };
+  const calls = [];
+  for (const name of ["loadProjects", "refreshCurrentViewData", "loadDoctorCount"]) ui[name] = async () => calls.push(name);
+  context.fetch = async () => ({ ok: true, json: async () => ({ background_scan: { scanning: false, first_scan: true, ...scan }, sources: [] }) });
+  await ui.pollBackgroundScan();
+  ui.dismissToast = () => {};
+  return { ui, calls };
+}
+
+test("the end of a startup scan loads the results, and a failed one says so", async () => {
+  const good = await endOfScan({ last_error: null });
+  assert.deepEqual(good.calls, ["loadProjects", "refreshCurrentViewData", "loadDoctorCount"]);
+  assert.equal(good.ui.scanNoticeIsError, false);
+  const bad = await endOfScan({ last_error: "disk is full" });
+  assert.equal(bad.ui.scanNoticeIsError, true);
+  assert.equal(bad.ui.scanNotice, "Scan failed: disk is full");
+});
+
+test("a scan cannot start during another, and a refusal is readable", async () => {
+  const context = load();
+  const ui = context.palinexApp();
+  let posts = 0;
+  context.fetch = async (url, options) => {
+    if (options?.method === "POST") {
+      posts++;
+      return { ok: false, status: 409, statusText: "Conflict", text: async () => '{"error":"A scan is already in progress."}' };
+    }
+    return { ok: true, json: async () => ({ background_scan: { scanning: false }, sources: [] }) };
+  };
+  ui.status = { background_scan: { scanning: true }, sources: [] };
+  await ui.rescan();
+  assert.equal(posts, 0);
+  // Another tab can start a scan that this page does not know about.
+  ui.status.background_scan.scanning = false;
+  await ui.rescan();
+  assert.equal(posts, 1);
+  assert.equal(ui.scanNotice, "Scan failed: A scan is already in progress.");
+  assert.equal(ui.scanning, false);
+});
+
+test("the guide connects only the agents on this computer", () => {
+  const ui = firstRun({}, [agent("claude_code"), agent("codex_cli", { detected: false })]);
+  const commands = [{ source: "claude_code", command: "claude" }, { source: "codex_cli", command: "codex" }];
+  ui.status.agent_commands = commands;
+  assert.deepEqual([...ui.agentCommands()], [commands[0]]);
+  ui.status.sources[0].enabled = false;
+  assert.equal(ui.agentCommands().length, 0);
+});
+
+test("a stopped WSL system can be started and read, and says if it was read before", async () => {
+  const context = load();
+  const ui = context.palinexApp();
+  const ubuntu = { name: "Ubuntu", running: false };
+  ui.status = {
+    background_scan: { scanning: false }, wsl: [ubuntu, { name: "Debian", running: true }],
+    sources: [agent("claude_code", { root_path: "C:\\Users\\ann\\.claude\\projects" })],
+  };
+  assert.deepEqual([...ui.stoppedWsl()], [ubuntu]);
+  assert.match(ui.wslState(ubuntu), /Not read yet/);
+  ui.status.sources[0].root_path += "\n\\\\wsl.localhost\\Ubuntu\\home\\ann\\.claude\\projects";
+  assert.equal(ui.wslWasRead(ubuntu), true);
+  assert.equal(ui.wslWasRead({ name: "Ubuntu-24.04" }), false);
+
+  let posted;
+  context.fetch = async (url, options) => {
+    if (options?.method === "POST") posted = url;
+    return { ok: false, status: 500, statusText: "", text: async () => "" };
+  };
+  await ui.rescan("Ubuntu 24");
+  assert.equal(posted, "/api/scan?wsl=Ubuntu%2024");
+});
+
+test("the guide shows until it is hidden, and stays hidden", () => {
+  const storage = {};
+  const ui = app(null, storage);
+  assert.equal(ui.guideOn, true);
+  ui.setGuide(false);
+  assert.equal(app(null, storage).guideOn, false);
+  ui.setGuide(true);
+  assert.equal(app(null, storage).guideOn, true);
+});
+
 test("every function the page calls exists", () => {
   const context = load();
   const component = context.palinexApp();
@@ -440,4 +598,219 @@ test("Trends measures tokens or requests, and credits work and commits", () => {
   assert.equal(T.change(1), "same");
   assert.equal(T.modelName("claude-opus-5-5"), "Claude Opus 5.5");
   assert.equal(T.modelName("auto"), "Nexus router");
+});
+
+function loadSession() {
+  const context = vm.createContext({});
+  vm.runInContext(read("session.js") + "\nglobalThis.__session = PalinexSession;", context);
+  return context.__session;
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test("a message shows its formatting", () => {
+  const { markdown } = loadSession();
+  assert.equal(markdown("# Plan\nUse **two** `a*b*` steps"), '<p class="md-heading md-h1">Plan</p><p>Use <strong>two</strong> <code>a*b*</code> steps</p>');
+  assert.equal(markdown("- one\n  - inner\n- two"), "<ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul>");
+  assert.equal(markdown("3. c\n4. d"), '<ol start="3"><li>c</li><li>d</li></ol>');
+  assert.equal(markdown("```js\nif (a < b) *x*\n```"), "<pre><code>if (a &lt; b) *x*</code></pre>");
+  assert.equal(markdown("```\nnot closed"), "<pre><code>not closed</code></pre>");
+  assert.match(markdown("| a | b |\n|---|---|\n| 1 | 2 |"), /<th>a<\/th>.*<td>2<\/td>/);
+  assert.match(markdown("See https://a.test/x?y=1&z=2."), /href="https:\/\/a\.test\/x\?y=1&amp;z=2" target="_blank" rel="noopener noreferrer">[^<]*<\/a>\.</);
+  assert.equal(markdown("snake_case_name and 2 * 3 * 4"), "<p>snake_case_name and 2 * 3 * 4</p>");
+});
+
+test("a log cannot put HTML in the page", () => {
+  const { markdown, inputHtml } = loadSession();
+  const attacks = [
+    "<img src=x onerror=alert(1)>",
+    "# <script>alert(1)</script>",
+    "[x](javascript:alert(1))",
+    '[x](https://a.test/"onmouseover="alert(1))',
+    '[" onclick="alert(1)](C:/a"onclick="b)',
+    "`<b>` **<i>x</i>** | <u> |\n|--|--|\n| <s> | y |",
+    "- <svg onload=alert(1)>\n> <iframe>",
+    "\u00000\u0000 `<img src=x>` \u00001\u0000",
+    'https://a.test/`"><img src=x onerror=alert(1)>`',
+    "```<script>\n</code></pre><script>alert(1)</script>\n```",
+  ];
+  const allowed = /^<\/?(p|br|code|pre|strong|em|del|ul|ol|li|hr|blockquote|div|table|thead|tbody|tr|th|td)>$|^<p class="md-heading md-h\d">$|^<div class="md-table">$|^<code title="[^"<>]*">$|^<a href="https?:\/\/[^"<>\s]*" target="_blank" rel="noopener noreferrer">$|^<\/a>$/;
+  for (const text of attacks) {
+    for (const tag of markdown(text).match(/<[^>]*>?/g) || []) assert.match(tag, allowed, text);
+    for (const [name, input] of [["Bash", { command: text }], ["Edit", { old_string: text, new_string: "x" }], ["Other", { [text]: text }], ["Other", text]]) {
+      const html = inputHtml(name, typeof input === "string" ? input : JSON.stringify(input));
+      for (const tag of html.match(/<[^>]*>?/g) || []) assert.match(tag, /^<\/?(b|span)>$|^<span class="diff-(add|del|gap|same)">$/, text);
+    }
+  }
+});
+
+test("a tool call of any agent reads as one line", () => {
+  const { summarize } = loadSession();
+  const line = (name, args, cwd = "C:\\work\\demo") => {
+    const { kind, text } = summarize(name, typeof args === "string" ? args : JSON.stringify(args), cwd);
+    return `${kind}: ${text}`;
+  };
+  assert.equal(line("Bash", { command: "cargo test\necho done", description: "x" }), "Run: cargo test");
+  assert.equal(line("shell", { command: ["bash", "-lc", "make"] }), "Run: make");
+  assert.equal(line("run_command", { CommandLine: "npm test", Cwd: "/x" }), "Run: npm test");
+  assert.equal(line("Read", { file_path: "C:\\work\\demo\\src\\a.rs" }), "Read: src/a.rs");
+  assert.equal(line("edit", { filePath: "/other/b.rs", oldString: "a", newString: "b" }), "Edit: /other/b.rs");
+  assert.equal(line("Grep", { pattern: "fn main", path: "C:/work/demo/src" }), "Search: fn main in src");
+  assert.equal(line("Agent", { description: "Find it", prompt: "long" }), "Agent: Find it");
+  assert.equal(line("file_system.write_file", { path: "a.md", content: "x" }), "Write: a.md");
+  assert.equal(line("apply_patch", "*** Begin Patch\n*** Update File: a.rs\n*** Add File: b.rs\n"), "Edit: a.rs and 1 more");
+  assert.equal(line("my_tool", { query: "cats" }), ": cats");
+  // The preview of a long call is cut in the middle of a value.
+  assert.equal(line("Write", '{"file_path":"/x/a.md","content":"abc'), "Write: /x/a.md");
+  assert.equal(line("Bash", '{"command":"echo \\"a: b\\" \\'), 'Run: echo "a: b"');
+  assert.equal(line("Bash", '{"command":"echo {\\"a\\": 1, \\"b\\": \\"x'), 'Run: echo {"a": 1, "b": "x');
+  assert.equal(summarize("Write", '{"content":"abc').noFile, true);
+});
+
+test("an edit shows only the changed lines", () => {
+  const { editRows, lineDiff } = loadSession();
+  assert.deepEqual(plain(lineDiff("a\nb\nc", "a\nx\nc")), [[" ", "a"], ["-", "b"], ["+", "x"], [" ", "c"]]);
+  assert.deepEqual(plain(lineDiff("", "new")), [["+", "new"]]);
+  const before = Array.from({ length: 40 }, (_, i) => "line " + i);
+  const after = before.with(20, "changed");
+  const rows = editRows("Edit", JSON.stringify({ old_string: before.join("\n"), new_string: after.join("\n") }));
+  assert.equal(rows.length, 8);
+  assert.equal(editRows("Read", "{}"), null);
+  assert.equal(editRows("MultiEdit", JSON.stringify({ edits: [{ old_string: "a", new_string: "b" }, { old_string: "c", new_string: "d" }] })).length, 5);
+});
+
+test("calls join their results, and a subagent joins the call that started it", () => {
+  const { buildBlocks } = loadSession();
+  const at = (s) => new Date(Date.UTC(2026, 0, 5, 10, 0, s)).toISOString();
+  let id = 0;
+  const event = (event_type, s, more) => ({ id: ++id, seq: id, event_type, role: event_type === "tool_result" ? "tool" : "assistant", timestamp: at(s), content: "", ...more });
+  const detail = {
+    cwd: "/work",
+    events: [
+      event("message", 0, { role: "user", content: "<env_context>x</env_context>\nFix it" }),
+      event("thinking", 1, { content: "Hm" }),
+      event("tool_use", 2, { tool_name: "Bash", tool_call_id: "a", content: '{"command":"one"}' }),
+      event("tool_use", 2, { tool_name: "Agent", tool_call_id: "b", content: '{"prompt":"two"}' }),
+      event("tool_result", 6, { tool_call_id: "b", content: "B" }),
+      event("tool_use", 7, { tool_name: "read", content: '{"path":"/work/a"}' }),
+      event("tool_result", 8, { tool_name: "read", content: "C", is_error: true }),
+      event("message", 9, { content: "Done" }),
+    ],
+    later_results: [event("tool_result", 62, { tool_call_id: "a", content: "A" })],
+    children: [{ id: "claude:s1:subagent:agent-a1b2c3", started_at: at(3) }],
+  };
+  const blocks = buildBlocks(detail);
+  assert.deepEqual(plain(blocks.map((b) => b.type)), ["note", "message", "note", "tools", "message"]);
+  assert.equal(blocks[1].text, "Fix it");
+  const [one, two, three] = blocks[3].calls;
+  assert.deepEqual([one.result.content, two.result.content, three.result.content], ["A", "B", "C"]);
+  assert.deepEqual([one.took, two.took, three.took], ["1 min", "4.0 s", "1.0 s"]);
+  assert.deepEqual([one.together, three.together, three.failed], [2, undefined, true]);
+  assert.equal(two.children[0].id, "claude:s1:subagent:agent-a1b2c3");
+  assert.equal(one.children.length, 0);
+
+  // One call can start two subagents, and an id can come back in a session.
+  const again = buildBlocks({
+    events: [
+      event("tool_use", 1, { tool_name: "invoke_subagent", tool_call_id: "a", content: "{}" }),
+      event("tool_result", 2, { tool_call_id: "a", content: "started child-one and child-two" }),
+      event("tool_use", 3, { tool_name: "read", tool_call_id: "a", content: '{"path":"x"}' }),
+      event("tool_result", 4, { tool_call_id: "a", content: "second" }),
+    ],
+    children: [{ id: "antigravity:child-one", started_at: at(2) }, { id: "antigravity:child-two", started_at: at(2) }],
+  })[0].calls;
+  assert.deepEqual(plain(again.map((c) => [c.children.length, c.result.content.slice(0, 7)])), [[2, "started"], [0, "second"]]);
+});
+
+test("a long handoff is a note, and the request shows in full", () => {
+  const { buildBlocks } = loadSession();
+  const content = "<user_request>\n<open_files>a.rs</open_files>\nAdd tests\n</user_request>\n\n<t3_code_context>\nContext handoff (x): cut here";
+  const later = { id: "codex:abcdef1", parent_kind: "thread", started_at: "2026-01-05T10:00:01Z" };
+  const blocks = buildBlocks({
+    events: [
+      { id: 1, seq: 1, role: "user", event_type: "message", content, is_cut: true, full_len: 60000 },
+      { id: 2, seq: 2, role: "assistant", event_type: "tool_use", tool_name: "Agent", tool_call_id: "a", content: "{}", timestamp: "2026-01-05T10:00:00Z" },
+    ],
+    children: [later],
+  });
+  assert.deepEqual(plain(blocks.map((b) => b.type)), ["note", "message", "tools"]);
+  assert.match(blocks[0].text, /Context handoff/);
+  assert.match(blocks[0].text, /open_files/);
+  assert.equal(blocks[1].text, "Add tests");
+  assert.equal(app().isLongBlock(blocks[1]), false);
+  assert.equal(blocks[2].calls[0].children.length, 0, "a later session is not a subagent of a call");
+});
+
+test("subagents and later sessions of a thread have their own words", () => {
+  const ui = app();
+  assert.equal(ui.childrenLabel({ child_count: 2, continued_count: 0 }), "2 subagents");
+  assert.equal(ui.childrenLabel({ child_count: 1, continued_count: 1 }), "continued in 1 session");
+  assert.equal(ui.childrenLabel({ child_count: 3, continued_count: 2 }), "1 subagent, continued in 2 sessions");
+  const s = { title: "Parser work", source_name: "codex_cli" };
+  assert.equal(ui.linkedTitle(s, "subagent"), "Parser work");
+  assert.match(ui.linkedTitle(s, "thread"), /codex.* · Parser work/i);
+});
+
+test("a cost without a known price is not zero dollars", () => {
+  const ui = app();
+  assert.equal(ui.sessionCost({ estimated_cost_usd: 0, unpriced: true }), "no price");
+  assert.equal(ui.sessionCost({ estimated_cost_usd: 1.2, unpriced: true }), "$1.20+");
+  assert.equal(ui.sessionCost({ estimated_cost_usd: 1.2, unpriced: false }), "$1.20");
+});
+
+function withServer(answer) {
+  const context = load();
+  const asked = [];
+  context.fetch = async (url) => {
+    asked.push(url);
+    const { data, older } = answer(url);
+    return { ok: true, status: 200, headers: { get: (name) => (older && name === "x-palinex-older" ? "1" : null) }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  const ui = context.palinexApp();
+  ui.$nextTick = async (then) => then?.();
+  ui.$refs = {};
+  return { ui, asked };
+}
+
+const said = (id, seq, content) => ({ id, seq, type: "message", role: seq % 2 ? "user" : "assistant", content, full_len: content.length, timestamp: `2026-01-01T10:00:0${seq}.000Z` });
+
+test("an open session gets its new messages and keeps the old ones", async () => {
+  let events = [said(1, 1, "Fix it"), said(2, 2, "Done")];
+  const { ui } = withServer(() => ({ data: { session: { id: "a" }, events, children: [], event_total: events.length } }));
+  await ui.loadSessionDetail("a");
+  ui.selectedSessionId = "a";
+  const first = ui.sessionBlocks[0];
+  const count = ui.sessionBlocks.length;
+  // A second read of the log gives the events new ids.
+  events = [said(11, 1, "Fix it"), said(12, 2, "Done"), said(13, 3, "And the tests")];
+  await ui.onNewData(["a"]);
+  assert.equal(ui.sessionBlocks.length, count + 1);
+  assert.equal(ui.sessionBlocks[0], first);
+  assert.equal(first.event.id, 11);
+  assert.equal(ui.newDataAvailable, false);
+  assert.equal(ui.sessionDetailLoading, false);
+
+  await ui.onNewData(["b"]);
+  assert.equal(ui.newDataAvailable, true);
+  assert.equal(ui.sessionBlocks.length, count + 1);
+});
+
+test("a page shows the last report while a new one is made", async () => {
+  const { ui, asked } = withServer((url) => (url.includes("fresh=1") ? { data: { n: 2 } } : { data: { n: 1 }, older: true }));
+  let shown;
+  let reloaded;
+  const done = new Promise((resolve) => (reloaded = resolve));
+  const load = async () => {
+    shown = (await ui.cachedApiJson("/api/insights", new URLSearchParams("range=30d"), async () => {
+      await load();
+      reloaded();
+    })).n;
+  };
+  await load();
+  assert.equal(shown, 1);
+  assert.equal(ui.reportsUpdating, 1);
+  await done;
+  await new Promise((resolve) => setTimeout(resolve));
+  assert.equal(shown, 2);
+  assert.equal(ui.reportsUpdating, 0);
+  assert.equal(asked.length, 2);
 });

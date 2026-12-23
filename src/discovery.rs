@@ -12,6 +12,8 @@ pub struct DiscoveredSource {
     pub name: String,
     pub display_name: String,
     pub root_path: PathBuf,
+    /// The folders that exist: the one of this system, and those in WSL.
+    pub roots: Vec<PathBuf>,
     pub detected: bool,
 }
 
@@ -64,7 +66,10 @@ fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn default_candidates(name: &str, home: &Path) -> Vec<PathBuf> {
+/// `own` is false for a home folder in WSL. The variables of this system do not
+/// apply there.
+fn default_candidates(name: &str, home: &Path, own: bool) -> Vec<PathBuf> {
+    let env_path = |key: &str| own.then(|| env_path(key)).flatten();
     let mut out = Vec::new();
     match name {
         "claude_code" => {
@@ -124,7 +129,7 @@ fn default_candidates(name: &str, home: &Path) -> Vec<PathBuf> {
                 home.join(".dsh").join("config.yaml"),
                 home.join(".config").join("dsh").join("config.yaml"),
             ] {
-                for extra in dsh_yaml_paths(&cfg_path) {
+                for extra in own.then(|| dsh_yaml_paths(&cfg_path)).into_iter().flatten() {
                     push_unique(&mut out, extra);
                 }
             }
@@ -229,7 +234,21 @@ impl TrimDashes for str {
     }
 }
 
+/// The sources of this system and of WSL, for a scan. Call `wsl::scan_ended`
+/// after it.
 pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
+    find_sources(cfg, &crate::wsl::homes(&cfg.wsl))
+}
+
+/// Only the sources of this system. Palinex does not watch WSL: Windows
+/// reports no changes there, and each look could keep a distro awake.
+pub fn local_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
+    let mut sources = find_sources(cfg, &[]);
+    sources.retain(|s| crate::wsl::distro_of(&s.root_path.to_string_lossy()).is_none());
+    sources
+}
+
+fn find_sources(cfg: &AppConfig, wsl_homes: &[PathBuf]) -> Vec<DiscoveredSource> {
     let mut out = Vec::new();
     let Some(home) = home_dir() else {
         return out;
@@ -238,7 +257,7 @@ pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
     for (name, label) in SOURCE_NAMES {
         let custom = cfg.expanded_paths(name);
         let candidates = if custom.is_empty() {
-            default_candidates(name, &home)
+            default_candidates(name, &home, true)
         } else {
             custom
         };
@@ -246,17 +265,25 @@ pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
             continue;
         }
         let enabled = cfg.is_enabled(name);
-        let selected = candidates
-            .iter()
-            .find(|p| p.exists())
-            .cloned()
-            .unwrap_or_else(|| candidates[0].clone());
-        let detected = enabled && candidates.iter().any(|p| p.exists());
+        let first_existing = |list: &[PathBuf]| {
+            list.iter()
+                .find(|p| !crate::wsl::asleep(p) && p.exists())
+                .cloned()
+        };
+        let mut roots: Vec<PathBuf> = first_existing(&candidates).into_iter().collect();
+        let selected = roots.first().unwrap_or(&candidates[0]).clone();
+        for home in wsl_homes {
+            if let Some(root) = first_existing(&default_candidates(name, home, false)) {
+                push_unique(&mut roots, root);
+            }
+        }
+        let detected = enabled && !roots.is_empty();
 
         out.push(DiscoveredSource {
             name: (*name).to_string(),
             display_name: (*label).to_string(),
             root_path: selected,
+            roots,
             detected,
         });
     }
@@ -266,19 +293,36 @@ pub fn discover_sources(cfg: &AppConfig) -> Vec<DiscoveredSource> {
 
 /// Record where each source lives. The scan time is set separately, when a
 /// source has finished, so it never claims data that is not indexed yet.
+/// A source with more than one folder has one per line. The folder of a stopped
+/// WSL distro stays in the list, because its sessions stay too.
 pub fn upsert_sources(conn: &Connection, sources: &[DiscoveredSource]) -> Result<()> {
     for src in sources {
+        let known: Option<String> = conn
+            .query_row(
+                "SELECT root_path FROM sources WHERE name = ?1",
+                [&src.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut folders = src.roots.clone();
+        for line in known.iter().flat_map(|paths| paths.lines()) {
+            let line = Path::new(line);
+            if crate::wsl::asleep(line) {
+                push_unique(&mut folders, line.to_path_buf());
+            }
+        }
+        let detected = src.detected || !folders.is_empty();
+        if folders.is_empty() {
+            folders.push(src.root_path.clone());
+        }
+        let folders: Vec<_> = folders.iter().map(|p| p.to_string_lossy()).collect();
         conn.execute(
             "INSERT INTO sources (name, root_path, detected)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET
                root_path = excluded.root_path,
                detected = excluded.detected",
-            params![
-                src.name,
-                src.root_path.to_string_lossy().to_string(),
-                if src.detected { 1 } else { 0 }
-            ],
+            params![src.name, folders.join("\n"), detected as i64],
         )?;
     }
     Ok(())
@@ -317,7 +361,8 @@ pub fn upsert_project_for_cwd(conn: &Connection, cwd: &str) -> Result<Option<i64
             )
             .optional()?
         {
-            if !Path::new(&old_root).exists() {
+            let old_root = Path::new(&old_root);
+            if !crate::wsl::asleep(old_root) && !old_root.exists() {
                 conn.execute(
                     "UPDATE projects SET name = ?1, root_path = ?2, updated_at = ?3 WHERE id = ?4",
                     params![name, root_str, now, existing_id],
@@ -367,7 +412,7 @@ fn find_project_by_root(conn: &Connection, root_str: &str) -> Result<Option<i64>
 
 pub fn normalize_project_root(path: &Path) -> PathBuf {
     let cleaned = clean_path(path);
-    if !cleaned.exists() {
+    if crate::wsl::asleep(&cleaned) || !cleaned.exists() {
         return cleaned;
     }
     let canonical = std::fs::canonicalize(&cleaned)
@@ -399,13 +444,58 @@ fn clean_path(path: &Path) -> PathBuf {
     }
 }
 
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+    if let Some(share) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
         PathBuf::from(stripped)
     } else {
         path.to_path_buf()
     }
+}
+
+/// The folder that a `gitdir:` line in `root` names.
+pub(crate) fn linked_git_folder(root: &Path, target: &str) -> PathBuf {
+    match crate::wsl::windows_path(&root.to_string_lossy(), target) {
+        Some(path) => PathBuf::from(path),
+        // `join` keeps a full path as it is.
+        None => root.join(target),
+    }
+}
+
+/// Branch and commit that a folder has checked out now. Reads the files of
+/// git, because starting `git` for each session is slow.
+pub fn read_git_head(folder: &Path) -> Option<(Option<String>, Option<String>)> {
+    let root = folder.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dotgit = root.join(".git");
+    let gitdir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        linked_git_folder(root, text.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let Some(name) = head.trim().strip_prefix("ref: ") else {
+        return Some((None, Some(head.trim().to_string())));
+    };
+    // A worktree keeps its branches in the main repository.
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(path) => gitdir.join(path.trim()),
+        Err(_) => gitdir,
+    };
+    let commit = std::fs::read_to_string(common.join(name))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .or_else(|| {
+            let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+            packed
+                .lines()
+                .find_map(|line| line.strip_suffix(name)?.strip_suffix(' '))
+                .map(str::to_string)
+        });
+    let branch = name.strip_prefix("refs/heads/").unwrap_or(name);
+    Some((Some(branch.to_string()), commit))
 }
 
 fn resolve_worktree_root(root: &Path) -> Option<PathBuf> {
@@ -418,12 +508,7 @@ fn resolve_worktree_root(root: &Path) -> Option<PathBuf> {
         .lines()
         .find_map(|line| line.trim().strip_prefix("gitdir:"))
         .map(|s| s.trim())?;
-    let gitdir_path = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        root.join(raw)
-    };
-    let gitdir = std::fs::canonicalize(&gitdir_path).ok()?;
+    let gitdir = std::fs::canonicalize(linked_git_folder(root, raw)).ok()?;
     let gitdir = strip_verbatim_prefix(&gitdir);
     if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
         let common_path = gitdir.join(common.trim());
@@ -561,7 +646,11 @@ pub fn recompute_project_identities(conn: &mut Connection) -> Result<ProjectIden
                 .find(|(p, _, _)| p == id)
                 .map(|(_, r, _)| r.clone());
             if let Some(root) = root {
-                if Path::new(&root).exists() {
+                let root = Path::new(&root);
+                if crate::wsl::asleep(root) {
+                    continue;
+                }
+                if root.exists() {
                     existing.push(*id);
                 } else {
                     missing.push(*id);
@@ -683,6 +772,9 @@ pub fn get_project_identity_summary(conn: &Connection) -> Result<ProjectIdentity
 }
 
 pub fn extract_git_remote(root: &Path) -> Option<String> {
+    if crate::wsl::asleep(root) {
+        return None;
+    }
     let dotgit = root.join(".git");
     let gitdir = if dotgit.is_dir() {
         dotgit
@@ -692,12 +784,7 @@ pub fn extract_git_remote(root: &Path) -> Option<String> {
             .lines()
             .find_map(|line| line.trim().strip_prefix("gitdir:"))
             .map(|s| s.trim())?;
-        let p = if Path::new(raw).is_absolute() {
-            PathBuf::from(raw)
-        } else {
-            root.join(raw)
-        };
-        let p = std::fs::canonicalize(&p).ok()?;
+        let p = std::fs::canonicalize(linked_git_folder(root, raw)).ok()?;
         strip_verbatim_prefix(&p)
     };
     let config_path = if gitdir.join("config").exists() {
@@ -747,7 +834,7 @@ fn inspect_manifests(root: &Path) -> (Option<String>, Vec<String>, bool, bool) {
     let mut manifests = Vec::new();
     let mut lang: Option<String> = None;
 
-    if !root.exists() {
+    if crate::wsl::asleep(root) || !root.exists() {
         return (None, manifests, false, false);
     }
 
@@ -787,6 +874,67 @@ fn inspect_manifests(root: &Path) -> (Option<String>, Vec<String>, bool, bool) {
 mod tests {
     use super::*;
     use crate::adapters::test_support::memory_db;
+
+    #[test]
+    fn long_paths_of_windows_become_usual_paths() {
+        let strip = |path: &str| strip_verbatim_prefix(Path::new(path));
+        assert_eq!(strip(r"\\?\C:\work"), Path::new(r"C:\work"));
+        assert_eq!(
+            strip(r"\\?\UNC\wsl.localhost\Ubuntu\home"),
+            Path::new(r"\\wsl.localhost\Ubuntu\home")
+        );
+    }
+
+    #[test]
+    fn a_worktree_in_wsl_names_its_git_folder_with_a_linux_path() {
+        let root = Path::new(r"\\wsl.localhost\Ubuntu\home\ann\fix");
+        let folder = linked_git_folder(root, "/home/ann/app/.git/worktrees/fix");
+        assert_eq!(
+            folder.to_string_lossy().replace('\\', "/"),
+            "//wsl.localhost/Ubuntu/home/ann/app/.git/worktrees/fix"
+        );
+    }
+
+    #[test]
+    fn reads_the_checked_out_branch_and_commit() {
+        let base = std::env::temp_dir().join(format!("palinex_git_head_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = |path: &str, text: &str| {
+            let path = base.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let head = |branch: Option<&str>, commit: Option<&str>| {
+            Some((branch.map(str::to_string), commit.map(str::to_string)))
+        };
+        write("repo/.git/HEAD", "ref: refs/heads/feature/x\n");
+        write("repo/.git/refs/heads/feature/x", "aaa\n");
+        write("repo/sub/file", "");
+        let repo = base.join("repo");
+        assert_eq!(
+            read_git_head(&repo.join("sub")),
+            head(Some("feature/x"), Some("aaa"))
+        );
+
+        write("repo/.git/HEAD", "ref: refs/heads/main\n");
+        write(
+            "repo/.git/packed-refs",
+            "# pack-refs\nbbb refs/heads/main\n",
+        );
+        assert_eq!(read_git_head(&repo), head(Some("main"), Some("bbb")));
+
+        write("repo/.git/HEAD", "ccc\n");
+        assert_eq!(read_git_head(&repo), head(None, Some("ccc")));
+
+        write("tree/.git", "gitdir: ../repo/.git/worktrees/tree\n");
+        write("repo/.git/worktrees/tree/HEAD", "ref: refs/heads/main\n");
+        write("repo/.git/worktrees/tree/commondir", "../..\n");
+        assert_eq!(
+            read_git_head(&base.join("tree")),
+            head(Some("main"), Some("bbb"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn normalizes_project_root_and_avoids_duplicate_paths() {

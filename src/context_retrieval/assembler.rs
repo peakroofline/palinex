@@ -551,7 +551,7 @@ fn keep_if_present(item: &ContextItem, query: &ContextQuery, warnings: &mut Vec<
             && query
                 .project_root
                 .as_ref()
-                .is_some_and(|root| root.join(&item.content).is_dir());
+                .is_some_and(|root| crate::wsl::is_dir(&root.join(&item.content)));
         return !is_directory;
     }
     let verb = if query.include_stale {

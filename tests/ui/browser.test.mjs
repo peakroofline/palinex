@@ -1,8 +1,8 @@
-// The dashboard in a real browser, with the demo data.
+// The dashboard in a real browser, with synthetic data.
 // Run: cargo build && node --test tests/ui/browser.test.mjs
 // Set CHROME_PATH if Chrome is not in a usual place.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -78,12 +78,42 @@ async function open(hash) {
   await send("Page.navigate", { url: address + "/" + hash });
 }
 
+/** An environment in which Palinex sees only the files in `home`. */
+function isolated(home) {
+  const env = {
+    ...process.env, HOME: home, USERPROFILE: home, APPDATA: path.join(home, "Roaming"), LOCALAPPDATA: path.join(home, "Local"),
+    PALINEX_DB_PATH: path.join(home, "test.db"), PALINEX_CONFIG_PATH: path.join(home, "config.toml"), PALINEX_WSL_ROOT: path.join(home, "wsl"),
+    PALINEX_PRICE_UPDATE: "off",
+  };
+  for (const name of ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "GEMINI_CLI_HOME", "ANTIGRAVITY_BRAIN_DIR", "PI_CODING_AGENT_DIR", "DSH_HOME", "DSH_SESSIONS_DIR", "HERMES_HOME", "VIBE_HOME"]) delete env[name];
+  return env;
+}
+
+/** Start Palinex on a free port. */
+async function start(env, args) {
+  const server = spawn(exe, ["--no-open", "--port", "0", ...args], { env });
+  return { server, address: await printed(server.stdout, /(http:\/\/[\d.]+:\d+)/) };
+}
+
+/** Run part of a test on its own server. */
+async function onServer(env, args, body) {
+  const shared = address;
+  const own = await start(env, args);
+  address = own.address;
+  try {
+    await body();
+  } finally {
+    address = shared;
+    own.server.kill();
+  }
+}
+
 before(async () => {
   assert.ok(chromePath, "Chrome not found; set CHROME_PATH");
-  server = spawn(exe, ["--demo", "--no-open", "--port", "0"], {
-    env: { ...process.env, PALINEX_DB_PATH: path.join(work, "demo.db") },
-  });
-  address = await printed(server.stdout, /(http:\/\/[\d.]+:\d+)/);
+  const env = isolated(work);
+  const seeded = spawnSync(exe, ["seed-test-data"], { env, encoding: "utf8" });
+  assert.equal(seeded.status, 0, seeded.stderr);
+  ({ server, address } = await start(env, ["--no-scan"]));
   const args = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${path.join(work, "chrome")}`, "--window-size=1440,1000"];
   if (process.env.CI) args.push("--no-sandbox");
   chrome = spawn(chromePath, [...args, "about:blank"]);
@@ -110,7 +140,7 @@ after(async () => {
   chrome?.kill();
   server?.kill();
   await sleep(500);
-  fs.rmSync(work, { recursive: true, force: true, maxRetries: 12, retryDelay: 1000 });
+  await fs.promises.rm(work, { recursive: true, force: true, maxRetries: 12, retryDelay: 1000 });
 });
 
 const chart = () => run(`echarts.getInstanceByDom(document.getElementById("chart-daily")).getOption().series.map((s) => s.type)`);
@@ -216,18 +246,16 @@ test("the leaderboard opens on a benchmark that it can rank", async () => {
   await until(`${visible(".leaderboard-table-wrap tbody tr")}.length > 1`);
   assert.equal(await run(`${visible(".view-leaderboard .seg-btn.active")}[0].innerText.trim()`), "Ranking");
   await until(`${visible(".daily-driver-model")}.length === 1`);
-  // Savings from made-up data must say so.
-  assert.match(await run(`${visible(".escalation-card")}[0].innerText`), /not live inference/);
+  assert.match(await run(`${visible(".escalation-card")}[0].innerText`), /Calculated from past runs/);
 });
 
 test("Home leads to the next steps", async () => {
   await open("#/home");
-  await until(`${visible(".next-card")}.length === 2 && ${visible(".home-lanes .race-lane")}.length === 5`);
-  await run(`${visible("button")}.find((b) => b.innerText.trim() === "Skip to the result")?.click()`);
-  await until(`${visible(".home-hero-title")}[0].innerText.includes("12 of 12")`);
-  await click("▶ Replay the race");
-  await until(`${visible(".home-hero .race-clock")}.length === 1`);
-  await click("Skip to the result");
+  // The guide explains the handoff, so its card waits until the guide is hidden.
+  await until(`${visible(".guide")}.length === 1 && ${visible(".next-card")}.length === 1`);
+  await run(`document.querySelector(".guide .next-hide").click()`);
+  await until(`${visible(".next-card")}.length === 2`);
+  assert.equal(await run(`${visible(".race-lane")}.length`), 0);
   await until(`${visible(".nav-count")}.length === 1`);
   await click("See the fixes");
   await until(`location.hash === "#/doctor" && ${visible(".doctor-card")}.length > 0`);
@@ -235,18 +263,19 @@ test("Home leads to the next steps", async () => {
 });
 
 test("Compare models opens ready to run, with an example result", async () => {
-  await open("#/experiments?tab=runs&play=1");
-  // The example plays as a race first, and then shows its result.
-  await until(`${visible(".race-lane")}.length === 5`);
-  await click("Skip to the result");
-  await until(`${visible(".verdict-headline")}.length === 1 && ${visible(".example-note")}.length === 1`);
-  await until(`${visible(".value-chart canvas")}.length === 1`);
-  assert.equal(await run(`${visible(".pick-card.active")}[0].innerText.includes("Quick Python tests")`), true);
-  assert.equal(await run(`${visible(".result-table tbody tr")}.length`), 5);
-  // Some attempts failed: the grid shows how many passed, not a tick.
-  await run(`document.querySelector(".run-result details").open = true`);
-  await until(`${visible(".matrix-cell")}.length === 30`);
-  assert.equal(await run(`${visible(".matrix-cell")}.every((c) => ["0/2", "1/2", "2/2"].includes(c.innerText.trim()))`), true);
+  const home = path.join(work, "example");
+  fs.mkdirSync(home, { recursive: true });
+  await onServer(isolated(home), ["--no-scan"], async () => {
+    await open("#/experiments?tab=runs");
+    await until(`${visible(".verdict-headline")}.length === 1 && ${visible(".example-note")}.length === 1`);
+    await until(`${visible(".value-chart canvas")}.length === 1`);
+    assert.equal(await run(`${visible(".pick-card.active")}[0].innerText.includes("Quick Python tests")`), true);
+    assert.equal(await run(`${visible(".result-table tbody tr")}.length`), 5);
+    // Some attempts failed: the grid shows how many passed, not a tick.
+    await run(`document.querySelector(".run-result details").open = true`);
+    await until(`${visible(".matrix-cell")}.length === 30`);
+    assert.equal(await run(`${visible(".matrix-cell")}.every((c) => ["0/2", "1/2", "2/2"].includes(c.innerText.trim()))`), true);
+  });
   // The old links, and the page for commits, still open.
   for (const [link, view] of [["arena", ".run-page"], ["leaderboard", ".view-leaderboard"], ["environments", ".view-environments"], ["benchmarks", ".bench-layout"]]) {
     await open(`#/${link}`);
@@ -256,6 +285,107 @@ test("Compare models opens ready to run, with an example result", async () => {
   await until(`${visible(".view-environments tbody tr")}.length === 2`);
   await run(`document.querySelector(".view-environments tbody tr").click()`);
   await until(`${visible(".drawer-title")}.length > 0`);
+});
+
+test("a new user without agents sees what to do", async () => {
+  const home = path.join(work, "new-user");
+  fs.mkdirSync(home, { recursive: true });
+  await onServer(isolated(home), [], async () => {
+    await open("#/home");
+    await until(`${visible(".home-first-run")}[0]?.innerText.includes("No agent history found yet")`);
+    assert.equal(await run(`${visible(".home-first-run li.found, .usage-page, .next-card")}.length`), 0);
+    // There is no agent to connect.
+    await until(`${visible(".guide-steps > li")}.length === 4`);
+    assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true);
+
+    // Each link opens its page.
+    const links = await run(`${visible(".guide a")}.map((a) => a.getAttribute("href"))`);
+    assert.equal(links.length, 4);
+    for (const link of links) {
+      await run(`location.hash = ${JSON.stringify(link)}`);
+      await until(`${visible(".view")}.length > 0 && !${visible(".view-home")}.length`);
+    }
+
+    // It stays hidden, and Settings brings it back.
+    await run(`location.hash = "#/home"`);
+    await until(`${visible(".guide")}.length === 1`);
+    await run(`document.querySelector(".guide .next-hide").click()`);
+    await send("Page.reload");
+    await until(`${visible(".home-first-run")}.length === 1`);
+    assert.equal(await run(`${visible(".guide")}.length`), 0);
+    await run(`Alpine.$data(document.querySelector("[x-data]")).setGuide(true)`);
+    await until(`${visible(".guide")}.length === 1`);
+  });
+});
+
+test("a stopped WSL system is read when the user asks", async () => {
+  const home = path.join(work, "wsl-user");
+  const folder = path.join(home, "wsl", "Ubuntu", "home", "ann", ".claude", "projects", "-home-ann-app");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(home, "wsl", "Ubuntu.stopped"), "");
+  const entry = {
+    type: "assistant", sessionId: "s", cwd: "/home/ann/app", requestId: "r", timestamp: "2026-01-05T10:00:00.000Z",
+    message: { id: "m", role: "assistant", model: "house-model", content: "Synthetic text", usage: { input_tokens: 100, output_tokens: 10 } },
+  };
+  fs.writeFileSync(path.join(folder, "s.jsonl"), JSON.stringify(entry) + "\n");
+  await onServer(isolated(home), [], async () => {
+    await open("#/home");
+    await until(`${visible(".wsl-note")}[0]?.innerText.includes("Ubuntu (WSL) is not running")`);
+    await click("Start and read");
+    await until(`${visible(".usage-page")}.length === 1 && !${visible(".wsl-note")}.length`);
+    // The command for that agent runs in Linux.
+    const commands = await run(`${visible(".guide-command")}.map((e) => e.innerText).join()`);
+    if (process.platform === "win32") assert.match(commands, /^Claude Code in Ubuntu[^]*claude mcp add palinex -- "\/mnt\//);
+    await open("#/settings");
+    await until(`${visible(".wsl-item")}[0]?.innerText.includes("Running")`);
+  });
+});
+
+test("the first scan shows progress, then the results", async () => {
+  const home = path.join(work, "first-scan");
+  const folder = path.join(home, ".claude", "projects", "-work-demo");
+  fs.mkdirSync(folder, { recursive: true });
+  const sessions = 60;
+  for (let s = 0; s < sessions; s++) {
+    const entries = Array.from({ length: 40 }, (_, i) => ({
+      type: i % 2 ? "assistant" : "user", sessionId: `s${s}`, cwd: "/work/demo", uuid: `${s}-${i}`, requestId: `r${s}-${i}`,
+      timestamp: `2026-01-05T10:00:${String(i).padStart(2, "0")}.000Z`,
+      message: { id: `m${s}-${i}`, role: i % 2 ? "assistant" : "user", model: "house-model", content: "Synthetic text", usage: { input_tokens: 100, output_tokens: 10 } },
+    }));
+    fs.writeFileSync(path.join(folder, `s${s}.jsonl`), entries.map((e) => JSON.stringify(e) + "\n").join(""));
+  }
+  // The page opens first, so the test sees the scan from its start.
+  await onServer(isolated(home), ["--no-scan"], async () => {
+    await open("#/home");
+    await until(`${visible(".home-first-run button")}.length === 1`);
+    // Record what is on the page at each change, however fast the scan is.
+    await run(`(() => {
+      window.seen = [];
+      const look = () => {
+        const app = Alpine.$data(document.querySelector("[x-data]"));
+        if (!app.firstScanRunning()) return;
+        window.seen.push({
+          usage: ${visible(".usage-page")}.length,
+          card: ${visible(".home-first-run")}[0]?.innerText || "",
+          rescan: ${visible(".topbar button")}.some((b) => b.innerText.includes("Rescan")),
+        });
+      };
+      new MutationObserver(look).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    })()`);
+    await click("Scan now");
+    await until(`${visible(".usage-page")}.length === 1 && !${visible(".home-first-run")}.length`);
+    const app = `Alpine.$data(document.querySelector("[x-data]"))`;
+    assert.equal(await run(`${app}.overview.total_sessions`), sessions);
+    // Only the agent that was found, with the path of the program that runs.
+    const commands = await run(`${visible(".guide-command code")}.map((e) => e.innerText)`);
+    assert.equal(commands.length, 1);
+    assert.ok(commands[0].startsWith("claude ") && commands[0].includes(`"${path.resolve(exe)}"`), commands[0]);
+    assert.equal(await run(`document.documentElement.scrollWidth <= innerWidth`), true);
+    const seen = (await run("window.seen")).slice(1);
+    assert.ok(seen.length > 0, "the scan ended before the page showed it");
+    assert.ok(seen.every((s) => s.usage === 0), "partial usage was visible");
+    assert.ok(seen.some((s) => /read so far/.test(s.card) && !s.rescan));
+  });
 });
 
 test("Trends replaces the old tabs and keeps the range in the link", async () => {
@@ -317,17 +447,70 @@ test("Trends works on every range, counts requests and filters on a click", asyn
   await until(`${visible(".tr-focus")}.length === 0 && !location.hash.includes("show=")`);
 });
 
-test("Trends shows thin history honestly and the demo has commits", async () => {
+test("Trends shows thin history honestly, and commits", async () => {
   await open("#/activity?range=30d&vs=6m");
   await until(`document.querySelector("#trends-root[data-ready]") && ${visible(".tr-lead")}.length === 1`);
   assert.match(await run(`${visible(".tr-empty")}.map((e) => e.innerText).join(" ")`), /Almost nothing was recorded then/);
 
-  // The demo has synthetic commits in the last 30 days.
+  // There are synthetic commits in the last 30 days.
   await open("#/activity?range=30d&vs=off");
   await until(`document.querySelector("#trends-root[data-ready]") && ${visible(".tr-lead")}.length === 1`);
   const text = await run(`document.querySelector("#trends-root").innerText`);
   assert.match(text, /commits are linked to an agent/);
   assert.match(text, /acme-api|py-billing|web-console/);
+});
+
+test("a session reads as messages and tool calls, and its log cannot run code", async () => {
+  const home = path.join(work, "home");
+  const folder = path.join(home, ".claude", "projects", "-work-demo");
+  const attack = "<img src=x onerror=window.hacked=1><script>window.hacked=1</script>";
+  const entry = (agent, second, type, content) => ({
+    type, sessionId: "s1", cwd: "/work/demo", gitBranch: "topic", agentId: agent, isSidechain: agent !== "s1",
+    uuid: agent + second, requestId: "r" + agent + second, timestamp: `2026-01-05T10:00:0${second}.000Z`,
+    message: { id: "m" + agent + second, role: type, model: "house-model", content, usage: { input_tokens: 100, output_tokens: 10 } },
+  });
+  const write = (file, entries) => {
+    fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
+    fs.writeFileSync(path.join(folder, file), entries.map((e) => JSON.stringify(e) + "\n").join(""));
+  };
+  write("s1.jsonl", [
+    entry("s1", 1, "user", "Fix the parser " + attack),
+    entry("s1", 2, "assistant", [
+      { type: "text", text: "**Two** steps:\n\n- " + attack + "\n- [link](javascript:window.hacked=1)" },
+      { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/work/demo/a.rs", old_string: "old " + attack, new_string: "new" } },
+      { type: "tool_use", id: "t2", name: "Agent", input: { description: "Look " + attack, prompt: "Look" } },
+    ]),
+    entry("s1", 5, "user", [{ type: "tool_result", tool_use_id: "t1", content: attack + "x".repeat(60_000) + "THE END" }]),
+    entry("s1", 6, "user", [{ type: "tool_result", tool_use_id: "t2", content: "Found" }]),
+  ]);
+  write("s1/subagents/agent-a1.jsonl", [entry("a1", 3, "user", "Look at " + attack), entry("a1", 4, "assistant", [{ type: "text", text: "Found" }])]);
+
+  const env = isolated(home);
+  assert.equal(spawnSync(exe, ["scan"], { env }).status, 0);
+  const own = spawn(exe, ["--no-open", "--no-scan", "--port", "0"], { env });
+  try {
+    const at = await printed(own.stdout, /(http:\/\/[\d.]+:\d+)/);
+    await send("Page.navigate", { url: at + "/#/sessions/claude:s1" });
+    await until(`${visible(".session-row")}.length === 1`);
+    await click("1 subagent");
+    await until(`${visible(".session-child .session-row")}.length === 1`);
+
+    await until(`${visible(".event-stream .call")}.length === 2`);
+    assert.match(await run(`document.querySelector(".detail-header").innerText`), /no price[\s\S]*topic/);
+    assert.equal(await run(`${visible(".md strong")}[0].innerText`), "Two");
+    assert.equal(await run(`${visible(".call-together")}.length`), 1);
+    await run(`${visible(".call .tool-toggle")}[0].click()`);
+    await until(`${visible(".diff-del")}.length === 1 && ${visible(".diff-add")}.length === 1`);
+    await run(`${visible(".call-body .link-btn")}.find((b) => b.innerText.startsWith("Show all")).click()`);
+    await until(`${visible(".call-body")}[0].innerText.includes("THE END")`);
+    await run(`${visible(".call-child")}[0].click()`);
+    await until(`${visible(".detail-header")}[0].innerText.includes("Subagent of")`);
+    await sleep(300);
+    assert.equal(await run("window.hacked"), undefined);
+    assert.equal(await run(`document.querySelectorAll(".event-stream img, .event-stream script, .event-stream a[href^=javascript]").length`), 0);
+  } finally {
+    own.kill();
+  }
 });
 
 test("every page opens without an error", async () => {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::inference::{CancellationToken, SemanticBackend};
 use crate::server::{run_read_only, AppState};
 
-use super::attribution::{get_harness_attribution, HarnessAttributionResponse};
+use super::attribution::get_harness_attribution;
 use super::builder::{
     benchmark_requires_execution_check, export_benchmark, generate_benchmark_from_session,
     generate_benchmark_nl, get_benchmark_detail, import_benchmark, list_benchmarks,
@@ -1357,23 +1357,24 @@ pub struct HarnessAttributionQuery {
 
 async fn api_harness_attribution(
     State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
     Query(q): Query<HarnessAttributionQuery>,
 ) -> Response {
     let kind = q.range.unwrap_or_default();
-    match crate::server::run_ranged(state.db.clone(), &kind, move |conn| {
-        get_harness_attribution(
-            conn,
-            q.from.as_deref(),
-            q.to.as_deref(),
-            q.project_id,
-            q.min_sessions.unwrap_or(2),
-        )
+    match crate::reports::respond(&state, &uri, &kind, move |conn, maker, key| {
+        maker.report(conn, key, || {
+            get_harness_attribution(
+                conn,
+                q.from.as_deref(),
+                q.to.as_deref(),
+                q.project_id,
+                q.min_sessions.unwrap_or(2),
+            )
+        })
     })
     .await
     {
-        Ok(response) => {
-            (StatusCode::OK, Json::<HarnessAttributionResponse>(response)).into_response()
-        }
+        Ok(response) => response,
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1643,14 +1644,20 @@ mod tests {
                 InferenceConfig::default(),
             )
         };
+        let config = AppConfig::default();
+        let scan_status = Arc::default();
+        let writer = crate::engine::queue::Writer::start(
+            db.clone(),
+            config.clone(),
+            Arc::clone(&scan_status),
+            None,
+        );
         Arc::new(AppState {
             db,
             fireworks_client: Arc::new(std::sync::RwLock::new(fireworks)),
-            config: AppConfig::default(),
-            scan_status: Arc::new(std::sync::Mutex::new(
-                crate::server::ScanRuntimeStatus::default(),
-            )),
-            demo_mode: false,
+            config,
+            scan_status,
+            writer,
         })
     }
 
@@ -1722,6 +1729,7 @@ mod tests {
         }
         let resp = api_harness_attribution(
             State(state),
+            axum::http::Uri::from_static("/api/analytics/harness-attribution"),
             Query(HarnessAttributionQuery {
                 range: None,
                 from: None,

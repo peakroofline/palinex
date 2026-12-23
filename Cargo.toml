@@ -1,9 +1,13 @@
 [package]
 name = "palinex"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Local-first AI programming intelligence & verifiable environment reconstruction"
 license = "MIT"
+
+[features]
+# The Windows app: tray icon and window. Other systems ignore it.
+desktop = ["dep:tauri", "dep:tauri-build", "dep:winreg"]
 
 [dependencies]
 anyhow = "1.0"
@@ -11,8 +15,9 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "5.0"
 mime_guess = "2.0"
+notify = "9.0.1"
 rand = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8.5"
 serde = { version = "1.0", features = ["derive"] }
@@ -23,6 +28,13 @@ toml = "0.8"
 walkdir = "2.5"
 webbrowser = "1.0"
 zstd = "0.14"
+
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2.13", optional = true, default-features = false, features = ["tray-icon", "wry"] }
+winreg = { version = "0.56", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-build = { version = "2.8", optional = true, default-features = false }
 
 [profile.release]
 opt-level = 3

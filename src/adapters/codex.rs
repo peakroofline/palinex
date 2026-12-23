@@ -1,23 +1,21 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::{
     codex_usage::{self, Request},
-    file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent, ParsedSession,
-    ScanSummary,
+    content_text, file_needs_indexing,
+    growing::{Checkpoint, Lines},
+    mark_file_indexed, message_text, persist_session_from, ParsedEvent, ParsedSession, ScanSummary,
 };
 
-pub fn index_codex_dir(
-    conn: &mut Connection,
-    root: &Path,
-    summary: &mut ScanSummary,
-) -> Result<()> {
+/// Every log below `root`, with its name.
+fn logs(root: &Path) -> Vec<(String, PathBuf)> {
     // Codex moves old sessions to a folder next to the current ones, and
     // compresses logs it no longer writes to.
     let archive = root
@@ -25,38 +23,81 @@ pub fn index_codex_dir(
         .filter(|_| root.ends_with("sessions"))
         .map(|home| home.join("archived_sessions"))
         .filter(|archive| archive.is_dir());
-    let mut seen = HashSet::new();
-    for entry in std::iter::once(root.to_path_buf())
+    std::iter::once(root.to_path_buf())
         .chain(archive)
         .flat_map(|folder| WalkDir::new(folder).max_depth(5).sort_by_file_name())
         .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        let Some(name) = session_name(path).filter(|_| path.is_file()) else {
-            continue;
-        };
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| Some((session_name(e.path())?, e.into_path())))
+        .collect()
+}
+
+/// Logs name another session by its thread id, the end of its file name.
+fn threads(files: &[(String, PathBuf)]) -> HashMap<&str, &str> {
+    files
+        .iter()
+        .filter_map(|(name, _)| Some((name.get(name.len().checked_sub(36)?..)?, name.as_str())))
+        .collect()
+}
+
+pub fn index_codex_dir(
+    conn: &mut Connection,
+    root: &Path,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    let files = logs(root);
+    let threads = threads(&files);
+    let mut seen = HashSet::new();
+    for (name, path) in &files {
         // While a log is moved or compressed, both copies exist.
         if !seen.insert(name) {
             continue;
         }
 
-        let (needs, size, mtime) = match file_needs_indexing(conn, path) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if !needs {
-            summary.files_skipped += 1;
-            continue;
-        }
-
-        if let Err(e) = index_codex_file(conn, path, summary) {
-            summary.errors.push(format!("{}: {}", path.display(), e));
-            continue;
-        }
-
-        mark_file_indexed(conn, path, "codex_cli", size, mtime)?;
-        summary.files_scanned += 1;
+        index_log(conn, path, &threads, &mut None, summary)?;
     }
+    Ok(())
+}
+
+/// Read one log below `root`, if it changed. `point` is where the last read
+/// of a large log ended its earlier part, and gets the place for the next.
+pub fn index_codex_log(
+    conn: &mut Connection,
+    root: &Path,
+    path: &Path,
+    point: &mut Option<Checkpoint<LogState>>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    if point.is_some() {
+        // The start of the log, which can name another session, is known.
+        return index_log(conn, path, &HashMap::new(), point, summary);
+    }
+    let files = logs(root);
+    index_log(conn, path, &threads(&files), point, summary)
+}
+
+fn index_log(
+    conn: &mut Connection,
+    path: &Path,
+    threads: &HashMap<&str, &str>,
+    point: &mut Option<Checkpoint<LogState>>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    let Ok((needs, size, mtime)) = file_needs_indexing(conn, path) else {
+        return Ok(());
+    };
+    if !needs {
+        summary.files_skipped += 1;
+        return Ok(());
+    }
+
+    if let Err(e) = index_codex_file(conn, path, threads, point, summary) {
+        summary.errors.push(format!("{}: {}", path.display(), e));
+        return Ok(());
+    }
+
+    mark_file_indexed(conn, path, "codex_cli", size, mtime)?;
+    summary.files_scanned += 1;
     Ok(())
 }
 
@@ -89,8 +130,46 @@ fn attach_usage(events: &mut Vec<ParsedEvent>, seq: i64, timestamp: &str, reques
     event.speed = request.speed.map(str::to_string);
 }
 
-fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummary) -> Result<()> {
-    let file = File::open(path)?;
+/// The session that started this one. A subagent of a forked session names
+/// both; the thread that started it is the closer link.
+fn parent(meta: &Value, threads: &HashMap<&str, &str>) -> Option<(String, &'static str)> {
+    let (id, kind) = match meta["parent_thread_id"].as_str() {
+        Some(id) => (id, "subagent"),
+        None => (meta["forked_from_id"].as_str()?, "fork"),
+    };
+    let name = threads.get(id).copied().unwrap_or(id);
+    Some((format!("codex:{name}"), kind))
+}
+
+/// What the reader knows at a line.
+#[derive(Clone, Default)]
+pub struct LogState {
+    has_meta: bool,
+    title: Option<String>,
+    cwd: Option<String>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    primary_model: Option<String>,
+    git_branch: Option<String>,
+    git_commit: Option<String>,
+    parent: Option<(String, &'static str)>,
+    usage: codex_usage::Reader,
+}
+
+fn index_codex_file(
+    conn: &mut Connection,
+    path: &Path,
+    threads: &HashMap<&str, &str>,
+    point: &mut Option<Checkpoint<LogState>>,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    let earlier = point.take();
+    let opened = earlier.and_then(|p| p.open(conn, path).map(|file| (p, file)));
+    let (earlier, file) = match opened {
+        Some((point, file)) => (Some(point), file),
+        None => (None, File::open(path)?),
+    };
+    let (offset, line) = earlier.as_ref().map_or((0, 0), |p| (p.offset(), p.lines));
     let reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "zst") {
         Box::new(BufReader::new(zstd::Decoder::new(file)?))
     } else {
@@ -99,24 +178,36 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
 
     let file_stem = session_name(path).unwrap_or_else(|| "unknown".to_string());
 
-    let session_id = format!("codex:{file_stem}");
-    let mut title: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut started_at: Option<String> = None;
-    let mut ended_at: Option<String> = None;
-    let mut primary_model: Option<String> = None;
+    let mut session = ParsedSession::new(format!("codex:{file_stem}"), "codex_cli");
+    let mut state = match &earlier {
+        Some(point) => point.state.clone(),
+        None => LogState::default(),
+    };
+    // The place of the last user message, with the number of events before it.
+    let mut last_user: Option<((u64, usize), LogState, usize)> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
-    let mut usage = codex_usage::Reader::default();
+    let mut lines = Lines::new(reader, offset, line);
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else { continue };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    while let Some((place, val)) = lines.next_json() {
+        let idx = place.1;
+        if val["type"] == "response_item"
+            && val["payload"]["type"] == "message"
+            && val["payload"]["role"] == "user"
+        {
+            last_user = Some((place, state.clone(), events.len()));
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+        let LogState {
+            has_meta,
+            title,
+            cwd,
+            started_at,
+            ended_at,
+            primary_model,
+            git_branch,
+            git_commit,
+            parent: session_parent,
+            usage,
+        } = &mut state;
 
         let ts = val
             .get("timestamp")
@@ -124,9 +215,9 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
             .map(|s| s.to_string());
         if let Some(ref t) = ts {
             if started_at.is_none() {
-                started_at = Some(t.clone());
+                *started_at = Some(t.clone());
             }
-            ended_at = Some(t.clone());
+            *ended_at = Some(t.clone());
         }
 
         for request in usage.read(&val) {
@@ -137,15 +228,22 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
         let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = val.get("payload").unwrap_or(&val);
 
+        // A fork also has the start record of the session it came from.
+        if rec_type == "session_meta" && !std::mem::replace(has_meta, true) {
+            let git = |key: &str| payload["git"][key].as_str().map(str::to_string);
+            *git_branch = git("branch");
+            *git_commit = git("commit_hash");
+            *session_parent = parent(payload, threads);
+        }
         if rec_type == "session_meta" || rec_type == "turn_context" {
             if cwd.is_none() {
                 if let Some(c) = payload.get("cwd").and_then(|v| v.as_str()) {
-                    cwd = Some(c.to_string());
+                    *cwd = Some(c.to_string());
                 }
             }
             if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
                 if !m.trim().is_empty() {
-                    primary_model = Some(m.to_string());
+                    *primary_model = Some(m.to_string());
                 }
             }
             continue;
@@ -153,15 +251,15 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
 
         if rec_type == "response_item" {
             let ptype = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if ptype == "message" {
+            if ptype == "message" || ptype == "agent_message" {
                 let role = payload
                     .get("role")
                     .and_then(|v| v.as_str())
                     .unwrap_or("assistant")
                     .to_string();
-                let text = extract_codex_text(payload.get("content"));
+                let text = message_text(&payload["content"]);
                 if role == "user" && title.is_none() && !text.trim().is_empty() {
-                    title = Some(
+                    *title = Some(
                         text.lines()
                             .next()
                             .unwrap_or("")
@@ -170,27 +268,40 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                             .collect(),
                     );
                 }
-                let mut ev = ParsedEvent::new(
-                    (idx + 1) as i64,
-                    &role,
-                    "message",
-                    text.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new((idx + 1) as i64, &role, "message", text);
                 ev.timestamp = ts;
                 ev.model = primary_model.clone();
                 events.push(ev);
-            } else if ptype == "function_call" || ptype == "custom_tool_call" {
-                let tname = payload
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
+            } else if ptype == "reasoning" {
+                // Most reasoning is encrypted. Some models add a summary.
+                let text = [&payload["summary"], &payload["content"]]
+                    .map(content_text)
+                    .join("\n");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let mut ev =
+                    ParsedEvent::new((idx + 1) as i64, "assistant", "thinking", text.trim());
+                ev.timestamp = ts;
+                ev.model = primary_model.clone();
+                events.push(ev);
+            } else if matches!(
+                ptype,
+                "function_call" | "custom_tool_call" | "tool_search_call" | "web_search_call"
+            ) {
+                // Searches have no name; their type says what they are.
+                let tname = payload["name"]
+                    .as_str()
+                    .unwrap_or(ptype.trim_end_matches("_call"))
                     .to_string();
-                let args = payload
-                    .get("arguments")
-                    .or_else(|| payload.get("input"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let args = ["arguments", "input", "action"]
+                    .iter()
+                    .find_map(|key| payload.get(*key))
+                    .map(|args| match args {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
                 let call_id = payload
                     .get("call_id")
                     .or_else(|| payload.get("callId"))
@@ -198,20 +309,19 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
-                let mut ev = ParsedEvent::new(
-                    (idx + 1) as i64,
-                    "assistant",
-                    "tool_use",
-                    args.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new((idx + 1) as i64, "assistant", "tool_use", args);
                 ev.timestamp = ts;
                 ev.model = primary_model.clone();
                 ev.tool_name = Some(tname);
                 ev.tool_call_id = call_id;
                 events.push(ev);
-            } else if ptype == "function_call_output" || ptype == "custom_tool_call_output" {
-                let out_str = payload.get("output").and_then(|v| v.as_str()).unwrap_or("");
-                let is_err = codex_output_is_error(payload, out_str);
+            } else if matches!(
+                ptype,
+                "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+            ) {
+                let output = payload.get("output").unwrap_or(&payload["tools"]);
+                let out_str = content_text(output);
+                let is_err = codex_output_is_error(payload, &out_str);
                 let call_id = payload
                     .get("call_id")
                     .or_else(|| payload.get("callId"))
@@ -219,12 +329,7 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
-                let mut ev = ParsedEvent::new(
-                    (idx + 1) as i64,
-                    "tool",
-                    "tool_result",
-                    out_str.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new((idx + 1) as i64, "tool", "tool_result", out_str);
                 ev.timestamp = ts;
                 ev.model = primary_model.clone();
                 ev.tool_result_for = call_id;
@@ -238,16 +343,32 @@ fn index_codex_file(conn: &mut Connection, path: &Path, summary: &mut ScanSummar
         return Ok(());
     }
 
-    let mut session = ParsedSession::new(session_id, "codex_cli");
     session.file_path = Some(path.to_string_lossy().to_string());
-    session.title = title.or_else(|| Some(format!("Codex {file_stem}")));
-    session.cwd = cwd;
-    session.primary_model = primary_model;
-    session.started_at = started_at;
-    session.ended_at = ended_at;
+    session.title = state.title.or_else(|| Some(format!("Codex {file_stem}")));
+    session.cwd = state.cwd;
+    session.primary_model = state.primary_model;
+    session.started_at = state.started_at;
+    session.ended_at = state.ended_at;
+    session.git_branch = state.git_branch;
+    session.git_commit = state.git_commit;
+    session.parent = state.parent;
     session.events = events;
 
-    persist_parsed_session(conn, session, summary)
+    let id = session.id.clone();
+    let next = persist_session_from(
+        conn,
+        session,
+        earlier.as_ref().map(|p| &p.earlier),
+        last_user.as_ref().map(|u| u.2),
+        summary,
+    )?;
+    *point = match (last_user, next) {
+        (Some((place, state, _)), Some(next)) => {
+            Checkpoint::new(path, &id, place, state, next, HashSet::new())
+        }
+        _ => earlier,
+    };
+    Ok(())
 }
 
 fn codex_output_is_error(payload: &Value, output: &str) -> bool {
@@ -286,24 +407,6 @@ fn codex_output_is_error(payload: &Value, output: &str) -> bool {
         }
     }
     false
-}
-
-fn extract_codex_text(content: Option<&Value>) -> String {
-    let Some(c) = content else {
-        return String::new();
-    };
-    if let Some(s) = c.as_str() {
-        return s.to_string();
-    }
-    let mut parts = Vec::new();
-    if let Some(arr) = c.as_array() {
-        for item in arr {
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                parts.push(t.to_string());
-            }
-        }
-    }
-    parts.join("\n")
 }
 
 #[cfg(test)]

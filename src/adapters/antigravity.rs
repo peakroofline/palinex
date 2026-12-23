@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use super::antigravity_usage::{self, Conversation, Request};
 use super::{
-    file_needs_indexing, fingerprint_changed, mark_file_indexed, mark_fingerprint_indexed,
-    normalize_model_name, open_external_sqlite_readonly, persist_parsed_session, ParsedEvent,
-    ParsedSession, ScanSummary,
+    content_text, file_needs_indexing, fingerprint_changed, mark_file_indexed,
+    mark_fingerprint_indexed, normalize_model_name, open_external_sqlite_readonly,
+    persist_parsed_session, ParsedEvent, ParsedSession, ScanSummary,
 };
 
 /// The apps that keep conversations in this format, side by side in
@@ -110,6 +110,8 @@ pub fn index_antigravity_dir(
             .and_then(|d| d.title.clone())
             .or_else(|| Some(format!("Antigravity {id}")));
         session.cwd = detail.and_then(|d| d.workspace.clone());
+        session.parent = detail.and_then(ConversationDetail::parent);
+        session.project_missing_reason = Some("usage_only_log");
         session.events = antigravity_usage::attach(Vec::new(), &conversation.requests);
         persist_parsed_session(conn, session, summary)?;
         mark_usage_indexed(conn, Some(&conversation))?;
@@ -152,6 +154,14 @@ fn mark_usage_indexed(conn: &Connection, conversation: Option<&Conversation>) ->
 struct ConversationDetail {
     title: Option<String>,
     workspace: Option<String>,
+    parent: Option<String>,
+}
+
+impl ConversationDetail {
+    fn parent(&self) -> Option<(String, &'static str)> {
+        let id = self.parent.as_ref()?;
+        Some((format!("antigravity:{id}"), "subagent"))
+    }
 }
 
 /// Titles and workspaces from the apps' own conversation lists. Transcripts
@@ -171,6 +181,17 @@ fn conversation_details(apps: &[PathBuf]) -> HashMap<String, ConversationDetail>
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         };
+        let read_parents = || -> Result<HashMap<String, String>> {
+            let db = open_external_sqlite_readonly(&path)?;
+            let mut stmt = db.prepare(
+                "SELECT conversation_id, parent_conversation_id FROM conversation_summaries
+                 WHERE parent_conversation_id != ''",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        // Older versions do not have this column.
+        let mut parents = read_parents().unwrap_or_default();
         // Optional information: an unknown layout only loses the titles.
         for (id, title, preview, uris) in read().unwrap_or_default() {
             let title = [title, preview]
@@ -181,14 +202,20 @@ fn conversation_details(apps: &[PathBuf]) -> HashMap<String, ConversationDetail>
                 .unwrap_or_default()
                 .first()
                 .and_then(|uri| path_from_uri(uri));
-            details.insert(id, ConversationDetail { title, workspace });
+            let parent = parents.remove(&id);
+            let detail = ConversationDetail {
+                title,
+                workspace,
+                parent,
+            };
+            details.insert(id, detail);
         }
     }
     details
 }
 
 /// `file:///c%3A/work/my%20app` to `c:/work/my app`.
-fn path_from_uri(uri: &str) -> Option<String> {
+pub(super) fn path_from_uri(uri: &str) -> Option<String> {
     let encoded = uri.strip_prefix("file://")?.as_bytes();
     let mut bytes = Vec::with_capacity(encoded.len());
     let mut i = 0;
@@ -214,7 +241,12 @@ fn index_antigravity_file(
     detail: Option<&ConversationDetail>,
     summary: &mut ScanSummary,
 ) -> Result<()> {
-    let file = File::open(path)?;
+    // `transcript.jsonl` has long texts cut. The app writes a complete copy next
+    // to it.
+    let full = path.with_file_name("transcript_full.jsonl");
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let complete = size(&full) >= size(path);
+    let file = File::open(if complete { &full } else { path })?;
     let reader = BufReader::new(file);
     let session_id = format!("antigravity:{conversation_id}");
 
@@ -237,7 +269,16 @@ fn index_antigravity_file(
             continue;
         };
         let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if rec_type == "SYSTEM_MESSAGE" {
+        // What the app tells the model by itself.
+        const APP_NOTES: [&str; 6] = [
+            "SYSTEM_MESSAGE",
+            "CHECKPOINT",
+            "CONVERSATION_HISTORY",
+            "EPHEMERAL_MESSAGE",
+            "DIRECTORY_RULES",
+            "KNOWLEDGE_ARTIFACTS",
+        ];
+        if rec_type.is_empty() || APP_NOTES.contains(&rec_type) {
             continue;
         }
         if cwd.is_none() {
@@ -278,12 +319,7 @@ fn index_antigravity_file(
                 }
                 pending_tool_calls.clear();
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "user",
-                    "message",
-                    text.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "user", "message", text);
                 ev.timestamp = ts;
                 events.push(ev);
             }
@@ -345,13 +381,17 @@ fn index_antigravity_file(
                     .cloned()
                     .unwrap_or_default();
 
+                let thinking = val["thinking"].as_str().unwrap_or_default();
+                if !thinking.trim().is_empty() {
+                    seq += 1;
+                    let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking);
+                    ev.timestamp = ts.clone();
+                    ev.model = model.clone();
+                    events.push(ev);
+                }
+
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "message",
-                    content.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "message", content);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
                 ev.input_tokens = input_tokens;
@@ -383,12 +423,7 @@ fn index_antigravity_file(
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| format!("antigravity:call:{}", seq + 1));
                     seq += 1;
-                    let mut use_ev = ParsedEvent::new(
-                        seq,
-                        "assistant",
-                        "tool_use",
-                        args.chars().take(4_000).collect::<String>(),
-                    );
+                    let mut use_ev = ParsedEvent::new(seq, "assistant", "tool_use", args);
                     use_ev.timestamp = ts.clone();
                     use_ev.model = model.clone();
                     use_ev.tool_name = Some(name);
@@ -397,36 +432,43 @@ fn index_antigravity_file(
                     pending_tool_calls.push_back(call_id);
                 }
             }
-            "GENERIC" => {
+            // Each tool has its own type. Tools without one use GENERIC.
+            _ => {
                 let exit_code = val.get("exit_code").or_else(|| val.get("exitCode"));
-                let is_error = match exit_code {
-                    Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-                    Some(Value::String(s)) => {
-                        s.trim().parse::<i64>().map(|n| n != 0).unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                let content = extract_content(
+                let failed = !val["error"].is_null()
+                    || rec_type == "ERROR_MESSAGE"
+                    || matches!(val["status"].as_str(), Some("ERROR" | "INVALID"));
+                let is_error = failed
+                    || match exit_code {
+                        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+                        Some(Value::String(s)) => {
+                            s.trim().parse::<i64>().map(|n| n != 0).unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                let mut content = extract_content(
                     val.get("content")
                         .or_else(|| val.get("output"))
                         .or_else(|| val.get("result"))
                         .or_else(|| val.get("text")),
                 );
+                if content.trim().is_empty() {
+                    content = content_text(&val["error"]);
+                }
                 // Pair results in FIFO order with pending calls from the preceding planner response.
                 let result_for = pending_tool_calls.pop_front();
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "tool",
-                    "tool_result",
-                    content.chars().take(4_000).collect::<String>(),
-                );
+                let (role, kind) = if rec_type == "ERROR_MESSAGE" && result_for.is_none() {
+                    ("system", "message")
+                } else {
+                    ("tool", "tool_result")
+                };
+                let mut ev = ParsedEvent::new(seq, role, kind, content);
                 ev.timestamp = ts;
                 ev.is_error = is_error;
                 ev.tool_result_for = result_for;
                 events.push(ev);
             }
-            _ => {}
         }
     }
 
@@ -451,6 +493,7 @@ fn index_antigravity_file(
         .or_else(|| detail.and_then(|d| d.title.clone()))
         .or_else(|| Some(format!("Antigravity {conversation_id}")));
     session.cwd = cwd.or_else(|| detail.and_then(|d| d.workspace.clone()));
+    session.parent = detail.and_then(ConversationDetail::parent);
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;
@@ -676,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn indexes_synthetic_antigravity_transcript_and_skips_full() {
+    fn indexes_the_longer_of_two_antigravity_transcripts() {
         let dir =
             std::env::temp_dir().join(format!("palinex_antigravity_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,14 +1,15 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::{
-    file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent, ParsedSession,
-    ScanSummary,
+    content_text, file_needs_indexing, mark_file_indexed, persist_parsed_session, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
 pub fn index_copilot_dir(
@@ -135,6 +136,10 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
     let mut primary_model: Option<String> = None;
     let mut events: Vec<ParsedEvent> = Vec::new();
     let mut seq = 0i64;
+    let mut context = &Value::Null;
+    let mut current_model: Option<String> = None;
+    // Output tokens of the replies since the last shutdown, by model.
+    let mut counted: HashMap<String, i64> = HashMap::new();
 
     for val in &values {
         let ev_type = val
@@ -160,17 +165,60 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string());
+        for key in ["selectedModel", "currentModel", "newModel"] {
+            if let Some(name) = data[key].as_str().filter(|s| !s.trim().is_empty()) {
+                current_model = Some(name.to_string());
+            }
+        }
+        let model = model.or_else(|| current_model.clone());
         if primary_model.is_none() {
             primary_model = model.clone();
         }
 
         match ev_type {
+            "session.start" | "session.resume" if data["context"].is_object() => {
+                context = &data["context"];
+            }
+            "session.error" => {
+                seq += 1;
+                let mut ev =
+                    ParsedEvent::new(seq, "system", "message", content_text(&data["message"]));
+                ev.timestamp = ts;
+                ev.is_error = true;
+                events.push(ev);
+            }
+            // Replies only name their output. The rest comes at the end.
+            "session.shutdown" => {
+                for (model, metrics) in data["modelMetrics"].as_object().into_iter().flatten() {
+                    let count = |name: &str| metrics["usage"][name].as_i64().unwrap_or(0);
+                    let (read, write) = (count("cacheReadTokens"), count("cacheWriteTokens"));
+                    let known = counted.remove(model).unwrap_or(0);
+                    seq += 1;
+                    let mut ev = ParsedEvent::new(seq, "assistant", "usage", "");
+                    ev.timestamp = ts.clone();
+                    ev.model = Some(model.clone());
+                    // Input includes the cached part.
+                    ev.input_tokens = (count("inputTokens") - read - write).max(0);
+                    ev.output_tokens = (count("outputTokens") - known).max(0);
+                    ev.cache_read_tokens = read;
+                    ev.cache_write_tokens = write;
+                    if ev.has_tokens() {
+                        events.push(ev);
+                    } else {
+                        seq -= 1;
+                    }
+                }
+                counted.clear();
+            }
             "user.message" | "user.turn_start" => {
                 let text = extract_text(
                     data.get("content")
                         .or_else(|| data.get("text"))
                         .or_else(|| data.get("message")),
                 );
+                if text.trim().is_empty() {
+                    continue;
+                }
                 if title.is_none() && !text.trim().is_empty() {
                     title = Some(
                         text.lines()
@@ -182,12 +230,7 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                     );
                 }
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "user",
-                    "message",
-                    text.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "user", "message", text);
                 ev.timestamp = ts;
                 ev.model = model;
                 events.push(ev);
@@ -198,14 +241,28 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                         .or_else(|| data.get("text"))
                         .or_else(|| data.get("message")),
                 );
-                let (in_tok, out_tok, cache_r, cache_w) = extract_usage(data);
+                let (in_tok, mut out_tok, cache_r, cache_w) = extract_usage(data);
+                if let Some(output) = data["outputTokens"].as_i64().filter(|_| out_tok == 0) {
+                    out_tok = output;
+                    let model = model.clone().unwrap_or_default();
+                    *counted.entry(model).or_default() += output;
+                }
+                let thinking = data["reasoningText"].as_str().unwrap_or_default();
+                if !thinking.trim().is_empty() {
+                    seq += 1;
+                    let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking);
+                    ev.timestamp = ts.clone();
+                    ev.model = model.clone();
+                    events.push(ev);
+                }
+                // Turns begin and end with records that have no text.
+                let blank = text.trim().is_empty();
+                if blank && [in_tok, out_tok, cache_r, cache_w] == [0; 4] {
+                    continue;
+                }
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "message",
-                    text.chars().take(16_000).collect::<String>(),
-                );
+                let kind = if blank { "usage" } else { "message" };
+                let mut ev = ParsedEvent::new(seq, "assistant", kind, text);
                 ev.timestamp = ts;
                 ev.model = model;
                 ev.input_tokens = in_tok;
@@ -239,12 +296,7 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "assistant",
-                    "tool_use",
-                    args.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "tool_use", args);
                 ev.timestamp = ts;
                 ev.model = model;
                 ev.tool_name = Some(name);
@@ -256,7 +308,8 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                     .get("result")
                     .or_else(|| data.get("output"))
                     .or_else(|| data.get("content"))
-                    .map(value_to_text)
+                    .or_else(|| data.get("error").map(|e| e.get("message").unwrap_or(e)))
+                    .map(content_text)
                     .unwrap_or_default();
                 let is_err = data
                     .get("success")
@@ -281,12 +334,7 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    "tool",
-                    "tool_result",
-                    out.chars().take(4_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "tool", "tool_result", out);
                 ev.timestamp = ts;
                 ev.model = model;
                 ev.tool_result_for = call_id;
@@ -301,12 +349,20 @@ fn index_copilot_file(conn: &mut Connection, path: &Path, summary: &mut ScanSumm
         return Ok(());
     }
 
-    let cwd = find_workspace_yaml(path).and_then(|p| parse_workspace_yaml(&p));
+    let logged = |keys: [&str; 2]| {
+        let mut values = keys.iter().filter_map(|key| context[*key].as_str());
+        let value = values.find(|s| !s.trim().is_empty());
+        value.map(str::to_string)
+    };
+    let cwd = logged(["cwd", "gitRoot"])
+        .or_else(|| find_workspace_yaml(path).and_then(|p| parse_workspace_yaml(&p)));
 
     let mut session = ParsedSession::new(format!("copilot:{uuid}"), "copilot_cli");
     session.file_path = Some(path.to_string_lossy().to_string());
     session.title = title;
     session.cwd = cwd;
+    session.git_branch = logged(["branch", "gitBranch"]);
+    session.git_commit = logged(["headCommit", "gitCommit"]);
     session.primary_model = primary_model;
     session.started_at = started_at;
     session.ended_at = ended_at;

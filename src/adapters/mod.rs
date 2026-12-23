@@ -7,45 +7,52 @@ pub mod codex_usage;
 pub mod copilot_cli;
 pub mod cursor;
 pub mod deepseek_dsh;
+#[cfg(test)]
+mod full_index_tests;
 pub mod gemini;
+pub mod growing;
 pub mod hermes;
 pub mod mistral_vibe;
 pub mod opencode;
 pub mod pi;
+pub mod store;
+pub mod t3_code;
+mod text;
+mod title;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::config::AppConfig;
 use crate::discovery::{
-    discover_sources, normalize_project_root, upsert_project_for_cwd, upsert_sources,
+    discover_sources, normalize_project_root, read_git_head, upsert_project_for_cwd, upsert_sources,
 };
 use crate::pricing;
 use crate::provenance;
 
-pub const PARSER_VERSION: i64 = 5;
+pub use text::{content_text, message_text};
+
+pub const PARSER_VERSION: i64 = 10;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 32 * 1024;
 
 /// Parser version recorded in `file_index` for a given source. All sources
-/// currently share [`PARSER_VERSION`]; source-specific overrides can be added
-/// here later without breaking existing callers.
-pub fn source_parser_version(source_name: &str) -> i64 {
-    match source_name {
-        // 7: a response copied into a resumed session is counted once; Cursor
-        // bubbles read ISO dates and ignore monotonic timing values.
-        "claude_code" | "cursor" => 7,
-        // 8: usage is read the way T3 Code reads it.
-        "codex_cli" | "opencode" | "antigravity" | "gemini_cli" => 8,
-        _ => PARSER_VERSION,
-    }
+/// share [`PARSER_VERSION`]; add a source here when only its reader changes.
+/// 7: a response copied into a resumed session is counted once; Cursor bubbles
+/// read ISO dates and ignore monotonic timing values.
+/// 8: usage is read the way T3 Code reads it.
+/// 9: full text, thinking, and links to parent sessions, git and tool results.
+/// 10: the request of the user comes before the text that T3 Code adds.
+pub fn source_parser_version(_source_name: &str) -> i64 {
+    PARSER_VERSION
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ScanSummary {
     pub sources_detected: usize,
     pub files_scanned: usize,
@@ -54,9 +61,12 @@ pub struct ScanSummary {
     pub events_indexed: usize,
     pub errors: Vec<String>,
     pub source_stats: Vec<SourceScanStat>,
+    /// Sessions with new or changed events.
+    #[serde(skip)]
+    pub changed: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceScanStat {
     pub source_name: String,
     pub sessions_indexed: usize,
@@ -86,8 +96,11 @@ pub struct ParsedEvent {
     pub seq: i64,
     pub timestamp: Option<String>,
     pub role: String,
+    /// `message`, `thinking`, `tool_use`, `tool_result`, or `usage` for tokens
+    /// that belong to no text.
     pub event_type: String,
     pub model: Option<String>,
+    /// The full text. Saving a session cuts the preview from it.
     pub content: String,
     pub tool_name: Option<String>,
     /// Source-provided (or structural same-object) identifier for a tool call.
@@ -151,6 +164,13 @@ pub struct ParsedSession {
     pub primary_model: Option<String>,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// The session that started this one, and how: `subagent` or `fork`.
+    pub parent: Option<(String, &'static str)>,
+    pub git_branch: Option<String>,
+    pub git_commit: Option<String>,
+    /// Why there is no project, when the reader knows more than that the log
+    /// has no folder.
+    pub project_missing_reason: Option<&'static str>,
     pub events: Vec<ParsedEvent>,
 }
 
@@ -165,12 +185,46 @@ impl ParsedSession {
             primary_model: None,
             started_at: None,
             ended_at: None,
+            parent: None,
+            git_branch: None,
+            git_commit: None,
+            project_missing_reason: None,
             events: Vec::new(),
         }
     }
 }
 
+/// Read what changed in one folder of a source.
+pub fn index_source(
+    conn: &mut Connection,
+    source: &str,
+    root: &Path,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    match source {
+        "claude_code" => claude::index_claude_dir(conn, root, summary)
+            .and_then(|_| claude_recovered::index_recovered_usage(conn, root, summary)),
+        "codex_cli" => codex::index_codex_dir(conn, root, summary),
+        "opencode" => opencode::index_opencode_dir(conn, root, summary),
+        "gemini_cli" => gemini::index_gemini_dir(conn, root, summary),
+        "antigravity" => antigravity::index_antigravity_dir(conn, root, summary),
+        "pi" => pi::index_pi_dir(conn, root, summary),
+        "deepseek_dsh" => deepseek_dsh::index_dsh_dir(conn, root, summary),
+        "copilot_cli" => copilot_cli::index_copilot_dir(conn, root, summary),
+        "hermes" => hermes::index_hermes_dir(conn, root, summary),
+        "cursor" => cursor::index_cursor_dir(conn, root, summary),
+        "mistral_vibe" => mistral_vibe::index_vibe_dir(conn, root, summary),
+        _ => Ok(()),
+    }
+}
+
 pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSummary> {
+    let result = scan_sources(conn, cfg);
+    crate::wsl::scan_ended();
+    result
+}
+
+fn scan_sources(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSummary> {
     let sources = discover_sources(cfg);
     upsert_sources(conn, &sources)?;
 
@@ -179,6 +233,7 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         ..Default::default()
     };
 
+    crate::wsl::remove_old_copies();
     for src in &sources {
         let switched_on: bool = conn
             .query_row(
@@ -197,24 +252,11 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         let errors_before = summary.errors.len();
         let started = std::time::Instant::now();
 
-        let result = match src.name.as_str() {
-            "claude_code" => {
-                claude::index_claude_dir(conn, &src.root_path, &mut summary).and_then(|_| {
-                    claude_recovered::index_recovered_usage(conn, &src.root_path, &mut summary)
-                })
+        for root in &src.roots {
+            if let Err(e) = index_source(conn, &src.name, root, &mut summary) {
+                summary.errors.push(format!("{}: {e}", src.name));
             }
-            "codex_cli" => codex::index_codex_dir(conn, &src.root_path, &mut summary),
-            "opencode" => opencode::index_opencode_dir(conn, &src.root_path, &mut summary),
-            "gemini_cli" => gemini::index_gemini_dir(conn, &src.root_path, &mut summary),
-            "antigravity" => antigravity::index_antigravity_dir(conn, &src.root_path, &mut summary),
-            "pi" => pi::index_pi_dir(conn, &src.root_path, &mut summary),
-            "deepseek_dsh" => deepseek_dsh::index_dsh_dir(conn, &src.root_path, &mut summary),
-            "copilot_cli" => copilot_cli::index_copilot_dir(conn, &src.root_path, &mut summary),
-            "hermes" => hermes::index_hermes_dir(conn, &src.root_path, &mut summary),
-            "cursor" => cursor::index_cursor_dir(conn, &src.root_path, &mut summary),
-            "mistral_vibe" => mistral_vibe::index_vibe_dir(conn, &src.root_path, &mut summary),
-            _ => Ok(()),
-        };
+        }
         let elapsed = started.elapsed();
 
         let stat = SourceScanStat {
@@ -236,9 +278,6 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         );
         summary.source_stats.push(stat);
 
-        if let Err(e) = result {
-            summary.errors.push(format!("{}: {e}", src.name));
-        }
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE sources SET last_scanned_at = ?2 WHERE name = ?1",
@@ -252,94 +291,265 @@ pub fn run_full_scan(conn: &mut Connection, cfg: &AppConfig) -> Result<ScanSumma
         }
     }
 
-    let _ = conn.execute("DELETE FROM insight_findings", []);
+    if !summary.changed.is_empty() {
+        data_changed(conn)?;
+    }
     crate::database::normalize_legacy_epoch_timestamps(conn)?;
     // Pricing rules can change between scans; fix stored costs written under
     // older rules even when no source file changed.
     let _ = crate::pricing::refresh_stale_pricing(conn);
     crate::discovery::recompute_project_identities(conn)?;
+    // T3 Code only adds to sessions, so a problem there does not stop a scan.
+    if let Some(home) = crate::discovery::home_dir() {
+        if let Err(e) = t3_code::sync(conn, &home) {
+            let _ = conn.execute(
+                "INSERT INTO scan_issues (source_name, message, created_at) VALUES ('t3_code', ?1, ?2)",
+                params![format!("Threads: {e}"), Utc::now().to_rfc3339()],
+            );
+        }
+    }
     Ok(summary)
 }
 
+/// Reports made from older data are out of date from now on.
+pub fn data_changed(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('data_revision', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Numeric Unix times become ISO dates, like all other stored times.
+fn iso_time(raw: String) -> String {
+    let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+    if digits < 9 || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return raw;
+    }
+    let Ok(number) = raw.parse::<f64>() else {
+        return raw;
+    };
+    let seconds = if number >= 1e12 {
+        number / 1000.0
+    } else {
+        number
+    };
+    match chrono::DateTime::from_timestamp(seconds as i64, 0) {
+        Some(time) => time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        None => raw,
+    }
+}
+
+/// Branch and commit of a session, and where they come from. The log wins.
+/// Without it, Palinex reads the repository, but only while the session is
+/// live, because an old session may have used another branch.
+fn session_git(
+    conn: &Connection,
+    session: &ParsedSession,
+    cwd: Option<&str>,
+    ended_at: Option<&str>,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    const LIVE_MINUTES: i64 = 10;
+    let (branch, commit) = (session.git_branch.clone(), session.git_commit.clone());
+    if branch.is_some() || commit.is_some() {
+        return Ok((branch, commit, Some("logged".to_string())));
+    }
+    let known = conn
+        .query_row(
+            "SELECT git_branch, git_commit, git_source FROM sessions
+             WHERE id = ?1 AND git_source IN ('logged', 'observed')",
+            params![session.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let live = ended_at
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| (Utc::now() - t.to_utc()).num_minutes().abs() < LIVE_MINUTES);
+    let head = cwd
+        .filter(|cwd| live && !crate::wsl::asleep(Path::new(cwd)))
+        .and_then(|cwd| read_git_head(Path::new(cwd)));
+    Ok(match head {
+        Some((branch, commit)) => (branch, commit, Some("observed".to_string())),
+        None => (None, None, None),
+    })
+}
+
+/// Input, output, cache read, cache write, turns, 1-hour cache write, cost, priced.
+type UsageRollup = (i64, i64, i64, i64, i64, i64, f64, bool);
+
+/// What events add up to in the session row.
+#[derive(Clone, Default)]
+struct Totals {
+    messages: i64,
+    user_turns: i64,
+    assistant_turns: i64,
+    tool_calls: i64,
+    corrections: i64,
+    errors: i64,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    cost: f64,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    primary_model: Option<String>,
+    usage_by_model_day: HashMap<(String, String), UsageRollup>,
+}
+
+/// The part of a session before a point in its log.
+pub struct Earlier {
+    totals: Totals,
+    title: String,
+    /// Sequence number of the first event after it.
+    from: i64,
+    events: i64,
+    prices: &'static str,
+}
+
+impl Earlier {
+    /// Whether the database still has these events, at the current prices.
+    fn is_stored(&self, conn: &Connection, session: &str) -> bool {
+        let stored = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND seq < ?2",
+            params![session, self.from],
+            |r| r.get::<_, i64>(0),
+        );
+        self.prices == pricing::usage_pricing_version() && stored == Ok(self.events)
+    }
+}
+
+/// Save a session. Events that did not change since the last scan are left
+/// alone and keep their ids.
 pub fn persist_parsed_session(
     conn: &mut Connection,
     session: ParsedSession,
     summary: &mut ScanSummary,
 ) -> Result<()> {
+    persist_session_from(conn, session, None, None, summary).map(|_| ())
+}
+
+/// Save a session whose `events` come after `earlier`. Returns what stands
+/// before the event at index `split`, so the next read can start there.
+pub fn persist_session_from(
+    conn: &mut Connection,
+    mut session: ParsedSession,
+    earlier: Option<&Earlier>,
+    split: Option<usize>,
+    summary: &mut ScanSummary,
+) -> Result<Option<Earlier>> {
     if session.events.is_empty() {
-        return Ok(());
+        return Ok(None);
+    }
+    let from = earlier.map_or(i64::MIN, |e| e.from);
+    session.started_at = session.started_at.map(iso_time);
+    session.ended_at = session.ended_at.map(iso_time);
+    for ev in &mut session.events {
+        ev.timestamp = ev.timestamp.take().map(iso_time);
+        if let Cow::Owned(clean) = text::without_binary(&ev.content) {
+            ev.content = clean;
+        }
+        t3_code::mark_context(ev);
+    }
+    let explicit_cwd = session
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    // Without a folder in the log, every tool call counts to find it.
+    let has_folder = explicit_cwd.is_some();
+    // Cut arguments are not valid JSON, so this needs the full text.
+    let inferred_cwd = match explicit_cwd {
+        Some(_) => None,
+        None => infer_cwd_from_events(
+            &session.events,
+            session.file_path.as_deref().unwrap_or_default(),
+        ),
+    };
+    // From here on `content` is the preview. `bodies` has the full text where
+    // the preview is shorter.
+    let mut full_lens = Vec::with_capacity(session.events.len());
+    let mut bodies: Vec<Option<String>> = Vec::with_capacity(session.events.len());
+    for ev in &mut session.events {
+        full_lens.push(ev.content.chars().count() as i64);
+        let preview = text::preview(&ev.event_type, &ev.content);
+        bodies.push(if preview.len() == ev.content.len() {
+            None
+        } else {
+            let preview = preview.into_owned();
+            Some(std::mem::replace(&mut ev.content, preview))
+        });
     }
 
-    let mut user_turns = 0i64;
-    let mut assistant_turns = 0i64;
-    let mut tool_call_count = 0i64;
-    let mut correction_signals = 0i64;
-    let mut error_signals = 0i64;
-    let mut total_in = 0i64;
-    let mut total_out = 0i64;
-    let mut total_cache_r = 0i64;
-    let mut total_cache_w = 0i64;
-    let mut total_cost = 0.0f64;
-    let mut started_at = session.started_at.clone();
-    let mut ended_at = session.ended_at.clone();
-    let mut primary_model = session
+    let mut t = earlier.map(|e| e.totals.clone()).unwrap_or_default();
+    t.started_at = session.started_at.clone().or(t.started_at);
+    t.ended_at = session.ended_at.clone().or(t.ended_at);
+    t.primary_model = session
         .primary_model
         .as_deref()
-        .and_then(normalize_model_name);
+        .and_then(normalize_model_name)
+        .or(t.primary_model);
+    let mut before_split = None;
     let normalized_event_models: Vec<Option<String>> = session
         .events
         .iter()
         .map(|ev| ev.model.as_deref().and_then(normalize_model_name))
         .collect();
-    // Input, output, cache read, cache write, turns, 1-hour cache write, cost, priced.
-    type UsageRollup = (i64, i64, i64, i64, i64, i64, f64, bool);
     const NO_USAGE: UsageRollup = (0, 0, 0, 0, 0, 0, 0.0, false);
     let mut event_costs: Vec<Option<f64>> = vec![None; session.events.len()];
-    let mut usage_by_model_day: HashMap<(String, String), UsageRollup> = HashMap::new();
 
     for (idx, ev) in session.events.iter().enumerate() {
+        if split == Some(idx) {
+            before_split = Some(t.clone());
+        }
+        t.messages += (ev.event_type != "usage") as i64;
         let is_assistant_turn =
             ev.role == "assistant" && (ev.event_type == "message" || ev.event_type == "tool_use");
         if ev.role == "user" && ev.event_type == "message" {
-            user_turns += 1;
-            if looks_like_user_correction(&ev.content) {
-                correction_signals += 1;
+            t.user_turns += 1;
+            if looks_like_user_correction(t3_code::typed_text(&ev.content)) {
+                t.corrections += 1;
             }
         }
         if is_assistant_turn {
-            assistant_turns += 1;
+            t.assistant_turns += 1;
         }
         if ev.event_type == "tool_use" {
-            tool_call_count += 1;
+            t.tool_calls += 1;
         }
         if ev.is_error {
-            error_signals += 1;
+            t.errors += 1;
         }
         if let Some(ref ts) = ev.timestamp {
-            if started_at.is_none() {
-                started_at = Some(ts.clone());
+            if t.started_at.is_none() {
+                t.started_at = Some(ts.clone());
             }
-            ended_at = Some(ts.clone());
+            t.ended_at = Some(ts.clone());
         }
         let ev_model = normalized_event_models.get(idx).and_then(|m| m.clone());
-        if primary_model.is_none() {
+        if t.primary_model.is_none() {
             if let Some(ref m) = ev_model {
-                primary_model = Some(m.clone());
+                t.primary_model = Some(m.clone());
             }
         }
 
-        total_in += ev.input_tokens;
-        total_out += ev.output_tokens;
-        total_cache_r += ev.cache_read_tokens;
-        total_cache_w += ev.cache_write_tokens;
+        t.input += ev.input_tokens;
+        t.output += ev.output_tokens;
+        t.cache_read += ev.cache_read_tokens;
+        t.cache_write += ev.cache_write_tokens;
 
         let has_tokens = ev.has_tokens();
-        let model_for_usage = ev_model.clone().or_else(|| primary_model.clone());
+        let model_for_usage = ev_model.clone().or_else(|| t.primary_model.clone());
         if has_tokens || (is_assistant_turn && model_for_usage.is_some()) {
             let model_name = model_for_usage.unwrap_or_else(|| "unknown".to_string());
             let day = valid_usage_day(ev.timestamp.as_deref())
-                .or_else(|| valid_usage_day(started_at.as_deref()))
-                .or_else(|| valid_usage_day(ended_at.as_deref()))
+                .or_else(|| valid_usage_day(t.started_at.as_deref()))
+                .or_else(|| valid_usage_day(t.ended_at.as_deref()))
                 .or_else(|| valid_usage_day(session.started_at.as_deref()))
                 .or_else(|| valid_usage_day(session.ended_at.as_deref()));
             let cost = pricing::estimate_usage(&crate::rates::Usage {
@@ -357,9 +567,10 @@ pub fn persist_parsed_session(
             if has_tokens {
                 event_costs[idx] = cost;
             }
-            total_cost += cost.unwrap_or(0.0);
+            t.cost += cost.unwrap_or(0.0);
             if let Some(day) = day {
-                let entry = usage_by_model_day
+                let entry = t
+                    .usage_by_model_day
                     .entry((model_name, day))
                     .or_insert(NO_USAGE);
                 entry.0 += ev.input_tokens;
@@ -375,33 +586,27 @@ pub fn persist_parsed_session(
     }
 
     // Zero-token sessions still contribute a model row when a real model name is known.
-    if total_in + total_out + total_cache_r + total_cache_w == 0 {
-        if let Some(ref model) = primary_model {
-            let session_day = valid_usage_day(started_at.as_deref())
-                .or_else(|| valid_usage_day(ended_at.as_deref()))
+    if t.input + t.output + t.cache_read + t.cache_write == 0 {
+        if let Some(ref model) = t.primary_model {
+            let session_day = valid_usage_day(t.started_at.as_deref())
+                .or_else(|| valid_usage_day(t.ended_at.as_deref()))
                 .or_else(|| valid_usage_day(session.started_at.as_deref()))
                 .or_else(|| valid_usage_day(session.ended_at.as_deref()));
             if let Some(session_day) = session_day {
-                let entry = usage_by_model_day
+                let entry = t
+                    .usage_by_model_day
                     .entry((model.clone(), session_day))
                     .or_insert(NO_USAGE);
-                entry.4 = entry.4.max(assistant_turns.max(1));
+                entry.4 = entry.4.max(t.assistant_turns.max(1));
             }
         }
     }
 
-    let explicit_cwd = session
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
+    let log = session.file_path.as_deref().unwrap_or_default();
     let (resolved_cwd, project_provenance, project_confidence) = if let Some(cwd) = explicit_cwd {
-        (
-            Some(cwd.to_string()),
-            Some("explicit_cwd".to_string()),
-            1.0f64,
-        )
-    } else if let Some((inferred, confidence)) = infer_cwd_from_events(&session.events) {
+        let cwd = crate::wsl::windows_path(log, &cwd).unwrap_or(cwd);
+        (Some(cwd), Some("explicit_cwd".to_string()), 1.0f64)
+    } else if let Some((inferred, confidence)) = inferred_cwd {
         (
             Some(inferred),
             Some("inferred_tool_paths".to_string()),
@@ -412,51 +617,58 @@ pub fn persist_parsed_session(
     };
     if let Some(cwd) = resolved_cwd.as_deref() {
         if crate::removed_projects::skip_session(conn, cwd, session.file_path.as_deref())? {
-            return Ok(());
+            return Ok(None);
         }
     }
     let project_id = match resolved_cwd.as_deref() {
         Some(c) => upsert_project_for_cwd(conn, c)?,
         None => None,
     };
+    let missing_reason = match project_id {
+        Some(_) => None,
+        None => Some(session.project_missing_reason.unwrap_or("no_folder_in_log")),
+    };
+    let (git_branch, git_commit, git_source) = session_git(
+        conn,
+        &session,
+        resolved_cwd.as_deref(),
+        t.ended_at.as_deref(),
+    )?;
+    let (parent_id, parent_kind) = session.parent.clone().unzip();
 
-    let title = session
-        .title
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("Session {}", session.id));
-    let model_value = primary_model
+    let full_texts = session.events.iter().zip(&bodies);
+    let full_texts = full_texts.map(|(e, body)| (e, body.as_deref().unwrap_or(&e.content)));
+    let title = match earlier {
+        Some(earlier) => earlier.title.clone(),
+        None => title::session_title(session.title.as_deref(), full_texts.clone()),
+    };
+    // The next read starts at the split only if it cannot change the title.
+    let title_is_settled = earlier.is_some()
+        || title::settled_title(
+            session.title.as_deref(),
+            full_texts.take(split.unwrap_or_default()),
+        )
+        .is_some();
+    let model_value = t
+        .primary_model
         .clone()
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Map explicit/structural tool-call identifiers to their tool_use event so
-    // failed tool results can update the matching tool_calls row. Results with
-    // no matching identifier are left unattributed.
-    let mut tool_call_seq_by_id: HashMap<String, i64> = HashMap::new();
-    for ev in &session.events {
-        if ev.event_type == "tool_use" && ev.tool_name.is_some() {
-            if let Some(ref id) = ev.tool_call_id {
-                if !id.trim().is_empty() {
-                    tool_call_seq_by_id.entry(id.clone()).or_insert(ev.seq);
-                }
-            }
-        }
-    }
-
     let tx = conn.transaction()?;
-    tx.execute(
-        "DELETE FROM events WHERE session_id = ?1",
-        params![session.id],
-    )?;
-    tx.execute(
-        "DELETE FROM tool_calls WHERE session_id = ?1",
-        params![session.id],
-    )?;
-    tx.execute(
-        "DELETE FROM model_usage WHERE session_id = ?1",
-        params![session.id],
-    )?;
+    let known_usage: Option<(String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT primary_model, started_at, ended_at FROM sessions WHERE id = ?1",
+            params![session.id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get(1)?,
+                    r.get(2)?,
+                ))
+            },
+        )
+        .optional()?;
 
     tx.execute(
         "INSERT INTO sessions (
@@ -464,13 +676,15 @@ pub fn persist_parsed_session(
             started_at, ended_at, message_count, user_turns, assistant_turns,
             tool_call_count, input_tokens, output_tokens, cache_read_tokens,
             cache_write_tokens, estimated_cost_usd, correction_signals, error_signals,
-            project_provenance, project_confidence
+            project_provenance, project_confidence, project_missing_reason,
+            parent_session_id, parent_kind, git_branch, git_commit, git_source
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16,
             ?17, ?18, ?19, ?20,
-            ?21, ?22
+            ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27, ?28
          )
          ON CONFLICT(id) DO UPDATE SET
             source_name = excluded.source_name,
@@ -493,7 +707,13 @@ pub fn persist_parsed_session(
             correction_signals = excluded.correction_signals,
             error_signals = excluded.error_signals,
             project_provenance = excluded.project_provenance,
-            project_confidence = excluded.project_confidence",
+            project_confidence = excluded.project_confidence,
+            project_missing_reason = excluded.project_missing_reason,
+            parent_session_id = excluded.parent_session_id,
+            parent_kind = excluded.parent_kind,
+            git_branch = excluded.git_branch,
+            git_commit = excluded.git_commit,
+            git_source = excluded.git_source",
         params![
             session.id,
             session.source_name,
@@ -502,129 +722,106 @@ pub fn persist_parsed_session(
             title,
             resolved_cwd,
             model_value,
-            started_at,
-            ended_at,
-            session
-                .events
-                .iter()
-                .filter(|e| e.event_type != "usage")
-                .count() as i64,
-            user_turns,
-            assistant_turns,
-            tool_call_count,
-            total_in,
-            total_out,
-            total_cache_r,
-            total_cache_w,
-            total_cost,
-            correction_signals,
-            error_signals,
+            t.started_at,
+            t.ended_at,
+            t.messages,
+            t.user_turns,
+            t.assistant_turns,
+            t.tool_calls,
+            t.input,
+            t.output,
+            t.cache_read,
+            t.cache_write,
+            t.cost,
+            t.corrections,
+            t.errors,
             project_provenance,
-            project_confidence
+            project_confidence,
+            missing_reason,
+            parent_id,
+            parent_kind,
+            git_branch,
+            git_commit,
+            git_source
         ],
     )?;
 
-    let mut event_ids: Vec<i64> = Vec::with_capacity(session.events.len());
-    for (idx, ev) in session.events.iter().enumerate() {
-        let bounded_content = truncate_event_content(&ev.content);
-        let event_model = normalized_event_models.get(idx).and_then(|m| m.clone());
+    let new_events: Vec<store::NewEvent<'_>> = session
+        .events
+        .iter()
+        .enumerate()
+        .map(|(idx, event)| store::NewEvent {
+            event,
+            body: bodies[idx].as_deref(),
+            full_len: full_lens[idx],
+            model: normalized_event_models[idx].as_deref(),
+            cost: event_costs[idx],
+        })
+        .collect();
+    let (event_ids, wrote) = store::write_events(&tx, &session.id, &new_events, from)?;
+    store::write_tool_calls(&tx, &session.id, &session.events, from)?;
+
+    // The days and models of usage also depend on these session values.
+    if wrote || known_usage != Some((model_value, t.started_at, t.ended_at)) {
         tx.execute(
-            "INSERT INTO events (
-                session_id, seq, timestamp, role, event_type, model, content,
-                tool_name, is_error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                cache_write_1h_tokens, rate_model, speed, reported_cost_usd, cost_usd
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-            params![
-                session.id,
-                ev.seq,
-                ev.timestamp,
-                ev.role,
-                ev.event_type,
-                event_model,
-                bounded_content,
-                ev.tool_name,
-                if ev.is_error { 1 } else { 0 },
-                ev.input_tokens,
-                ev.output_tokens,
-                ev.cache_read_tokens,
-                ev.cache_write_tokens,
-                ev.cache_write_1h_tokens,
-                ev.rate_model,
-                ev.speed,
-                ev.reported_cost_usd,
-                event_costs[idx]
-            ],
+            "DELETE FROM model_usage WHERE session_id = ?1",
+            params![session.id],
         )?;
-        event_ids.push(tx.last_insert_rowid());
-        if ev.event_type == "tool_use" {
-            if let Some(ref tool) = ev.tool_name {
-                tx.execute(
-                    "INSERT INTO tool_calls (session_id, event_seq, tool_name, is_error, timestamp)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        session.id,
-                        ev.seq,
-                        tool,
-                        if ev.is_error { 1 } else { 0 },
-                        ev.timestamp
-                    ],
-                )?;
-            }
+        for ((model, day), (in_t, out_t, cr, cw, turns, cw_1h, cost, priced)) in
+            t.usage_by_model_day
+        {
+            tx.execute(
+                "INSERT INTO model_usage (
+                    session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, turns, estimated_cost_usd, pricing_source,
+                    pricing_version, pricing_status, pricing_coverage, cache_write_1h_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    session.id,
+                    model,
+                    day,
+                    in_t,
+                    out_t,
+                    cr,
+                    cw,
+                    turns,
+                    cost,
+                    pricing::USAGE_PRICING_SOURCE,
+                    pricing::usage_pricing_version(),
+                    pricing::usage_status(priced),
+                    if priced { 1.0 } else { 0.0 },
+                    cw_1h
+                ],
+            )?;
         }
     }
 
-    for ev in &session.events {
-        if ev.event_type == "tool_result" && ev.is_error {
-            if let Some(ref id) = ev.tool_result_for {
-                if let Some(call_seq) = tool_call_seq_by_id.get(id) {
-                    tx.execute(
-                        "UPDATE tool_calls SET is_error = 1
-                         WHERE session_id = ?1 AND event_seq = ?2",
-                        params![session.id, call_seq],
-                    )?;
-                }
-            }
-        }
-    }
-
-    for ((model, day), (in_t, out_t, cr, cw, turns, cw_1h, cost, priced)) in usage_by_model_day {
-        tx.execute(
-            "INSERT INTO model_usage (
-                session_id, model, day, input_tokens, output_tokens, cache_read_tokens,
-                cache_write_tokens, turns, estimated_cost_usd, pricing_source,
-                pricing_version, pricing_status, pricing_coverage, cache_write_1h_tokens
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                session.id,
-                model,
-                day,
-                in_t,
-                out_t,
-                cr,
-                cw,
-                turns,
-                cost,
-                pricing::USAGE_PRICING_SOURCE,
-                pricing::usage_pricing_version(),
-                pricing::usage_status(priced),
-                if priced { 1.0 } else { 0.0 },
-                cw_1h
-            ],
-        )?;
-    }
-
-    provenance::write_session_provenance(
+    provenance::write_provenance_from(
         &tx,
         &session.id,
         &session.source_name,
         &session.events,
         &event_ids,
+        from,
     )?;
 
     tx.commit()?;
     summary.sessions_indexed += 1;
     summary.events_indexed += session.events.len();
-    Ok(())
+    let before = before_split
+        .zip(split)
+        .filter(|_| title_is_settled && has_folder);
+    let next = before.map(|(totals, split)| Earlier {
+        totals,
+        title,
+        from: session.events[split].seq,
+        events: earlier.map_or(0, |e| e.events) + split as i64,
+        prices: pricing::usage_pricing_version(),
+    });
+    if wrote {
+        summary.changed.push(session.id);
+    }
+    Ok(next)
 }
 
 /// A date that can label usage rows. Timestamps without a real date (or with a
@@ -730,6 +927,11 @@ pub fn mark_fingerprint_status(
     Ok(())
 }
 
+/// Key in `file_index` for one session inside a database that holds many.
+pub fn session_key(database: &str, id: &str) -> String {
+    format!("{database}#{id}")
+}
+
 /// Fingerprint a SQLite database including its WAL sidecar so live writes are noticed.
 pub fn sqlite_fingerprint(db_path: &Path) -> (i64, i64) {
     let mut size = 0i64;
@@ -759,6 +961,11 @@ pub fn sqlite_fingerprint(db_path: &Path) -> (i64, i64) {
 }
 
 pub fn open_external_sqlite_readonly(path: &Path) -> Result<Connection> {
+    if let Some(copy) = crate::wsl::local_copy(path)? {
+        // SQLite must write to the copy to add the changes from its `-wal` file.
+        return Connection::open(&copy)
+            .with_context(|| format!("failed to open a copy of {}", path.display()));
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("failed to open sqlite read-only {}", path.display()))?;
@@ -899,11 +1106,17 @@ fn collect_tool_paths(value: &serde_json::Value, out: &mut Vec<String>) {
                     "root",
                     "project_root",
                     "projectroot",
+                    "absolutepath",
+                    "directorypath",
+                    "searchpath",
+                    "searchdirectory",
                 ]
                 .contains(&lower.as_str())
                 {
                     if let Some(s) = val.as_str() {
-                        out.push(s.to_string());
+                        // Antigravity writes each argument as JSON in a string.
+                        let quoted = s.starts_with('"').then(|| serde_json::from_str(s).ok());
+                        out.push(quoted.flatten().unwrap_or_else(|| s.to_string()));
                     }
                 }
                 collect_tool_paths(val, out);
@@ -944,7 +1157,8 @@ fn is_edit_like_tool(name: &str) -> bool {
 
 /// Infer a project root from structured absolute paths in tool_use arguments.
 /// This never inspects conversation prose and only returns evidence-backed roots.
-pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
+/// `log` is the file that holds the events.
+pub fn infer_cwd_from_events(events: &[ParsedEvent], log: &str) -> Option<(String, f64)> {
     let mut candidates: HashMap<String, (usize, usize)> = HashMap::new();
     for ev in events {
         if ev.event_type != "tool_use" {
@@ -964,8 +1178,9 @@ pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
             if !looks_absolute_path(&raw) {
                 continue;
             }
+            let raw = crate::wsl::windows_path(log, &raw).unwrap_or(raw);
             let path = Path::new(raw.trim());
-            let base = if path.exists() {
+            let base = if !crate::wsl::asleep(path) && path.exists() {
                 if path.is_file() {
                     path.parent().unwrap_or(path)
                 } else {
@@ -1025,10 +1240,17 @@ pub fn infer_cwd_from_events(events: &[ParsedEvent]) -> Option<(String, f64)> {
 /// Re-evaluate project links for existing sessions without deleting data.
 pub fn recompute_project_attributions(conn: &mut Connection) -> Result<AttributionSummary> {
     let mut summary = AttributionSummary::default();
-    type SessionAttributionRow = (String, Option<String>, Option<i64>, Option<String>, f64);
+    type SessionAttributionRow = (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        f64,
+        Option<String>,
+    );
     let sessions: Vec<SessionAttributionRow> = {
         let mut stmt = conn.prepare(
-            "SELECT id, cwd, project_id, project_provenance, project_confidence FROM sessions",
+            "SELECT id, cwd, project_id, project_provenance, project_confidence, file_path FROM sessions",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -1038,13 +1260,14 @@ pub fn recompute_project_attributions(conn: &mut Connection) -> Result<Attributi
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, f64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
 
-    for (id, old_cwd, old_project_id, old_provenance, old_confidence) in sessions {
+    for (id, old_cwd, old_project_id, old_provenance, old_confidence, log) in sessions {
         summary.scanned_sessions += 1;
         let had_cwd = old_cwd.is_some();
         let explicit = old_cwd
@@ -1077,7 +1300,8 @@ pub fn recompute_project_attributions(conn: &mut Connection) -> Result<Attributi
                     Ok(ev)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if let Some((inferred, confidence)) = infer_cwd_from_events(&events) {
+            let log = log.unwrap_or_default();
+            if let Some((inferred, confidence)) = infer_cwd_from_events(&events, &log) {
                 summary.inferred += 1;
                 let pid = upsert_project_for_cwd(conn, &inferred)?;
                 (
@@ -1101,7 +1325,9 @@ pub fn recompute_project_attributions(conn: &mut Connection) -> Result<Attributi
             summary.changed += 1;
             conn.execute(
                 "UPDATE sessions
-                 SET project_id = ?1, project_provenance = ?2, project_confidence = ?3, cwd = ?4
+                 SET project_id = ?1, project_provenance = ?2, project_confidence = ?3, cwd = ?4,
+                     project_missing_reason = CASE WHEN ?1 IS NULL
+                         THEN COALESCE(project_missing_reason, 'no_folder_in_log') END
                  WHERE id = ?5",
                 params![project_id, provenance, confidence, new_cwd, id],
             )?;
@@ -1167,6 +1393,8 @@ pub mod test_support {
              ALTER TABLE events ADD COLUMN cost_usd REAL;",
         )
         .expect("apply session attribution and pricing columns");
+        conn.execute_batch(include_str!("../../migrations/019_full_index.sql"))
+            .expect("apply full index schema");
         conn
     }
 

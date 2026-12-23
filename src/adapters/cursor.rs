@@ -5,10 +5,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::antigravity::path_from_uri;
 use super::{
-    fingerprint_changed, mark_fingerprint_indexed, open_external_sqlite_readonly,
-    persist_parsed_session, sqlite_fingerprint, table_exists, ParsedEvent, ParsedSession,
-    ScanSummary,
+    content_text, fingerprint_changed, mark_fingerprint_indexed, open_external_sqlite_readonly,
+    persist_parsed_session, session_key, sqlite_fingerprint, table_exists, ParsedEvent,
+    ParsedSession, ScanSummary,
 };
 
 pub fn index_cursor_dir(
@@ -33,7 +34,7 @@ pub fn index_cursor_dir(
         return Ok(());
     }
 
-    let workspace_map = read_workspace_map(root);
+    let (workspace_map, composer_folders) = read_workspaces(root);
 
     let mut composers: BTreeMap<String, Value> = BTreeMap::new();
     {
@@ -62,6 +63,28 @@ pub fn index_cursor_dir(
     }
 
     for (composer_id, comp) in &composers {
+        // Fetch only this composer's bubbles via an index range scan so memory stays flat.
+        let lower = format!("bubbleId:{}:", composer_id);
+        let upper = format!("bubbleId:{};", composer_id);
+        // One database has every conversation. Read only those that changed.
+        let bubbles: i64 = ext.query_row(
+            "SELECT COALESCE(SUM(octet_length(value) + 1), 0) FROM cursorDiskKV
+             WHERE key >= ?1 AND key < ?2",
+            params![lower, upper],
+            |r| r.get(0),
+        )?;
+        let updated = ["lastUpdatedAt", "createdAt"]
+            .iter()
+            .find_map(|key| comp.get(*key).and_then(epoch_value_to_ms));
+        let version = (
+            bubbles + comp.to_string().len() as i64,
+            updated.unwrap_or(0),
+        );
+        let composer_key = session_key(&key, composer_id);
+        if !fingerprint_changed(conn, &composer_key, version.0, version.1)? {
+            continue;
+        }
+
         let mut session = ParsedSession::new(format!("cursor:{composer_id}"), "cursor");
         session.file_path = Some(key.clone());
         session.title = comp
@@ -99,11 +122,18 @@ pub fn index_cursor_dir(
                     .or_else(|| comp.get("workspaceIdentifier"))
                     .and_then(|v| v.as_str())
                     .and_then(|hash| workspace_map.get(hash).cloned())
-            });
+            })
+            .or_else(|| {
+                let workspace = &comp["workspaceIdentifier"];
+                let path = workspace["uri"]["fsPath"].as_str().map(str::to_string);
+                path.or_else(|| workspace_map.get(workspace["id"].as_str()?).cloned())
+            })
+            .or_else(|| composer_folders.get(composer_id).cloned());
+        session.parent = comp["subagentInfo"]["parentComposerId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| (format!("cursor:{id}"), "subagent"));
 
-        // Fetch only this composer's bubbles via an index range scan so memory stays flat.
-        let lower = format!("bubbleId:{}:", composer_id);
-        let upper = format!("bubbleId:{};", composer_id);
         let mut list: Vec<(i64, String, Value)> = Vec::new();
         {
             let mut stmt =
@@ -177,7 +207,8 @@ pub fn index_cursor_dir(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or_else(|| session.primary_model.clone());
-            let (in_tok, out_tok, cache_r, cache_w) = extract_bubble_usage(&data);
+            let usage = extract_bubble_usage(&data);
+            let first = session.events.len();
 
             if role == "user" && session.title.is_none() && !text.trim().is_empty() {
                 session.title = Some(
@@ -190,20 +221,23 @@ pub fn index_cursor_dir(
                 );
             }
 
-            if !text.trim().is_empty() {
+            let thinking = data["thinking"]["text"]
+                .as_str()
+                .or(data["thinking"].as_str())
+                .unwrap_or_default();
+            if !thinking.trim().is_empty() {
                 seq += 1;
-                let mut ev = ParsedEvent::new(
-                    seq,
-                    role,
-                    "message",
-                    text.chars().take(16_000).collect::<String>(),
-                );
+                let mut ev = ParsedEvent::new(seq, "assistant", "thinking", thinking);
                 ev.timestamp = ts.clone();
                 ev.model = model.clone();
-                ev.input_tokens = in_tok;
-                ev.output_tokens = out_tok;
-                ev.cache_read_tokens = cache_r;
-                ev.cache_write_tokens = cache_w;
+                session.events.push(ev);
+            }
+
+            if !text.trim().is_empty() {
+                seq += 1;
+                let mut ev = ParsedEvent::new(seq, role, "message", text);
+                ev.timestamp = ts.clone();
+                ev.model = model.clone();
                 session.events.push(ev);
             }
 
@@ -228,12 +262,7 @@ pub fn index_cursor_dir(
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| format!("cursor:seq:{}", seq + 1));
                     seq += 1;
-                    let mut use_ev = ParsedEvent::new(
-                        seq,
-                        "assistant",
-                        "tool_use",
-                        params.chars().take(4_000).collect::<String>(),
-                    );
+                    let mut use_ev = ParsedEvent::new(seq, "assistant", "tool_use", params);
                     use_ev.timestamp = ts.clone();
                     use_ev.model = model.clone();
                     use_ev.tool_name = Some(name.to_string());
@@ -244,35 +273,53 @@ pub fn index_cursor_dir(
                         .get("result")
                         .or_else(|| tool.get("output"))
                         .map(value_to_text)
-                        .unwrap_or_default();
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| {
+                            let error = &tool["error"];
+                            content_text(error.get("message").unwrap_or(error))
+                        });
                     let status = tool.get("status").and_then(|v| v.as_str()).unwrap_or("");
                     let is_err = status.to_lowercase().contains("error")
                         || status.to_lowercase().contains("fail")
                         || tool.get("error").map(|v| !v.is_null()).unwrap_or(false);
                     if !result.is_empty() || is_err {
                         seq += 1;
-                        let mut res_ev = ParsedEvent::new(
-                            seq,
-                            "tool",
-                            "tool_result",
-                            result.chars().take(4_000).collect::<String>(),
-                        );
+                        let mut res_ev = ParsedEvent::new(seq, "tool", "tool_result", result);
                         res_ev.timestamp = ts.clone();
-                        res_ev.model = model;
+                        res_ev.model = model.clone();
                         res_ev.tool_result_for = Some(call_id);
                         res_ev.is_error = is_err;
                         session.events.push(res_ev);
                     }
                 }
             }
+
+            // Many replies only call a tool. Their tokens count too.
+            if usage != (0, 0, 0, 0) {
+                let added = &mut session.events[first..];
+                let holder = added.iter().position(|e| e.event_type != "thinking");
+                let index = holder.map(|i| first + i).unwrap_or_else(|| {
+                    seq += 1;
+                    let mut ev = ParsedEvent::new(seq, "assistant", "usage", "");
+                    ev.timestamp = ts;
+                    ev.model = model;
+                    session.events.push(ev);
+                    session.events.len() - 1
+                });
+                let ev = &mut session.events[index];
+                (
+                    ev.input_tokens,
+                    ev.output_tokens,
+                    ev.cache_read_tokens,
+                    ev.cache_write_tokens,
+                ) = usage;
+            }
         }
         if session.ended_at.is_none() {
             session.ended_at = latest_known.or_else(|| previous_ts.last().cloned().flatten());
         }
-        if session.events.is_empty() {
-            continue;
-        }
         persist_parsed_session(conn, session, summary)?;
+        mark_fingerprint_indexed(conn, &composer_key, "cursor", version.0, version.1)?;
     }
 
     mark_fingerprint_indexed(conn, &key, "cursor", size, mtime)?;
@@ -291,26 +338,44 @@ fn resolve_state_db(root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn read_workspace_map(root: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let ws_root = root.join("workspaceStorage");
-    let Ok(entries) = std::fs::read_dir(&ws_root) else {
-        return map;
+/// The folder of each workspace, and of each conversation that a workspace
+/// lists as its own.
+fn read_workspaces(root: &Path) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let (mut folders, mut composers) = (BTreeMap::new(), BTreeMap::new());
+    let Ok(entries) = std::fs::read_dir(root.join("workspaceStorage")) else {
+        return (folders, composers);
     };
     for entry in entries.flatten() {
-        let hash = entry.file_name().to_string_lossy().to_string();
-        let ws_json = entry.path().join("workspace.json");
-        if let Ok(text) = std::fs::read_to_string(&ws_json) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(folder) = v.get("folder").and_then(|f| f.as_str()) {
-                    let path = folder.strip_prefix("file://").unwrap_or(folder);
-                    let decoded = path.replace("%20", " ");
-                    map.insert(hash, decoded);
-                }
-            }
+        let text = std::fs::read(entry.path().join("workspace.json")).unwrap_or_default();
+        let json: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let Some(uri) = json["folder"].as_str() else {
+            continue;
+        };
+        let folder = path_from_uri(uri).unwrap_or_else(|| uri.to_string());
+        for id in workspace_composers(&entry.path().join("state.vscdb")).unwrap_or_default() {
+            composers.insert(id, folder.clone());
         }
+        let hash = entry.file_name().to_string_lossy().to_string();
+        folders.insert(hash, folder);
     }
-    map
+    (folders, composers)
+}
+
+fn workspace_composers(database: &Path) -> Result<Vec<String>> {
+    if !database.is_file() {
+        return Ok(Vec::new());
+    }
+    let db = open_external_sqlite_readonly(database)?;
+    let list = db.query_row(
+        "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+        [],
+        |r| Ok(row_value_json(r, 0)),
+    )?;
+    let list = list.unwrap_or_default();
+    let all = list["allComposers"].as_array().into_iter().flatten();
+    Ok(all
+        .filter_map(|c| c["composerId"].as_str().map(str::to_string))
+        .collect())
 }
 
 fn row_value_json(row: &rusqlite::Row<'_>, idx: usize) -> Option<Value> {

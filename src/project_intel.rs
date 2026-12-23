@@ -17,6 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::redaction::{RedactionPolicy, Redactor};
@@ -338,7 +339,8 @@ struct EventRow {
     role: String,
     event_type: String,
     model: Option<String>,
-    content: String,
+    /// Shared with the tool uses, because all texts together are large.
+    content: Rc<str>,
     tool_name: Option<String>,
     is_error: bool,
 }
@@ -357,7 +359,7 @@ struct ToolUseInfo {
     seq: i64,
     timestamp: Option<String>,
     tool_name: String,
-    content: String,
+    content: Rc<str>,
     file_display: Option<String>,
     file_key: Option<String>,
     command: Option<String>,
@@ -366,7 +368,7 @@ struct ToolUseInfo {
     is_shell: bool,
     is_error: bool,
     result_event_id: Option<i64>,
-    result_content: Option<String>,
+    result_content: Option<Rc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -838,7 +840,7 @@ fn clean_tool_error_message(raw: &str) -> String {
 }
 
 fn to_repo_relative_path(raw: &str, root_path: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let mut normalized = crate::wsl::like_root(&raw.trim().replace('\\', "/"), root_path);
     if let Some(rest) = normalized.strip_prefix("//?/") {
         normalized = rest.to_string();
     }
@@ -873,6 +875,12 @@ fn normalize_repo_paths_in_text(text: &str, root_path: &str) -> String {
     if root_trim.is_empty() || text.is_empty() {
         return text.to_string();
     }
+    // An agent in WSL writes the project folder as a Linux path.
+    let linux = crate::wsl::linux_path(root_trim).filter(|linux| text.contains(linux.as_str()));
+    let text = &match linux {
+        Some(linux) => normalize_repo_paths_in_text(text, &linux),
+        None => text.to_string(),
+    };
     let root_slash = root_trim.to_ascii_lowercase();
     let root_backslash = root_slash.replace('/', "\\");
     let lower = text.to_ascii_lowercase();
@@ -1121,7 +1129,9 @@ fn normalize_path_for_match(raw: &str) -> String {
     if let Some(rest) = s.strip_prefix("//?/") {
         s = rest.to_string();
     }
-    s = s.replace('\\', "/");
+    s = s
+        .replace('\\', "/")
+        .replacen("//wsl$/", "//wsl.localhost/", 1);
     while s.contains("//") {
         s = s.replace("//", "/");
     }
@@ -2065,7 +2075,7 @@ fn parse_string_list(raw: &str) -> Vec<String> {
 
 fn check_instruction_files(root_path: &str) -> Vec<String> {
     let root = Path::new(root_path);
-    if !root.is_dir() {
+    if !crate::wsl::is_dir(root) {
         return Vec::new();
     }
     let candidates = [
@@ -2164,13 +2174,14 @@ fn load_scoped_events(
     conn: &Connection,
     scope_pid: Option<i64>,
     has_identity: bool,
+    event_types: &str,
 ) -> Result<BTreeMap<String, Vec<EventRow>>> {
     let scope = optional_scope_clause("s", has_identity);
     let sql = format!(
         "SELECT e.id, e.session_id, e.seq, e.timestamp, e.role, e.event_type, e.model,
                 COALESCE(e.content,''), e.tool_name, COALESCE(e.is_error,0)
          FROM events e JOIN sessions s ON s.id = e.session_id
-         WHERE {scope} AND e.event_type IN ('tool_use','tool_result','message')
+         WHERE {scope} AND e.event_type IN ({event_types})
          ORDER BY e.session_id ASC, e.seq ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -3665,7 +3676,7 @@ pub fn generate_project_handoff(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&analysis.project.root_path));
     let mut redactor = LocalRedactor::new(&repo_path.to_string_lossy());
-    let repo_available = repo_path.is_dir();
+    let repo_available = crate::wsl::is_dir(&repo_path);
     let last_active_dt = analysis.last_active_at.as_deref().and_then(parse_ts);
     let mut stale_warnings: Vec<String> = Vec::new();
     let mut relevant_files: Vec<HandoffFileRef> = Vec::new();
@@ -4265,7 +4276,8 @@ pub fn compute_config_diagnostics(
     }
 
     // Load scoped events and tool calls once for the remaining categories.
-    let events_by_session = load_scoped_events(conn, scope_pid, has_identity)?;
+    let events_by_session =
+        load_scoped_events(conn, scope_pid, has_identity, "'tool_use','tool_result'")?;
     let tc_errors = load_scoped_tc_errors(conn, scope_pid, has_identity)?;
     let tool_uses = build_tool_uses(&events_by_session, "", &tc_errors);
     let mut redactor = LocalRedactor::new("");
@@ -4685,7 +4697,12 @@ pub fn list_abandoned_work(
         }
     }
 
-    let events_by_session = load_scoped_events(conn, scope_pid, has_identity)?;
+    let events_by_session = load_scoped_events(
+        conn,
+        scope_pid,
+        has_identity,
+        "'tool_use','tool_result','message'",
+    )?;
     let tc_errors = load_scoped_tc_errors(conn, scope_pid, has_identity)?;
     let event_meta = load_scoped_event_meta(conn, scope_pid, has_identity)?;
     let interruptions_by_session = load_scoped_interruptions(conn, scope_pid, has_identity)?;
@@ -4833,7 +4850,7 @@ pub fn list_abandoned_work(
         let repo_exists_on_disk = proot
             .as_deref()
             .filter(|r| !r.trim().is_empty())
-            .map(|r| Path::new(r).is_dir());
+            .map(|r| crate::wsl::is_dir(Path::new(r)));
 
         let mut files: Vec<String> = Vec::new();
         for tu in &session_tus {
@@ -5057,15 +5074,16 @@ async fn api_project_handoff(
 
 async fn api_diagnostics(
     State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
     Query(query): Query<DiagnosticsQuery>,
 ) -> impl IntoResponse {
     let project_id = query.project_id;
-    match crate::server::run_concurrent_rw(state.db.clone(), move |conn| {
-        crate::server::diagnostics_report(conn, project_id)
+    match crate::reports::respond(&state, &uri, "", move |conn, maker, key| {
+        maker.report(conn, key, || compute_config_diagnostics(conn, project_id))
     })
     .await
     {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(response) => response,
         Err(e) => api_error_response(anyhow_status(&e), e),
     }
 }
