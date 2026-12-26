@@ -72,7 +72,8 @@ impl Desktop {
         };
         *self.state.lock().unwrap() = state;
         tray::refresh();
-        self.mailbox.send(move |app, tx| shell::engine_changed(app, tx, shown));
+        self.mailbox
+            .send(move |app, tx| shell::engine_changed(app, tx, shown));
     }
 }
 
@@ -118,7 +119,11 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let folder = database.parent().context("the database has no folder")?;
     let memory = Memory::load(folder);
-    let app = App::new(Api::waiting(), load_prefs(folder.join("rune-app.json")), Some(folder.join("rune-app.json")));
+    let app = App::new(
+        Api::waiting(),
+        load_prefs(folder.join("rune-app.json")),
+        Some(folder.join("rune-app.json")),
+    );
     let updates_by_itself = px_settings::updates_by_itself(&app.prefs);
     let mailbox = app.api.mailbox.clone();
     let window = window::build(app, hidden, memory.get().window);
@@ -135,7 +140,9 @@ pub fn run(args: &[String]) -> Result<()> {
         visible: watch::Sender::new(!hidden),
     };
     let desktop = DESKTOP.get_or_init(|| desktop);
-    std::thread::Builder::new().name("palinex-engine".into()).spawn(move || keep_running(desktop))?;
+    std::thread::Builder::new()
+        .name("palinex-engine".into())
+        .spawn(move || keep_running(desktop))?;
     if hidden {
         // A window that is not there has no first frame to wait for.
         desktop.mailbox.send(|_, _| tray::create());
@@ -153,7 +160,10 @@ fn load_prefs(file: PathBuf) -> Prefs {
 
 /// Start the engine, and start it again when the user asks after an error.
 fn keep_running(desktop: &'static Desktop) {
-    let runtime = tokio::runtime::Builder::new_multi_thread().thread_name("palinex").enable_all().build();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("palinex")
+        .enable_all()
+        .build();
     let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(e) => return desktop.set_state(State::Failed(e.to_string())),
@@ -192,7 +202,9 @@ async fn run_engine(desktop: &'static Desktop) -> Result<()> {
         Started::Running(engine) => engine,
         Started::AlreadyOpen(port) => {
             if !first::open(port, desktop.start.hidden) {
-                return Err(anyhow!("Another Palinex runs without a window, for example `palinex serve` of an earlier version. Stop it, then try again."));
+                return Err(anyhow!(
+                    "Another Palinex runs without a window, for example `palinex serve` of an earlier version. Stop it, then try again."
+                ));
             }
             desktop.window.quit();
             return Ok(());
@@ -219,17 +231,18 @@ async fn watch_changes(desktop: &'static Desktop, writer: Writer) {
     let mut visible = desktop.visible.subscribe();
     let mut known = writer.changes.since(0).number;
     loop {
-        if !*visible.borrow_and_update()
-            && visible.wait_for(|v| *v).await.is_err() {
-                return;
-            }
+        if !*visible.borrow_and_update() && visible.wait_for(|v| *v).await.is_err() {
+            return;
+        }
         let since = tokio::select! {
             since = writer.changes.wait(known, Duration::from_secs(3600)) => since,
             _ = visible.changed() => continue,
         };
         known = since.number;
         if since.changed {
-            desktop.mailbox.send(move |app, tx| shell::news(app, tx, since.sessions));
+            desktop
+                .mailbox
+                .send(move |app, tx| shell::news(app, tx, since.sessions));
         }
     }
 }

@@ -5,8 +5,8 @@ mod bench_top;
 mod desktop;
 mod first;
 mod memory;
-mod palette;
 mod notices;
+mod palette;
 mod scan;
 mod shell;
 mod sidebar;
@@ -32,7 +32,9 @@ fn main() -> Result<()> {
 
 /// Without a screen, a plain start says so and names the terminal commands.
 fn opens_the_app(args: &[String], has_screen: bool) -> bool {
-    let asks = args.iter().any(|a| ["--help", "-h", "--version", "-V"].contains(&a.as_str()));
+    let asks = args
+        .iter()
+        .any(|a| ["--help", "-h", "--version", "-V"].contains(&a.as_str()));
     !asks && has_screen && palinex_core::wants_app(args)
 }
 
@@ -47,12 +49,30 @@ mod tests {
 
     #[test]
     fn only_a_plain_start_opens_the_app() {
-        let opens = |args: &str, screen| opens_the_app(&args.split_whitespace().map(str::to_string).collect::<Vec<_>>(), screen);
+        let opens = |args: &str, screen| {
+            opens_the_app(
+                &args
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                screen,
+            )
+        };
         for args in ["", "--hidden", "--no-scan"] {
             assert!(opens(args, true), "{args}");
             assert!(!opens(args, false), "{args}");
         }
-        for args in ["serve", "--port 8500 serve", "--no-open", "--demo", "mcp", "scan --background", "recall words", "--version", "--hidden -h"] {
+        for args in [
+            "serve",
+            "--port 8500 serve",
+            "--no-open",
+            "--demo",
+            "mcp",
+            "scan --background",
+            "recall words",
+            "--version",
+            "--hidden -h",
+        ] {
             assert!(!opens(args, true), "{args}");
         }
     }

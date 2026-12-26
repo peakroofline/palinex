@@ -61,7 +61,9 @@ impl Shell {
     }
 
     pub fn is_indexing(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| s.background_scan.scanning)
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.background_scan.scanning)
     }
 }
 
@@ -89,8 +91,12 @@ pub fn news(app: &mut App, _: &mut Tx, sessions: Option<Vec<String>>) {
         Route::Session(id) => Some(id.clone()),
         _ => None,
     };
-    if let Some(id) = open.as_ref().filter(|id| sessions.as_ref().is_none_or(|s| s.contains(id))) {
-        app.api.refresh(&format!("/api/sessions/{}", api::encode(id)));
+    if let Some(id) = open
+        .as_ref()
+        .filter(|id| sessions.as_ref().is_none_or(|s| s.contains(id)))
+    {
+        app.api
+            .refresh(&format!("/api/sessions/{}", api::encode(id)));
     }
     if sessions.is_none_or(|s| s.iter().any(|id| Some(id) != open.as_ref())) {
         // News from before the page was read, such as the work of the engine at
@@ -126,27 +132,60 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
     let shell = app.slot::<Shell>().unwrap_or(&default);
     // See `window::leave`.
     if shell.closed {
-        return el().key("root").w_full().h_full().fill(t.bg).instant_changes();
+        return el()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(t.bg)
+            .instant_changes();
     }
     let narrow = cx.window_width() <= NARROW;
-    let left = if narrow { 0.0 } else { sidebar::width(app.prefs.sidebar_collapsed) + EDGE };
+    let left = if narrow {
+        0.0
+    } else {
+        sidebar::width(app.prefs.sidebar_collapsed) + EDGE
+    };
 
     // Times such as "5 min ago" are true for one minute.
-    let minute = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60);
+    let minute = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 60);
     cx.wake_at_unix((minute as i64 + 1) * 60_000);
 
-    let version = (app.revision(), &app.route, &shell.engine, app.api.is_connected(), minute, t.dark, t.glass);
-    let content = el().key("content").pin(Some(left), Some(0.0), Some(0.0), Some(0.0)).motion(motion::GLIDE).hold_landing_width()
+    let version = (
+        app.revision(),
+        &app.route,
+        &shell.engine,
+        app.api.is_connected(),
+        minute,
+        t.dark,
+        t.glass,
+    );
+    let content = el()
+        .key("content")
+        .pin(Some(left), Some(0.0), Some(0.0), Some(0.0))
+        .motion(motion::GLIDE)
+        .hold_landing_width()
         .child(memo("page", version, || page(app, shell, cx, &t)));
     bench::built(app);
 
-    let mut all = el().key("root").w_full().h_full().fill(t.bg)
+    let mut all = el()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
         .child(glass::backdrop(&t))
         .child(content)
         .child(topbar::view(app, shell, &t, left, narrow, minute))
         .children(sidebar::view(app, shell, &t, narrow))
         // The dialogs and menus of the pages.
-        .child(el().key(LAYER).absolute(0.0, 0.0).w_full().h_full().overlay_target(LAYER));
+        .child(
+            el().key(LAYER)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .overlay_target(LAYER),
+        );
     all = all.children(palette::view(app, &t));
     all.children(notices::view(app, shell, &t))
 }
@@ -161,8 +200,17 @@ fn page(app: &App, shell: &Shell, cx: &mut Cx<App>, t: &Rc<Theme>) -> El {
         _ => None,
     };
     let below = if tabs.is_some() { TABS } else { 0.0 };
-    let mut page = el().key(key).absolute(0.0, 0.0).w_full().h_full().transition(motion::page())
-        .child(rune::col().pin(Some(0.0), Some(below), Some(0.0), Some(0.0)).child(screen.body))
+    let mut page = el()
+        .key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .transition(motion::page())
+        .child(
+            rune::col()
+                .pin(Some(0.0), Some(below), Some(0.0), Some(0.0))
+                .child(screen.body),
+        )
         .children(tabs);
     for layer in screen.layer {
         page = page.portal(LAYER, layer);
@@ -173,16 +221,33 @@ fn page(app: &App, shell: &Shell, cx: &mut Cx<App>, t: &Rc<Theme>) -> El {
 /// Doctor and the projects draw their own tabs. These float below the top bar,
 /// and the page starts lower.
 fn compare_tabs(t: &Theme, tab: CompareTab) -> El {
-    const ALL: [CompareTab; 4] = [CompareTab::Run, CompareTab::Results, CompareTab::Sets, CompareTab::Replay];
+    const ALL: [CompareTab; 4] = [
+        CompareTab::Run,
+        CompareTab::Results,
+        CompareTab::Sets,
+        CompareTab::Replay,
+    ];
     let names = ["Run a test", "Results", "Task sets", "Commit replay"];
-    let choice = widgets::segmented(t, "compare tabs", &names, ALL.iter().position(|a| *a == tab).unwrap_or(0), |app, i, _| app.go(Route::Compare(ALL[i])));
-    glass::surface(t, Level::Bar, 11.0).key("compare-tabs").pin(Some(26.0), Some(60.0), None, None).padding(2.0).child(choice)
+    let choice = widgets::segmented(
+        t,
+        "compare tabs",
+        &names,
+        ALL.iter().position(|a| *a == tab).unwrap_or(0),
+        |app, i, _| app.go(Route::Compare(ALL[i])),
+    );
+    glass::surface(t, Level::Bar, 11.0)
+        .key("compare-tabs")
+        .pin(Some(26.0), Some(60.0), None, None)
+        .padding(2.0)
+        .child(choice)
 }
 
 /// Tabs of one page change inside it. Only another page moves in.
 fn page_key(route: &Route) -> String {
     match route {
-        Route::Work { project: Some(id), .. } => format!("project {id}"),
+        Route::Work {
+            project: Some(id), ..
+        } => format!("project {id}"),
         Route::Session(id) => format!("session {id}"),
         other => format!("{:?}", other.section()),
     }
@@ -236,8 +301,17 @@ mod tests {
     #[test]
     fn a_tab_is_not_another_page() {
         let key = |project, tab| page_key(&Route::Work { project, tab });
-        assert_eq!(key(Some(1), WorkTab::Overview), key(Some(1), WorkTab::Handoff));
-        assert_ne!(key(Some(1), WorkTab::Overview), key(Some(2), WorkTab::Overview));
-        assert_ne!(key(None, WorkTab::Overview), page_key(&Route::Session("1".into())));
+        assert_eq!(
+            key(Some(1), WorkTab::Overview),
+            key(Some(1), WorkTab::Handoff)
+        );
+        assert_ne!(
+            key(Some(1), WorkTab::Overview),
+            key(Some(2), WorkTab::Overview)
+        );
+        assert_ne!(
+            key(None, WorkTab::Overview),
+            page_key(&Route::Session("1".into()))
+        );
     }
 }

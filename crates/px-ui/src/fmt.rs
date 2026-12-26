@@ -17,7 +17,9 @@ fn group(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) { out.push(','); }
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
         out.push(c);
     }
     out
@@ -35,46 +37,82 @@ pub fn compact(n: impl Into<f64>) -> String {
 
 pub fn usd(n: f64) -> String {
     let cents = (n.abs() * 100.0).round() as u64;
-    format!("{}${}.{:02}", if n < 0.0 && cents > 0 { "-" } else { "" }, group(cents / 100), cents % 100)
+    format!(
+        "{}${}.{:02}",
+        if n < 0.0 && cents > 0 { "-" } else { "" },
+        group(cents / 100),
+        cents % 100
+    )
 }
 
-pub fn percent(share: f64) -> String { format!("{:.0}%", share * 100.0) }
+pub fn percent(share: f64) -> String {
+    format!("{:.0}%", share * 100.0)
+}
 
 /// "3 sessions", "1 session".
-pub fn count(n: i64, one: &str) -> String { count_as(n, one, &format!("{one}s")) }
-
-pub fn count_as(n: i64, one: &str, many: &str) -> String {
-    format!("{} {}", number(n as f64), if n.abs() == 1 { one } else { many })
+pub fn count(n: i64, one: &str) -> String {
+    count_as(n, one, &format!("{one}s"))
 }
 
-pub fn or_dash<T>(value: Option<T>, write: impl FnOnce(T) -> String) -> String { value.map_or_else(|| "—".into(), write) }
+pub fn count_as(n: i64, one: &str, many: &str) -> String {
+    format!(
+        "{} {}",
+        number(n as f64),
+        if n.abs() == 1 { one } else { many }
+    )
+}
+
+pub fn or_dash<T>(value: Option<T>, write: impl FnOnce(T) -> String) -> String {
+    value.map_or_else(|| "—".into(), write)
+}
 
 pub fn date(iso: &str) -> Option<DateTime<Local>> {
-    if let Ok(d) = DateTime::parse_from_rfc3339(iso) { return Some(d.with_timezone(&Local)); }
-    for form in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
-        if let Ok(d) = NaiveDateTime::parse_from_str(iso, form) { return Some(d.and_utc().with_timezone(&Local)); }
+    if let Ok(d) = DateTime::parse_from_rfc3339(iso) {
+        return Some(d.with_timezone(&Local));
     }
-    NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|d| d.and_utc().with_timezone(&Local))
+    for form in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(d) = NaiveDateTime::parse_from_str(iso, form) {
+            return Some(d.and_utc().with_timezone(&Local));
+        }
+    }
+    NaiveDate::parse_from_str(iso, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|d| d.and_utc().with_timezone(&Local))
 }
 
 fn write(iso: &str, form: &str, keep: usize) -> String {
-    if iso.is_empty() { return "—".into(); }
-    date(iso).map_or_else(|| iso.chars().take(keep).collect(), |d| d.format(form).to_string())
+    if iso.is_empty() {
+        return "—".into();
+    }
+    date(iso).map_or_else(
+        || iso.chars().take(keep).collect(),
+        |d| d.format(form).to_string(),
+    )
 }
 
 /// "Dec 21, 14:05"
-pub fn short_date(iso: &str) -> String { write(iso, "%b %-d, %H:%M", 16) }
+pub fn short_date(iso: &str) -> String {
+    write(iso, "%b %-d, %H:%M", 16)
+}
 /// "Dec 21, 2026, 14:05"
-pub fn full_date(iso: &str) -> String { write(iso, "%b %-d, %Y, %H:%M", 19) }
-pub fn time(iso: &str) -> String { write(iso, "%H:%M:%S", 19) }
+pub fn full_date(iso: &str) -> String {
+    write(iso, "%b %-d, %Y, %H:%M", 19)
+}
+pub fn time(iso: &str) -> String {
+    write(iso, "%H:%M:%S", 19)
+}
 /// "Dec 21"
 pub fn day(iso: &str) -> String {
-    NaiveDate::parse_from_str(iso.get(..10).unwrap_or(iso), "%Y-%m-%d").map_or_else(|_| iso.into(), |d| d.format("%b %-d").to_string())
+    NaiveDate::parse_from_str(iso.get(..10).unwrap_or(iso), "%Y-%m-%d")
+        .map_or_else(|_| iso.into(), |d| d.format("%b %-d").to_string())
 }
 
 /// "just now", "5 min ago", "3 hr ago", "2 d ago", then the date.
 pub fn ago(iso: &str) -> String {
-    let Some(d) = date(iso) else { return iso.chars().take(19).collect() };
+    let Some(d) = date(iso) else {
+        return iso.chars().take(19).collect();
+    };
     let minutes = (Utc::now() - d.with_timezone(&Utc)).num_minutes();
     match minutes {
         ..1 => "just now".into(),
@@ -102,9 +140,26 @@ mod tests {
 
     #[test]
     fn numbers_read_as_in_the_dashboard() {
-        assert_eq!([number(1234567), number(0), number(-1200), number(2.5)], ["1,234,567", "0", "-1,200", "2.5"]);
-        assert_eq!([compact(999), compact(1234), compact(2_500_000), compact(3.1e9)], ["999", "1.2K", "2.5M", "3.10B"]);
-        assert_eq!([usd(0.0), usd(1234.5), usd(-0.004), usd(-3.0)], ["$0.00", "$1,234.50", "$0.00", "-$3.00"]);
-        assert_eq!([count(1, "session"), count(42, "session")], ["1 session", "42 sessions"]);
+        assert_eq!(
+            [number(1234567), number(0), number(-1200), number(2.5)],
+            ["1,234,567", "0", "-1,200", "2.5"]
+        );
+        assert_eq!(
+            [
+                compact(999),
+                compact(1234),
+                compact(2_500_000),
+                compact(3.1e9)
+            ],
+            ["999", "1.2K", "2.5M", "3.10B"]
+        );
+        assert_eq!(
+            [usd(0.0), usd(1234.5), usd(-0.004), usd(-3.0)],
+            ["$0.00", "$1,234.50", "$0.00", "-$3.00"]
+        );
+        assert_eq!(
+            [count(1, "session"), count(42, "session")],
+            ["1 session", "42 sessions"]
+        );
     }
 }

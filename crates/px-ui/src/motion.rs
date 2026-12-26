@@ -29,12 +29,18 @@ const FLOAT: SpringPair = SpringPair::new(MORPH, Spring::new(0.22, 0.0));
 
 /// A page that replaces another: a short rise and a fade. The old page only fades.
 pub fn page() -> Transition {
-    Transition::asymmetric(Transition::opacity().combined(Transition::offset(0.0, 8.0)), Transition::opacity()).springs(tokens::pair::GLIDE)
+    Transition::asymmetric(
+        Transition::opacity().combined(Transition::offset(0.0, 8.0)),
+        Transition::opacity(),
+    )
+    .springs(tokens::pair::GLIDE)
 }
 
 /// A menu, palette or dialog that opens near its cause. On `glass::surface` the pane bends light in as it comes.
 pub fn popover() -> Transition {
-    Transition::opacity().combined(Transition::scale(0.97)).springs(FLOAT)
+    Transition::opacity()
+        .combined(Transition::scale(0.97))
+        .springs(FLOAT)
 }
 
 /// A panel from the right edge.
@@ -44,20 +50,35 @@ pub fn drawer(width: f32) -> Transition {
 
 /// Rows and cards that appear or leave.
 pub fn row() -> Transition {
-    Transition::opacity().combined(Transition::offset(0.0, 4.0)).springs(tokens::pair::SETTLE)
+    Transition::opacity()
+        .combined(Transition::offset(0.0, 4.0))
+        .springs(tokens::pair::SETTLE)
 }
 
 /// A bar whose width follows its value. For many bars at once, scale them instead: width is layout.
-pub fn bar(bar: El, width: f32) -> El { bar.animated_width(width, GROW) }
+pub fn bar(bar: El, width: f32) -> El {
+    bar.animated_width(width, GROW)
+}
 
 /// The part of a row that opens below it. Always build it; give it a key and its natural height.
-pub fn details(part: El, open: bool) -> El { part.animated_height_auto(open, OPEN) }
+pub fn details(part: El, open: bool) -> El {
+    part.animated_height_auto(open, OPEN)
+}
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn nothing_bounces_and_everything_is_short() {
-        for spring in [super::SNAP, super::SETTLE, super::REFLOW, super::GLIDE, super::MORPH, super::COUNT, super::GROW, super::OPEN] {
+        for spring in [
+            super::SNAP,
+            super::SETTLE,
+            super::REFLOW,
+            super::GLIDE,
+            super::MORPH,
+            super::COUNT,
+            super::GROW,
+            super::OPEN,
+        ] {
             assert_eq!(spring.bounce, 0.0);
             assert!(spring.duration <= 0.45, "{spring:?}");
         }

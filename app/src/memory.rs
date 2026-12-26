@@ -33,7 +33,10 @@ impl Memory {
     pub fn load(folder: &Path) -> Self {
         let file = folder.join("app.json");
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        Self { file, remembered: Mutex::new(serde_json::from_str(&text).unwrap_or_default()) }
+        Self {
+            file,
+            remembered: Mutex::new(serde_json::from_str(&text).unwrap_or_default()),
+        }
     }
 
     pub fn get(&self) -> Remembered {
@@ -59,7 +62,13 @@ mod tests {
     fn remembers_after_a_restart_and_survives_a_broken_file() {
         let folder = std::env::temp_dir().join(format!("palinex_rune_app_{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let place = Place { x: -8, y: 0, width: 1280, height: 800, maximized: true };
+        let place = Place {
+            x: -8,
+            y: 0,
+            width: 1280,
+            height: 800,
+            maximized: true,
+        };
         Memory::load(&folder).change(|m| m.window = Some(place));
         let memory = Memory::load(&folder).get();
         assert_eq!(memory.window, Some(place));

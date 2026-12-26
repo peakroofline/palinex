@@ -32,31 +32,65 @@ pub struct Handoff {
 
 impl Default for Handoff {
     fn default() -> Self {
-        Self { task: TextEdit::default(), budget: 1, project: None, run: 0, loading: false, data: None, error: None, copied: false, copying: false }
+        Self {
+            task: TextEdit::default(),
+            budget: 1,
+            project: None,
+            run: 0,
+            loading: false,
+            data: None,
+            error: None,
+            copied: false,
+            copying: false,
+        }
     }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Answer { generated_at: String, stale_warnings: Vec<String>, stats: Stats, markdown: String, suggested_next_action: Option<String> }
+struct Answer {
+    generated_at: String,
+    stale_warnings: Vec<String>,
+    stats: Stats,
+    markdown: String,
+    suggested_next_action: Option<String>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Stats { estimated_tokens: i64 }
+struct Stats {
+    estimated_tokens: i64,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Memory { records: Vec<Record> }
+struct Memory {
+    records: Vec<Record>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Record { id: i64, kind: String, confidence: Option<String>, display_content: String, freshness_state: String, evidence_count: i64, distinct_session_count: i64, user_confirmation_state: String }
+struct Record {
+    id: i64,
+    kind: String,
+    confidence: Option<String>,
+    display_content: String,
+    freshness_state: String,
+    evidence_count: i64,
+    distinct_session_count: i64,
+    user_confirmation_state: String,
+}
 
-fn place(id: i64) -> String { format!("/api/projects/{id}/context-handoff") }
+fn place(id: i64) -> String {
+    format!("/api/projects/{id}/context-handoff")
+}
 
 fn load(app: &mut App, id: i64) {
     let h = &mut work(app).handoff;
-    if h.project != Some(id) { h.data = None; h.task = TextEdit::default(); }
+    if h.project != Some(id) {
+        h.data = None;
+        h.task = TextEdit::default();
+    }
     h.project = Some(id);
     h.run += 1;
     h.loading = true;
@@ -65,67 +99,194 @@ fn load(app: &mut App, id: i64) {
     let run = h.run;
     let mut body = json!({ "budget": BUDGETS[h.budget] });
     let task = h.task.text.trim();
-    if !task.is_empty() { body["task"] = task.into(); }
-    app.api.post::<Answer>(place(id), &body, move |app, _, answer| {
-        let h = &mut work(app).handoff;
-        // A newer request answers this question.
-        if h.run != run { return; }
-        h.loading = false;
-        match answer {
-            Ok(a) => h.data = Some(Rc::new(a)),
-            Err(e) => { h.data = None; h.error = Some(format!("Could not generate handoff: {}", e.message)); }
-        }
-    });
+    if !task.is_empty() {
+        body["task"] = task.into();
+    }
+    app.api
+        .post::<Answer>(place(id), &body, move |app, _, answer| {
+            let h = &mut work(app).handoff;
+            // A newer request answers this question.
+            if h.run != run {
+                return;
+            }
+            h.loading = false;
+            match answer {
+                Ok(a) => h.data = Some(Rc::new(a)),
+                Err(e) => {
+                    h.data = None;
+                    h.error = Some(format!("Could not generate handoff: {}", e.message));
+                }
+            }
+        });
 }
 
 /// Make a handoff and copy it at once.
 pub fn copy_new(app: &mut App, id: i64) {
-    if std::mem::replace(&mut work(app).handoff.copying, true) { return; }
-    app.api.post::<Answer>(place(id), &json!({ "budget": "standard" }), |app, tx, answer| {
-        work(app).handoff.copying = false;
-        match answer {
-            Ok(a) => { tx.copy(a.markdown); app.toast("Handoff copied to clipboard.", false, tx) }
-            Err(e) => app.toast(format!("Could not generate handoff: {}", e.message), true, tx),
-        }
-    });
+    if std::mem::replace(&mut work(app).handoff.copying, true) {
+        return;
+    }
+    app.api.post::<Answer>(
+        place(id),
+        &json!({ "budget": "standard" }),
+        |app, tx, answer| {
+            work(app).handoff.copying = false;
+            match answer {
+                Ok(a) => {
+                    tx.copy(a.markdown);
+                    app.toast("Handoff copied to clipboard.", false, tx)
+                }
+                Err(e) => app.toast(
+                    format!("Could not generate handoff: {}", e.message),
+                    true,
+                    tx,
+                ),
+            }
+        },
+    );
 }
 
 pub fn view(app: &App, t: &Theme, w: &Work, id: i64) -> El {
     let h = &w.handoff;
-    if h.project != Some(id) { app.api.mailbox.send(move |app, _| if work(app).handoff.project != Some(id) { load(app, id) }); }
+    if h.project != Some(id) {
+        app.api.mailbox.send(move |app, _| {
+            if work(app).handoff.project != Some(id) {
+                load(app, id)
+            }
+        });
+    }
     let own = h.project == Some(id);
     let data = h.data.as_ref().filter(|_| own);
-    let task = TextInput::new(&h.task).placeholder("What should the next agent do? Leave empty for a general handoff.").label("Task focus (optional)").width(None)
-        .on_edit(|app: &mut App| &mut work(app).handoff.task).on_submit(move |app: &mut App, _| load(app, id)).build(&t.kit);
-    let mut bar = row().key("bar").w_full().flex_wrap().center_y().gap(10.0).child(widgets::muted(t, "Length"))
-        .child(widgets::segmented(t, "budget", &["Compact", "Standard", "Detailed"], h.budget, move |app, n, _| { work(app).handoff.budget = n; load(app, id) }));
-    if let Some(a) = data { bar = bar.child(text(format!("~{} tokens", fmt::number(a.stats.estimated_tokens as f64))).font(digits(size::SMALL)).color(t.muted)); }
+    let task = TextInput::new(&h.task)
+        .placeholder("What should the next agent do? Leave empty for a general handoff.")
+        .label("Task focus (optional)")
+        .width(None)
+        .on_edit(|app: &mut App| &mut work(app).handoff.task)
+        .on_submit(move |app: &mut App, _| load(app, id))
+        .build(&t.kit);
+    let mut bar = row()
+        .key("bar")
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(10.0)
+        .child(widgets::muted(t, "Length"))
+        .child(widgets::segmented(
+            t,
+            "budget",
+            &["Compact", "Standard", "Detailed"],
+            h.budget,
+            move |app, n, _| {
+                work(app).handoff.budget = n;
+                load(app, id)
+            },
+        ));
+    if let Some(a) = data {
+        bar = bar.child(
+            text(format!(
+                "~{} tokens",
+                fmt::number(a.stats.estimated_tokens as f64)
+            ))
+            .font(digits(size::SMALL))
+            .color(t.muted),
+        );
+    }
     let busy = h.loading || !own;
     let words = data.cloned();
     let can_copy = data.is_some_and(|a| !a.markdown.is_empty()) && !busy;
-    bar = bar.child(rune::el().grow(1.0))
-        .child(widgets::button(t, "again", if busy { "Generating…" } else { "Regenerate" }, Look::Plain, move |app, _| load(app, id)).disabled(busy))
-        .child(widgets::button(t, "copy", if h.copied { "Copied!" } else { "Copy handoff" }, Look::Main, move |app, tx| {
-            let Some(a) = &words else { return };
-            tx.copy(a.markdown.clone());
-            let h = &mut work(app).handoff;
-            h.copied = true;
-            let run = h.run;
-            app.api.later(Duration::from_secs(2), move |app, _| { let h = &mut work(app).handoff; if h.run == run { h.copied = false; } });
-        }).disabled(!can_copy).opacity(if can_copy { 1.0 } else { 0.5 }));
-    let mut parts = vec![col().key("task").w_full().gap(6.0).child(widgets::muted(t, "Next task")).child(task), bar];
-    if let Some(e) = h.error.as_ref().filter(|_| own) { parts.push(problem(t, "retry handoff", e, move |app, _| load(app, id))); }
+    bar = bar
+        .child(rune::el().grow(1.0))
+        .child(
+            widgets::button(
+                t,
+                "again",
+                if busy { "Generating…" } else { "Regenerate" },
+                Look::Plain,
+                move |app, _| load(app, id),
+            )
+            .disabled(busy),
+        )
+        .child(
+            widgets::button(
+                t,
+                "copy",
+                if h.copied { "Copied!" } else { "Copy handoff" },
+                Look::Main,
+                move |app, tx| {
+                    let Some(a) = &words else { return };
+                    tx.copy(a.markdown.clone());
+                    let h = &mut work(app).handoff;
+                    h.copied = true;
+                    let run = h.run;
+                    app.api.later(Duration::from_secs(2), move |app, _| {
+                        let h = &mut work(app).handoff;
+                        if h.run == run {
+                            h.copied = false;
+                        }
+                    });
+                },
+            )
+            .disabled(!can_copy)
+            .opacity(if can_copy { 1.0 } else { 0.5 }),
+        );
+    let mut parts = vec![
+        col()
+            .key("task")
+            .w_full()
+            .gap(6.0)
+            .child(widgets::muted(t, "Next task"))
+            .child(task),
+        bar,
+    ];
+    if let Some(e) = h.error.as_ref().filter(|_| own) {
+        parts.push(problem(t, "retry handoff", e, move |app, _| load(app, id)));
+    }
     match data {
         Some(a) => {
             if !a.stale_warnings.is_empty() {
-                parts.push(row().key("stale").w_full().gap(8.0).child(widgets::pill("stale files", t.warn)).child(widgets::body(t, a.stale_warnings.join(" · ")).grow(1.0).w(0.0)));
+                parts.push(
+                    row()
+                        .key("stale")
+                        .w_full()
+                        .gap(8.0)
+                        .child(widgets::pill("stale files", t.warn))
+                        .child(
+                            widgets::body(t, a.stale_warnings.join(" · "))
+                                .grow(1.0)
+                                .w(0.0),
+                        ),
+                );
             }
-            let mut head = row().w_full().gap(12.0).child(widgets::muted(t, format!("Generated {}", fmt::ago(&a.generated_at))));
-            if let Some(next) = a.suggested_next_action.as_ref().filter(|s| !s.is_empty()) { head = head.child(widgets::muted(t, format!("Next: {next}")).grow(1.0).w(0.0).truncate().help(next.clone())); }
-            parts.push(widgets::card(t).key("text").opacity(if h.loading { 0.55 } else { 1.0 }).child(head)
-                .child(text(a.markdown.clone()).font(TextStyle::new(12.5, 450.0).lh(19.5).mono()).color(t.text).wrap_anywhere().selectable(true).w_full()));
+            let mut head = row().w_full().gap(12.0).child(widgets::muted(
+                t,
+                format!("Generated {}", fmt::ago(&a.generated_at)),
+            ));
+            if let Some(next) = a.suggested_next_action.as_ref().filter(|s| !s.is_empty()) {
+                head = head.child(
+                    widgets::muted(t, format!("Next: {next}"))
+                        .grow(1.0)
+                        .w(0.0)
+                        .truncate()
+                        .help(next.clone()),
+                );
+            }
+            parts.push(
+                widgets::card(t)
+                    .key("text")
+                    .opacity(if h.loading { 0.55 } else { 1.0 })
+                    .child(head)
+                    .child(
+                        text(a.markdown.clone())
+                            .font(TextStyle::new(12.5, 450.0).lh(19.5).mono())
+                            .color(t.text)
+                            .wrap_anywhere()
+                            .selectable(true)
+                            .w_full(),
+                    ),
+            );
         }
-        None if h.error.is_none() || !own => parts.push(widgets::card_loading(t, 360.0).key("loading")),
+        None if h.error.is_none() || !own => {
+            parts.push(widgets::card_loading(t, 360.0).key("loading"))
+        }
         None => {}
     }
     parts.push(memory(app, t, id).key("memory"));
@@ -133,21 +294,40 @@ pub fn view(app: &App, t: &Theme, w: &Work, id: i64) -> El {
 }
 
 fn freshness(t: &Theme, state: &str) -> Color {
-    match state { "confirmed" => t.good, "rejected" | "superseded" => t.bad, "stale" | "uncertain" => t.warn, _ => t.text_2 }
+    match state {
+        "confirmed" => t.good,
+        "rejected" | "superseded" => t.bad,
+        "stale" | "uncertain" => t.warn,
+        _ => t.text_2,
+    }
 }
 
 fn confirm(app: &mut App, id: i64, record: i64, state: &'static str) {
     let path = format!("/api/projects/{id}/memory");
-    app.api.post::<Value>(format!("{path}/{record}/confirm"), &json!({ "state": state }), move |app, tx, answer| match answer {
-        Ok(_) => { app.api.refresh(&path); app.toast(format!("Project memory {state}."), false, tx) }
-        Err(e) => app.toast(format!("Could not update project memory: {}", e.message), true, tx),
-    });
+    app.api.post::<Value>(
+        format!("{path}/{record}/confirm"),
+        &json!({ "state": state }),
+        move |app, tx, answer| match answer {
+            Ok(_) => {
+                app.api.refresh(&path);
+                app.toast(format!("Project memory {state}."), false, tx)
+            }
+            Err(e) => app.toast(
+                format!("Could not update project memory: {}", e.message),
+                true,
+                tx,
+            ),
+        },
+    );
 }
 
 fn memory(app: &App, t: &Theme, id: i64) -> El {
     let path = format!("/api/projects/{id}/memory");
     let answer = app.query::<Memory>(&path);
-    let count = answer.data.as_ref().map(|m| widgets::muted(t, fmt::count(m.records.len() as i64, "record")));
+    let count = answer
+        .data
+        .as_ref()
+        .map(|m| widgets::muted(t, fmt::count(m.records.len() as i64, "record")));
     let c = widgets::section(t, "What Palinex remembers about this project", count);
     match (&answer.data, &answer.error) {
         (None, Some(e)) => c.child(widgets::failed(t, e, path)),

@@ -66,15 +66,33 @@ impl Optics {
             Level::Floating => (15.0, 26.0, 0.14, 1.0, 11.0, 0.0),
             Level::Control => (8.0, 9.0, 0.14, 1.04, 0.0, 0.0),
         };
-        Self { bevel, depth, dispersion, magnify, frost, rim_frost, tone, light }
+        Self {
+            bevel,
+            depth,
+            dispersion,
+            magnify,
+            frost,
+            rim_frost,
+            tone,
+            light,
+        }
     }
 }
 
-fn pack(level: Level, dark: bool) -> f32 { (level as u32 | u32::from(dark) << 2) as f32 }
+fn pack(level: Level, dark: bool) -> f32 {
+    (level as u32 | u32::from(dark) << 2) as f32
+}
 
 fn unpack(data: f32) -> (Level, bool) {
     let bits = data as u32;
-    (match bits & 3 { 0 => Level::Bar, 1 => Level::Floating, _ => Level::Control }, bits & 4 != 0)
+    (
+        match bits & 3 {
+            0 => Level::Bar,
+            1 => Level::Floating,
+            _ => Level::Control,
+        },
+        bits & 4 != 0,
+    )
 }
 
 /// The panel that stands in for glass: opaque, so it costs nothing extra.
@@ -92,30 +110,86 @@ fn plain(t: &Theme, level: Level) -> Color {
 pub fn surface(t: &Theme, level: Level, radius: f32) -> El {
     let pane = rune::el().radius(radius);
     let pane = if t.glass {
-        pane.effect(behind::MARK).effect_backdrop(true).effect_backdrop_bounded(true).effect_backdrop_coalesce(true).effect_applies_opacity(true)
-            .effect_bleed(match level { Level::Bar => 16.0, Level::Floating => 14.0, Level::Control => 2.0 })
+        pane.effect(behind::MARK)
+            .effect_backdrop(true)
+            .effect_backdrop_bounded(true)
+            .effect_backdrop_coalesce(true)
+            .effect_applies_opacity(true)
+            .effect_bleed(match level {
+                Level::Bar => 16.0,
+                Level::Floating => 14.0,
+                Level::Control => 2.0,
+            })
             .effect_data([pack(level, t.dark), 0.0, 0.0, 0.0])
-            .effect_fallback(plain(t, level)).effect_fallback_border(1.0, t.border_strong)
+            .effect_fallback(plain(t, level))
+            .effect_fallback_border(1.0, t.border_strong)
     } else {
-        pane.fill(plain(t, level)).border(1.0, if level == Level::Bar { t.border } else { t.border_strong })
+        pane.fill(plain(t, level)).border(
+            1.0,
+            if level == Level::Bar {
+                t.border
+            } else {
+                t.border_strong
+            },
+        )
     };
-    if level != Level::Floating { return pane; }
-    let shade = |y, blur, alpha| Shadow { x: 0.0, y, blur, spread: 0.0, color: Color::BLACK.alpha(alpha), inset: false };
-    if t.dark { pane.box_shadow(shade(12.0, 36.0, 0.50)) } else { pane.box_shadow(shade(1.0, 4.0, 0.06)).box_shadow(shade(12.0, 34.0, 0.13)) }
+    if level != Level::Floating {
+        return pane;
+    }
+    let shade = |y, blur, alpha| Shadow {
+        x: 0.0,
+        y,
+        blur,
+        spread: 0.0,
+        color: Color::BLACK.alpha(alpha),
+        inset: false,
+    };
+    if t.dark {
+        pane.box_shadow(shade(12.0, 36.0, 0.50))
+    } else {
+        pane.box_shadow(shade(1.0, 4.0, 0.06))
+            .box_shadow(shade(12.0, 34.0, 0.13))
+    }
 }
 
 /// Soft colour behind the glass, so there is light to bend. Fills the window.
 pub fn backdrop(t: &Theme) -> El {
     let field = |center, radius: [f32; 2], color: Color, alpha: f32| {
         // Eased stops: a straight ramp shows its end as an edge.
-        let stops = [0.0, 0.25, 0.5, 0.75, 1.0].map(|at: f32| (at, color.alpha(alpha * (1.0 - at * at * (3.0 - 2.0 * at)))));
-        rune::el().absolute(0.0, 0.0).w_full().h_full().radial_gradient(center, radius, stops)
+        let stops = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .map(|at: f32| (at, color.alpha(alpha * (1.0 - at * at * (3.0 - 2.0 * at)))));
+        rune::el()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radial_gradient(center, radius, stops)
     };
-    let (blue, violet, strength) = if t.dark { (0x1d4ed8, 0x6d28d9, 0.16) } else { (0x3b82f6, 0x8b5cf6, 0.055) };
-    rune::el().key("backdrop").absolute(0.0, 0.0).w_full().h_full().fill(t.bg)
-        .child(field([0.0, 0.0], [720.0, 560.0], Color::srgb(blue), strength))
-        .child(field([1.0, 1.0], [760.0, 620.0], Color::srgb(violet), strength * 0.75))
+    let (blue, violet, strength) = if t.dark {
+        (0x1d4ed8, 0x6d28d9, 0.16)
+    } else {
+        (0x3b82f6, 0x8b5cf6, 0.055)
+    };
+    rune::el()
+        .key("backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(field(
+            [0.0, 0.0],
+            [720.0, 560.0],
+            Color::srgb(blue),
+            strength,
+        ))
+        .child(field(
+            [1.0, 1.0],
+            [760.0, 620.0],
+            Color::srgb(violet),
+            strength * 0.75,
+        ))
 }
 
 /// Connects the glass renderer to the window.
-pub fn install(app: rune::App<App>) -> rune::App<App> { app.effect_compositor(lens::Glass::default()) }
+pub fn install(app: rune::App<App>) -> rune::App<App> {
+    app.effect_compositor(lens::Glass::default())
+}

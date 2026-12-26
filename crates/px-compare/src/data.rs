@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use crate::logic;
 
-fn or_empty<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(from: D) -> Result<T, D::Error> {
+fn or_empty<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    from: D,
+) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(from)?.unwrap_or_default())
 }
 
@@ -174,21 +176,48 @@ pub struct RunDetail {
 }
 
 impl RunDetail {
-    pub fn is_running(&self) -> bool { logic::is_running(&self.run.status) }
+    pub fn is_running(&self) -> bool {
+        logic::is_running(&self.run.status)
+    }
 }
 
 impl From<RawRun> for RunDetail {
     fn from(raw: RawRun) -> Self {
-        let RawRun { example, run, progress_percent, tasks, mut matrix, results } = raw;
-        let cells = tasks.iter().map(|task| {
-            run.models.iter().map(|model| {
-                let at = matrix.iter().position(|c| c.task_id == task.id && c.model == *model)?;
-                Some(matrix.swap_remove(at))
-            }).collect()
-        }).collect();
+        let RawRun {
+            example,
+            run,
+            progress_percent,
+            tasks,
+            mut matrix,
+            results,
+        } = raw;
+        let cells = tasks
+            .iter()
+            .map(|task| {
+                run.models
+                    .iter()
+                    .map(|model| {
+                        let at = matrix
+                            .iter()
+                            .position(|c| c.task_id == task.id && c.model == *model)?;
+                        Some(matrix.swap_remove(at))
+                    })
+                    .collect()
+            })
+            .collect();
         let summary = logic::model_summary(&run, &results);
         let lanes = logic::race_lanes(&run, &tasks, &results);
         let verdict = logic::verdict(&run, &tasks, &results, &summary);
-        Self { example, run, progress_percent, tasks, results, cells, summary, lanes, verdict }
+        Self {
+            example,
+            run,
+            progress_percent,
+            tasks,
+            results,
+            cells,
+            summary,
+            lanes,
+            verdict,
+        }
     }
 }

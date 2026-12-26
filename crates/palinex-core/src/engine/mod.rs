@@ -185,7 +185,9 @@ pub async fn scan(db: &Database, config: &AppConfig, background: bool) -> Result
                 scans.push(Vec::new());
             }
             for wsl in scans {
-                let scan = client.post(format!("http://127.0.0.1:{port}/api/scan")).query(&wsl);
+                let scan = client
+                    .post(format!("http://127.0.0.1:{port}/api/scan"))
+                    .query(&wsl);
                 let answer = scan.send().await?;
                 if answer.status() == StatusCode::CONFLICT {
                     println!("A scan is already in progress.");

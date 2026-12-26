@@ -20,7 +20,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     let t = Theme::of(app, cx);
     let start = Compare::default();
     let state = app.slot::<Compare>().unwrap_or(&start);
-    let tab = if let Route::Compare(tab) = app.route { tab } else { CompareTab::Run };
+    let tab = if let Route::Compare(tab) = app.route {
+        tab
+    } else {
+        CompareTab::Run
+    };
     let mut screen = match tab {
         CompareTab::Run => run::view(app, state, &t),
         CompareTab::Results => results::view(app, state, &t),

@@ -65,7 +65,10 @@ impl Mailbox {
 enum Link {
     /// The engine did not start yet. Requests wait.
     Waiting,
-    Ready { router: Router, runtime: Handle },
+    Ready {
+        router: Router,
+        runtime: Handle,
+    },
 }
 
 struct Entry {
@@ -112,25 +115,44 @@ fn decode<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result<T, ApiError>
             .ok()
             .and_then(|v| v.get("error")?.as_str().map(str::to_string));
         let short: String = text.chars().take(240).collect();
-        return Err(ApiError { status, message: reason.unwrap_or(short) });
+        return Err(ApiError {
+            status,
+            message: reason.unwrap_or(short),
+        });
     }
     // Some routes answer 204 without a body.
     let bytes = if bytes.is_empty() { b"null" } else { bytes };
-    serde_json::from_slice(bytes).map_err(|e| ApiError { status, message: format!("The answer was not as expected: {e}") })
+    serde_json::from_slice(bytes).map_err(|e| ApiError {
+        status,
+        message: format!("The answer was not as expected: {e}"),
+    })
 }
 
 impl Api {
     pub fn waiting() -> Self {
-        Self { link: Link::Waiting, mailbox: Mailbox::default(), entries: RefCell::default(), next: Cell::new(1), changes: Cell::new(0), blocking: false }
+        Self {
+            link: Link::Waiting,
+            mailbox: Mailbox::default(),
+            entries: RefCell::default(),
+            next: Cell::new(1),
+            changes: Cell::new(0),
+            blocking: false,
+        }
     }
 
     pub fn connected(router: Router, runtime: Handle) -> Self {
-        Self { link: Link::Ready { router, runtime }, ..Self::waiting() }
+        Self {
+            link: Link::Ready { router, runtime },
+            ..Self::waiting()
+        }
     }
 
     /// Each request ends before `query` returns.
     pub fn blocking(router: Router, runtime: Handle) -> Self {
-        Self { blocking: true, ..Self::connected(router, runtime) }
+        Self {
+            blocking: true,
+            ..Self::connected(router, runtime)
+        }
     }
 
     pub fn connect(&mut self, router: Router, runtime: Handle) {
@@ -141,26 +163,49 @@ impl Api {
         matches!(self.link, Link::Ready { .. })
     }
 
-    fn changed(&self) { self.changes.set(self.changes.get() + 1); }
+    fn changed(&self) {
+        self.changes.set(self.changes.get() + 1);
+    }
 
     /// Grows when an answer arrives or `refresh` runs.
-    pub(crate) fn revision(&self) -> u64 { self.changes.get() }
+    pub(crate) fn revision(&self) -> u64 {
+        self.changes.get()
+    }
 
     pub(crate) fn query<T: DeserializeOwned + Send + 'static>(&self, path: &str) -> Query<T> {
         let start = {
             let entries = self.entries.borrow();
-            entries.get(&TypeId::of::<T>()).and_then(|e| e.get(path)).is_none_or(|e| e.running.is_none() && (e.stale || (e.data.is_none() && e.error.is_none())))
+            entries
+                .get(&TypeId::of::<T>())
+                .and_then(|e| e.get(path))
+                .is_none_or(|e| {
+                    e.running.is_none() && (e.stale || (e.data.is_none() && e.error.is_none()))
+                })
         };
         if start && self.is_connected() {
             self.fetch::<T>(path);
         }
         let mut entries = self.entries.borrow_mut();
-        let Some(entry) = entries.get_mut(&TypeId::of::<T>()).and_then(|e| e.get_mut(path)) else {
-            return Query { data: None, error: None, loading: true };
+        let Some(entry) = entries
+            .get_mut(&TypeId::of::<T>())
+            .and_then(|e| e.get_mut(path))
+        else {
+            return Query {
+                data: None,
+                error: None,
+                loading: true,
+            };
         };
         entry.used.set(Instant::now());
-        let data = entry.data.clone().and_then(|data| data.downcast::<T>().ok());
-        Query { data, error: entry.error.clone(), loading: entry.running.is_some() }
+        let data = entry
+            .data
+            .clone()
+            .and_then(|data| data.downcast::<T>().ok());
+        Query {
+            data,
+            error: entry.error.clone(),
+            loading: entry.running.is_some(),
+        }
     }
 
     /// What is cached for a path, without a request.
@@ -172,13 +217,24 @@ impl Api {
     }
 
     fn fetch<T: DeserializeOwned + Send + 'static>(&self, path: &str) {
-        let Link::Ready { router, runtime } = &self.link else { return };
+        let Link::Ready { router, runtime } = &self.link else {
+            return;
+        };
         let number = self.next.replace(self.next.get() + 1);
         {
             let mut entries = self.entries.borrow_mut();
-            let entry = entries.entry(TypeId::of::<T>()).or_default().entry(path.to_string()).or_insert_with(|| Entry {
-                data: None, error: None, running: None, older: false, stale: false, used: Cell::new(Instant::now()),
-            });
+            let entry = entries
+                .entry(TypeId::of::<T>())
+                .or_default()
+                .entry(path.to_string())
+                .or_insert_with(|| Entry {
+                    data: None,
+                    error: None,
+                    running: None,
+                    older: false,
+                    stale: false,
+                    used: Cell::new(Instant::now()),
+                });
             entry.running = Some(number);
             entry.older = false;
             entry.stale = false;
@@ -189,22 +245,32 @@ impl Api {
         let stored_only = path.contains("last=1");
         let newer = match stored_only {
             true => path.clone(),
-            false => format!("{path}{}fresh=1", if path.contains('?') { '&' } else { '?' }),
+            false => format!(
+                "{path}{}fresh=1",
+                if path.contains('?') { '&' } else { '?' }
+            ),
         };
         if self.blocking {
             // Straight to the newest report, so that a preview shows no older one.
-            let (status, bytes) = runtime.block_on(palinex_core::inproc::call(router, Method::GET, &newer, None));
+            let (status, bytes) = runtime.block_on(palinex_core::inproc::call(
+                router,
+                Method::GET,
+                &newer,
+                None,
+            ));
             self.land::<T>(&path, number, decode::<T>(status, &bytes), false);
             return;
         }
         let mailbox = self.mailbox.clone();
         runtime.spawn(async move {
-            let (status, bytes, older) = palinex_core::inproc::call_report(router.clone(), Method::GET, &path, None).await;
+            let (status, bytes, older) =
+                palinex_core::inproc::call_report(router.clone(), Method::GET, &path, None).await;
             let older = older && !stored_only;
             let (answer, place) = (decode::<T>(status, &bytes), path.clone());
             mailbox.send(move |app, _| app.api.land(&place, number, answer, older));
             if older {
-                let (status, bytes) = palinex_core::inproc::call(router, Method::GET, &newer, None).await;
+                let (status, bytes) =
+                    palinex_core::inproc::call(router, Method::GET, &newer, None).await;
                 let answer = decode::<T>(status, &bytes);
                 mailbox.send(move |app, _| match answer {
                     Ok(answer) => app.api.land(&path, number, Ok(answer), false),
@@ -218,7 +284,13 @@ impl Api {
     /// `more`: a newer answer to the same request follows.
     fn land<T: 'static>(&self, path: &str, number: u64, answer: Result<T, ApiError>, more: bool) {
         let mut entries = self.entries.borrow_mut();
-        let Some(entry) = entries.get_mut(&TypeId::of::<T>()).and_then(|e| e.get_mut(path)).filter(|e| e.running == Some(number)) else { return };
+        let Some(entry) = entries
+            .get_mut(&TypeId::of::<T>())
+            .and_then(|e| e.get_mut(path))
+            .filter(|e| e.running == Some(number))
+        else {
+            return;
+        };
         if !more {
             entry.running = None;
         }
@@ -235,7 +307,11 @@ impl Api {
 
     fn stop<T: 'static>(&self, path: &str, number: u64) {
         let mut entries = self.entries.borrow_mut();
-        if let Some(entry) = entries.get_mut(&TypeId::of::<T>()).and_then(|e| e.get_mut(path)).filter(|e| e.running == Some(number)) {
+        if let Some(entry) = entries
+            .get_mut(&TypeId::of::<T>())
+            .and_then(|e| e.get_mut(path))
+            .filter(|e| e.running == Some(number))
+        {
             entry.running = None;
             entry.older = false;
             self.changed();
@@ -244,17 +320,31 @@ impl Api {
 
     /// A request of a page still runs. For benchmarks.
     pub fn is_loading(&self) -> bool {
-        self.entries.borrow().values().flatten().any(|(_, e)| e.running.is_some())
+        self.entries
+            .borrow()
+            .values()
+            .flatten()
+            .any(|(_, e)| e.running.is_some())
     }
 
     /// The paths of the requests that still run. For benchmarks.
     pub fn pending(&self) -> Vec<String> {
-        self.entries.borrow().values().flatten().filter(|(_, e)| e.running.is_some()).map(|(path, _)| path.clone()).collect()
+        self.entries
+            .borrow()
+            .values()
+            .flatten()
+            .filter(|(_, e)| e.running.is_some())
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// An older report is on the screen and the newer one loads.
     pub fn is_updating(&self) -> bool {
-        self.entries.borrow().values().flatten().any(|(_, e)| e.older)
+        self.entries
+            .borrow()
+            .values()
+            .flatten()
+            .any(|(_, e)| e.older)
     }
 
     /// Load the matching paths again when a view next asks. Shown data stays
@@ -278,7 +368,9 @@ impl Api {
     /// is not built again, so everything since the user came to it counts as used.
     pub(crate) fn forget_unused(&self, after: Duration, arrived: Instant) {
         for entries in self.entries.borrow_mut().values_mut() {
-            entries.retain(|_, e| e.running.is_some() || e.used.get() >= arrived || e.used.get().elapsed() < after);
+            entries.retain(|_, e| {
+                e.running.is_some() || e.used.get() >= arrived || e.used.get().elapsed() < after
+            });
         }
     }
 
@@ -291,7 +383,10 @@ impl Api {
     ) {
         let mailbox = self.mailbox.clone();
         let Link::Ready { router, runtime } = &self.link else {
-            let error = ApiError { status: 0, message: "Palinex is still starting.".into() };
+            let error = ApiError {
+                status: 0,
+                message: "Palinex is still starting.".into(),
+            };
             mailbox.send(move |app, tx| done(app, tx, Err(error)));
             return;
         };
@@ -301,7 +396,11 @@ impl Api {
             let answer = decode::<T>(status, &bytes);
             mailbox.send(move |app, tx| done(app, tx, answer));
         };
-        if self.blocking { runtime.block_on(request) } else { drop(runtime.spawn(request)) }
+        if self.blocking {
+            runtime.block_on(request)
+        } else {
+            drop(runtime.spawn(request))
+        }
     }
 
     /// `done` runs on the UI thread. Call `app.api.refresh(..)` there for the
@@ -404,7 +503,9 @@ pub fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -420,7 +521,11 @@ mod tests {
     use crate::Prefs;
 
     fn app(router: Router, runtime: &tokio::runtime::Runtime) -> App {
-        App::new(Api::connected(router, runtime.handle().clone()), Prefs::default(), None)
+        App::new(
+            Api::connected(router, runtime.handle().clone()),
+            Prefs::default(),
+            None,
+        )
     }
 
     #[test]
@@ -429,7 +534,9 @@ mod tests {
         let report = |uri: axum::http::Uri| async move {
             let mut headers = HeaderMap::new();
             let fresh = uri.query().unwrap_or("").contains("fresh=1");
-            if !fresh { headers.insert("x-palinex-older", "1".parse().unwrap()); }
+            if !fresh {
+                headers.insert("x-palinex-older", "1".parse().unwrap());
+            }
             (headers, if fresh { "2" } else { "1" })
         };
         let mut app = app(Router::new().route("/api/report", get(report)), &runtime);
@@ -437,13 +544,22 @@ mod tests {
         for _ in 0..400 {
             let query = app.query::<i64>("/api/report?range=all");
             assert_eq!(app.api.is_updating(), query.data.as_deref() == Some(&1));
-            if let Some(value) = query.data && seen.last() != Some(&(*value, query.loading)) { seen.push((*value, query.loading)); }
-            if seen.last() == Some(&(2, false)) { break; }
+            if let Some(value) = query.data
+                && seen.last() != Some(&(*value, query.loading))
+            {
+                seen.push((*value, query.loading));
+            }
+            if seen.last() == Some(&(2, false)) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
             app.poll(0.0, &mut Tx::default());
         }
         assert_eq!(seen.last(), Some(&(2, false)), "{seen:?}");
-        assert!(seen.iter().all(|s| *s == (1, true) || *s == (2, false)), "{seen:?}");
+        assert!(
+            seen.iter().all(|s| *s == (1, true) || *s == (2, false)),
+            "{seen:?}"
+        );
     }
 
     #[test]
@@ -476,7 +592,11 @@ mod tests {
     fn two_screens_can_read_one_path_as_different_types() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let router = Router::new().route("/api/status", get(|| async { "7" }));
-        let app = App::new(Api::blocking(router, runtime.handle().clone()), Prefs::default(), None);
+        let app = App::new(
+            Api::blocking(router, runtime.handle().clone()),
+            Prefs::default(),
+            None,
+        );
         assert_eq!(app.query::<i64>("/api/status").data.as_deref(), Some(&7));
         assert_eq!(app.query::<f64>("/api/status").data.as_deref(), Some(&7.0));
         assert_eq!(app.query::<i64>("/api/status").data.as_deref(), Some(&7));

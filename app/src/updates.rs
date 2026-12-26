@@ -38,7 +38,14 @@ struct Now {
     ready: Option<(UpdateManager, VelopackAsset)>,
 }
 
-static NOW: Mutex<Now> = Mutex::new(Now { shown: Update { busy: false, ready: None }, ask: None, ready: None });
+static NOW: Mutex<Now> = Mutex::new(Now {
+    shown: Update {
+        busy: false,
+        ready: None,
+    },
+    ask: None,
+    ready: None,
+});
 
 /// The installer starts the program with its own arguments. This ends the
 /// process then. It never installs an update by itself.
@@ -62,19 +69,28 @@ pub fn is_installed() -> bool {
 /// Where new versions are. `PALINEX_UPDATE_URL` names a folder or an address
 /// for a test. A measurement does not use the network.
 fn feed(for_a_test: Option<String>, measures: bool) -> Option<String> {
-    for_a_test.filter(|url| !url.trim().is_empty()).or_else(|| (!measures).then(|| RELEASES.into()))
+    for_a_test
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| (!measures).then(|| RELEASES.into()))
 }
 
 pub fn start(desktop: &'static Desktop, by_itself: bool) {
     BY_ITSELF.store(by_itself, Ordering::Relaxed);
-    let Some(feed) = feed(std::env::var("PALINEX_UPDATE_URL").ok(), std::env::var_os("PALINEX_BENCH").is_some()) else { return };
+    let Some(feed) = feed(
+        std::env::var("PALINEX_UPDATE_URL").ok(),
+        std::env::var_os("PALINEX_BENCH").is_some(),
+    ) else {
+        return;
+    };
     if !is_installed() {
         return;
     }
     let (ask, asked) = mpsc::channel();
     NOW.lock().unwrap().ask = Some(ask);
     // Settings shows its button only when this copy can update itself.
-    desktop.mailbox.send(|app, _| { app.slot_mut::<UpdateInfo>(); });
+    desktop.mailbox.send(|app, _| {
+        app.slot_mut::<UpdateInfo>();
+    });
     let work = move || {
         // The first picture comes before the first question.
         let mut wait = Duration::from_secs(3);
@@ -90,23 +106,36 @@ pub fn start(desktop: &'static Desktop, by_itself: bool) {
             }
             show(desktop, UpdateState::Checking);
             let answer = look(desktop, &feed);
-            show(desktop, match &answer {
-                Ok(Some(_)) => UpdateState::Ready,
-                Ok(None) => UpdateState::Current,
-                Err(error) => UpdateState::Failed(error.to_string()),
-            });
+            show(
+                desktop,
+                match &answer {
+                    Ok(Some(_)) => UpdateState::Ready,
+                    Ok(None) => UpdateState::Current,
+                    Err(error) => UpdateState::Failed(error.to_string()),
+                },
+            );
             match answer {
                 Ok(Some(_)) => desktop.mailbox.send(|app, _| self::ask(app)),
-                Ok(None) if by_user => desktop.mailbox.send(|app, tx| app.toast("Palinex is up to date.", false, tx)),
+                Ok(None) if by_user => desktop
+                    .mailbox
+                    .send(|app, tx| app.toast("Palinex is up to date.", false, tx)),
                 Err(error) if by_user => {
-                    desktop.mailbox.send(move |app, tx| app.toast(format!("Palinex could not look for updates: {error}"), true, tx));
+                    desktop.mailbox.send(move |app, tx| {
+                        app.toast(
+                            format!("Palinex could not look for updates: {error}"),
+                            true,
+                            tx,
+                        )
+                    });
                 }
                 Err(error) => eprintln!("Palinex could not look for updates: {error}"),
                 Ok(None) => {}
             }
         }
     };
-    let _ = std::thread::Builder::new().name("palinex-updates".into()).spawn(work);
+    let _ = std::thread::Builder::new()
+        .name("palinex-updates".into())
+        .spawn(work);
 }
 
 fn show(desktop: &Desktop, state: UpdateState) {
@@ -131,14 +160,27 @@ pub fn ask(app: &mut App) {
 
 /// Do what the user asked for in Settings.
 pub fn act(app: &mut App) -> bool {
-    BY_ITSELF.store(px_settings::updates_by_itself(&app.prefs), Ordering::Relaxed);
-    if !app.slot::<UpdateInfo>().is_some_and(|i| i.check || i.install) {
+    BY_ITSELF.store(
+        px_settings::updates_by_itself(&app.prefs),
+        Ordering::Relaxed,
+    );
+    if !app
+        .slot::<UpdateInfo>()
+        .is_some_and(|i| i.check || i.install)
+    {
         return false;
     }
     let info = app.slot_mut::<UpdateInfo>();
-    let (asked, install) = (std::mem::take(&mut info.check), std::mem::take(&mut info.install));
-    if asked { check() }
-    if install { ask(app) }
+    let (asked, install) = (
+        std::mem::take(&mut info.check),
+        std::mem::take(&mut info.install),
+    );
+    if asked {
+        check()
+    }
+    if install {
+        ask(app)
+    }
     true
 }
 
@@ -149,7 +191,9 @@ fn look(desktop: &'static Desktop, feed: &str) -> Result<Option<String>, velopac
         UpdateCheck::UpdateAvailable(update) => {
             let (progress, parts) = mpsc::channel::<i16>();
             let shows = std::thread::spawn(move || {
-                for part in parts { show(desktop, UpdateState::Loading(f32::from(part) / 100.0)) }
+                for part in parts {
+                    show(desktop, UpdateState::Loading(f32::from(part) / 100.0))
+                }
             });
             let loaded = manager.download_updates(&update, Some(progress));
             // So that no late part covers the end.
@@ -172,7 +216,12 @@ fn look(desktop: &'static Desktop, feed: &str) -> Result<Option<String>, velopac
 
 /// The user asks now.
 pub fn check() {
-    let sent = NOW.lock().unwrap().ask.as_ref().is_some_and(|ask| ask.send(()).is_ok());
+    let sent = NOW
+        .lock()
+        .unwrap()
+        .ask
+        .as_ref()
+        .is_some_and(|ask| ask.send(()).is_ok());
     if !sent && let Some(desktop) = desktop::get() {
         desktop.mailbox.send(|app, tx| app.toast("Only a copy from the installer can update itself. Get the new version from the releases on GitHub.", false, tx));
     }
@@ -182,13 +231,17 @@ pub fn check() {
 /// start it.
 pub fn restart(tx: &mut Tx) {
     let now = NOW.lock().unwrap();
-    let Some((manager, asset)) = &now.ready else { return };
+    let Some((manager, asset)) = &now.ready else {
+        return;
+    };
     match manager.wait_exit_then_apply_updates(asset, false, true, Vec::<String>::new()) {
         Ok(()) => tx.quit(),
         Err(error) => {
             let text = format!("The update did not start: {error}");
             if let Some(desktop) = desktop::get() {
-                desktop.mailbox.send(move |app, tx| app.toast(text, true, tx));
+                desktop
+                    .mailbox
+                    .send(move |app, tx| app.toast(text, true, tx));
             }
         }
     }

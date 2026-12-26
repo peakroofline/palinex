@@ -15,7 +15,12 @@ use crate::engine::{app, queue::Writer};
 use crate::server::{build_router, AppState, ScanRuntimeStatus};
 
 /// The status code and the body.
-pub async fn call(router: Router, method: Method, path: &str, body: Option<Vec<u8>>) -> (u16, Bytes) {
+pub async fn call(
+    router: Router,
+    method: Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> (u16, Bytes) {
     let (status, bytes, _) = call_report(router, method, path, body).await;
     (status, bytes)
 }

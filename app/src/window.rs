@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use rune::{AppSpec, CloseResponse, Key, WindowPlacement};
 use px_ui::App;
+use rune::{AppSpec, CloseResponse, Key, WindowPlacement};
 
 use crate::memory::Place;
 use crate::shell::Shell;
@@ -17,7 +17,8 @@ pub fn build(app: App, hidden: bool, place: Option<Place>) -> rune::App<App> {
         setup: Some(|app, waker| app.api.mailbox.set_waker(waker)),
         poll: Some(poll),
         on_key: Some(|app, key, tx| {
-            let closed = key.key == Key::Escape && std::mem::take(&mut app.shell_mut::<Shell>().drawer);
+            let closed =
+                key.key == Key::Escape && std::mem::take(&mut app.shell_mut::<Shell>().drawer);
             closed || px_session::on_key(app, key, tx)
         }),
         ..AppSpec::without_init("Palinex", SIZE, shell::root)
@@ -88,11 +89,19 @@ fn set_visible(visible: bool) {
 }
 
 fn poll(app: &mut App, clock: f64, tx: &mut rune::Tx) -> bool {
-    if app.shell_mut::<Shell>().leaving.is_some_and(|at| clock >= at) {
+    if app
+        .shell_mut::<Shell>()
+        .leaving
+        .is_some_and(|at| clock >= at)
+    {
         close(app, tx);
     }
     let changed = app.poll(clock, tx) | shell::follow_route(app) | updates::act(app);
-    if bench::is_on() { bench::poll(app, tx) | changed } else { changed }
+    if bench::is_on() {
+        bench::poll(app, tx) | changed
+    } else {
+        changed
+    }
 }
 
 /// Close the window, but empty it first. When a window closes, Rune forgets its
@@ -131,8 +140,12 @@ fn close_request(app: &mut App, tx: &mut rune::Tx) -> CloseResponse {
 }
 
 pub fn save_place(app: &mut App) {
-    let (Some(desktop), Some(now)) = (desktop::get(), app.shell_mut::<Shell>().place) else { return };
-    desktop.memory.change(|m| m.window = place_to_remember(&now, m.window).or(m.window));
+    let (Some(desktop), Some(now)) = (desktop::get(), app.shell_mut::<Shell>().place) else {
+        return;
+    };
+    desktop
+        .memory
+        .change(|m| m.window = place_to_remember(&now, m.window).or(m.window));
 }
 
 /// A minimized window has no useful place. A maximized one keeps the place that
@@ -141,13 +154,22 @@ fn place_to_remember(now: &WindowPlacement, before: Option<Place>) -> Option<Pla
     if now.minimized {
         return None;
     }
-    let of = |(x, y): (i32, i32), (width, height): (u32, u32), maximized| Place { x, y, width, height, maximized };
+    let of = |(x, y): (i32, i32), (width, height): (u32, u32), maximized| Place {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+    };
     if !now.maximized {
         return Some(of(now.position, now.content_size, false));
     }
     match (now.restore, before) {
         (Some((position, size)), _) => Some(of(position, size, true)),
-        (None, Some(before)) => Some(Place { maximized: true, ..before }),
+        (None, Some(before)) => Some(Place {
+            maximized: true,
+            ..before
+        }),
         (None, None) => Some(of(now.position, now.content_size, true)),
     }
 }
@@ -158,11 +180,41 @@ mod tests {
 
     #[test]
     fn a_maximized_window_remembers_where_it_returns_to() {
-        let small = Place { x: 10, y: 20, width: 900, height: 700, maximized: false };
-        let normal = WindowPlacement { position: (10, 20), content_size: (900, 700), ..Default::default() };
+        let small = Place {
+            x: 10,
+            y: 20,
+            width: 900,
+            height: 700,
+            maximized: false,
+        };
+        let normal = WindowPlacement {
+            position: (10, 20),
+            content_size: (900, 700),
+            ..Default::default()
+        };
         assert_eq!(place_to_remember(&normal, None), Some(small));
-        let large = WindowPlacement { position: (0, 0), content_size: (1920, 1040), maximized: true, ..Default::default() };
-        assert_eq!(place_to_remember(&large, Some(small)), Some(Place { maximized: true, ..small }));
-        assert_eq!(place_to_remember(&WindowPlacement { minimized: true, ..large }, Some(small)), None);
+        let large = WindowPlacement {
+            position: (0, 0),
+            content_size: (1920, 1040),
+            maximized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            place_to_remember(&large, Some(small)),
+            Some(Place {
+                maximized: true,
+                ..small
+            })
+        );
+        assert_eq!(
+            place_to_remember(
+                &WindowPlacement {
+                    minimized: true,
+                    ..large
+                },
+                Some(small)
+            ),
+            None
+        );
     }
 }

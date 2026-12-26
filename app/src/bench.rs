@@ -86,10 +86,20 @@ pub fn is_on() -> bool {
 
 /// The first line of `main`.
 pub fn start() {
-    let Some(path) = std::env::var_os("PALINEX_BENCH") else { return };
+    let Some(path) = std::env::var_os("PALINEX_BENCH") else {
+        return;
+    };
     let age = rune::process_age().unwrap_or_default();
-    let file = File::options().append(true).create(true).open(&path).expect("PALINEX_BENCH names a file");
-    let _ = BENCH.set(Bench { file: Mutex::new(file), zero: Instant::now() - age, engine: OnceLock::new() });
+    let file = File::options()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .expect("PALINEX_BENCH names a file");
+    let _ = BENCH.set(Bench {
+        file: Mutex::new(file),
+        zero: Instant::now() - age,
+        engine: OnceLock::new(),
+    });
     mark("main", Instant::now(), json!({}));
 }
 
@@ -102,7 +112,9 @@ fn write(mut line: Value, extra: Value) {
 }
 
 fn ms(at: Instant) -> f64 {
-    BENCH.get().map_or(0.0, |b| round(at.saturating_duration_since(b.zero)))
+    BENCH
+        .get()
+        .map_or(0.0, |b| round(at.saturating_duration_since(b.zero)))
 }
 
 fn round(time: Duration) -> f64 {
@@ -111,7 +123,10 @@ fn round(time: Duration) -> f64 {
 
 fn mark(name: &str, at: Instant, extra: Value) {
     let since = at.elapsed();
-    let unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().saturating_sub(since);
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(since);
     let mut line = json!({ "mark": name, "ms": ms(at), "unix_ms": round(unix) });
     if let Some(now) = monotonic() {
         line["t"] = json!(now - since.as_nanos() as u64);
@@ -122,19 +137,32 @@ fn mark(name: &str, at: Instant, extra: Value) {
 #[cfg(target_os = "linux")]
 fn monotonic() -> Option<u64> {
     #[repr(C)]
-    struct Time { seconds: i64, nanos: i64 }
-    unsafe extern "C" { fn clock_gettime(clock: i32, time: *mut Time) -> i32; }
+    struct Time {
+        seconds: i64,
+        nanos: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Time) -> i32;
+    }
     const CLOCK_MONOTONIC: i32 = 1;
-    let mut time = Time { seconds: 0, nanos: 0 };
+    let mut time = Time {
+        seconds: 0,
+        nanos: 0,
+    };
     // SAFETY: `Time` has the layout of `timespec` on 64-bit Linux.
-    (unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } == 0).then_some(time.seconds as u64 * 1_000_000_000 + time.nanos as u64)
+    (unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } == 0)
+        .then_some(time.seconds as u64 * 1_000_000_000 + time.nanos as u64)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn monotonic() -> Option<u64> { None }
+fn monotonic() -> Option<u64> {
+    None
+}
 
 pub fn engine_ready() {
-    if let Some(bench) = BENCH.get() && bench.engine.set(()).is_ok() {
+    if let Some(bench) = BENCH.get()
+        && bench.engine.set(()).is_ok()
+    {
         mark("engine_ready", Instant::now(), json!({}));
     }
 }
@@ -158,10 +186,12 @@ pub fn watch(window: rune::App<App>) -> rune::App<App> {
             crate::bench_top::on_top();
             std::thread::spawn(|| {
                 std::thread::sleep(start_limit());
-                send(|app, _| if RUN.with_borrow(|run| !run.data) {
-                    let mut why = state(app);
-                    why["text"] = json!("no data");
-                    mark("step_timeout", Instant::now(), why);
+                send(|app, _| {
+                    if RUN.with_borrow(|run| !run.data) {
+                        let mut why = state(app);
+                        why["text"] = json!("no data");
+                        mark("step_timeout", Instant::now(), why);
+                    }
                 });
             });
         }
@@ -170,7 +200,12 @@ pub fn watch(window: rune::App<App>) -> rune::App<App> {
 }
 
 fn read_input() {
-    for line in std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+    for line in std::io::stdin()
+        .lock()
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| !l.trim().is_empty())
+    {
         match serde_json::from_str::<Step>(&line) {
             Ok(step) => send(move |_, _| RUN.with_borrow_mut(|run| run.steps.push_back(step))),
             Err(error) => eprintln!("not a step: {error}"),
@@ -189,7 +224,9 @@ fn page_name(route: &Route) -> &'static str {
     use px_ui::route::Section;
     match route {
         Route::Session(_) => "session",
-        Route::Work { project: Some(_), .. } => "project",
+        Route::Work {
+            project: Some(_), ..
+        } => "project",
         _ => match route.section() {
             Section::Home => "home",
             Section::Work => "work",
@@ -207,7 +244,11 @@ pub fn built(app: &App) {
         let ready = app.api.is_connected() && !app.api.is_loading();
         RUN.with_borrow_mut(|run| {
             run.page = Some((page_name(&app.route), ready));
-            run.complete = if ready { run.complete.or(Some(Instant::now())) } else { None };
+            run.complete = if ready {
+                run.complete.or(Some(Instant::now()))
+            } else {
+                None
+            };
         });
     }
 }
@@ -222,7 +263,9 @@ pub fn closed() {
 }
 
 fn wake() {
-    if let Some(desktop) = desktop::get() { desktop.mailbox.send(|_, _| ()) }
+    if let Some(desktop) = desktop::get() {
+        desktop.mailbox.send(|_, _| ())
+    }
 }
 
 fn frame(frame: &FrameEncoded) {
@@ -265,7 +308,10 @@ fn frame(frame: &FrameEncoded) {
 }
 
 fn id_of(step: Option<&Step>) -> Value {
-    match step.and_then(|s| s.id.clone()) { Some(id) => json!({ "id": id }), None => json!({}) }
+    match step.and_then(|s| s.id.clone()) {
+        Some(id) => json!({ "id": id }),
+        None => json!({}),
+    }
 }
 
 /// Runs the steps. True when the view must build again.
@@ -278,10 +324,25 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             run.page = None;
             run.complete = None;
         }
-        if run.first_frame && !run.data && run.input.is_none() && !run.from_input && run.steps.is_empty() { return None }
-        if run.now.is_some() || !(run.data || run.from_input && run.first_frame) { return None }
+        if run.first_frame
+            && !run.data
+            && run.input.is_none()
+            && !run.from_input
+            && run.steps.is_empty()
+        {
+            return None;
+        }
+        if run.now.is_some() || !(run.data || run.from_input && run.first_frame) {
+            return None;
+        }
         let step = run.steps.pop_front()?;
-        run.now = Some(Running { step: step.clone(), began: Instant::now(), ends: None, typed: 0, scroll: None });
+        run.now = Some(Running {
+            step: step.clone(),
+            began: Instant::now(),
+            ends: None,
+            typed: 0,
+            scroll: None,
+        });
         Some((step, run.number))
     });
     let mut changed = false;
@@ -296,7 +357,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             run.number += 1;
             (step, run.number - 1)
         });
-        if let Some(step) = step { line("step_end", &step, number) }
+        if let Some(step) = step {
+            line("step_end", &step, number)
+        }
         tx.wake_after(Duration::ZERO);
     }
     changed
@@ -304,26 +367,38 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
 
 fn line(name: &str, step: &Step, number: usize) {
     let mut extra = json!({ "step": number, "do": step.act });
-    if let Some(id) = &step.id { extra["id"] = id.clone() }
+    if let Some(id) = &step.id {
+        extra["id"] = id.clone()
+    }
     mark(name, Instant::now(), extra);
 }
 
 fn end_in(time: u64) {
-    RUN.with_borrow_mut(|run| if let Some(now) = &mut run.now { now.ends = Some(Instant::now() + Duration::from_millis(time)) });
+    RUN.with_borrow_mut(|run| {
+        if let Some(now) = &mut run.now {
+            now.ends = Some(Instant::now() + Duration::from_millis(time))
+        }
+    });
 }
 
 fn begin(app: &mut App, tx: &mut Tx, step: &Step) -> bool {
-    let wait_for_page = || RUN.with_borrow_mut(|run| {
-        run.waits = Some(Some(Instant::now()));
-        run.page = None;
-        run.complete = None;
-        run.input = Some(Instant::now());
-    });
+    let wait_for_page = || {
+        RUN.with_borrow_mut(|run| {
+            run.waits = Some(Some(Instant::now()));
+            run.page = None;
+            run.complete = None;
+            run.input = Some(Instant::now());
+        })
+    };
     match step.act.as_str() {
         "go" => {
             wait_for_page();
             let route = Route::parse(&step.to);
-            if matches!(route, Route::Work { project: None, .. }) { sidebar::open_section(app, route.section()) } else { app.go(route) }
+            if matches!(route, Route::Work { project: None, .. }) {
+                sidebar::open_section(app, route.section())
+            } else {
+                app.go(route)
+            }
             RUN.with_borrow_mut(|run| run.route = Some(app.route.clone()));
         }
         "period" => {
@@ -333,11 +408,15 @@ fn begin(app: &mut App, tx: &mut Tx, step: &Step) -> bool {
         "scroll" => {
             typed();
             tx.read_elements(|_: &mut App, all, tx| {
-                let Some(key) = main_scroll(all).and_then(|e| e.key.clone()) else { return end_in(0) };
+                let Some(key) = main_scroll(all).and_then(|e| e.key.clone()) else {
+                    return end_in(0);
+                };
                 tx.read_scroll_offset(key.clone(), move |_: &mut App, at, tx| {
-                    RUN.with_borrow_mut(|run| if let Some(now) = &mut run.now {
-                        now.began = Instant::now();
-                        now.scroll = Some((key, at.map_or(0.0, |p| p.offset[1])));
+                    RUN.with_borrow_mut(|run| {
+                        if let Some(now) = &mut run.now {
+                            now.began = Instant::now();
+                            now.scroll = Some((key, at.map_or(0.0, |p| p.offset[1])));
+                        }
                     });
                     tx.wake_after(Duration::ZERO);
                 });
@@ -345,22 +424,44 @@ fn begin(app: &mut App, tx: &mut Tx, step: &Step) -> bool {
             return false;
         }
         "search" => palette::open(app, tx),
-        "close_search" => { palette::close(app, tx); end_in(400) }
-        "sidebar" => { typed(); sidebar::toggle(app); end_in(600) }
+        "close_search" => {
+            palette::close(app, tx);
+            end_in(400)
+        }
+        "sidebar" => {
+            typed();
+            sidebar::toggle(app);
+            end_in(600)
+        }
         "theme" => {
             typed();
-            let pick = if step.to == "light" { ThemeChoice::Light } else { ThemeChoice::Dark };
+            let pick = if step.to == "light" {
+                ThemeChoice::Light
+            } else {
+                ThemeChoice::Dark
+            };
             app.set_prefs(|p| p.theme = pick);
             end_in(400);
         }
-        "hide" => { crate::window::leave(app, tx); return false }
-        "show" => {
-            typed();
-            if let Some(desktop) = desktop::get() { desktop.window.open() }
+        "hide" => {
+            crate::window::leave(app, tx);
             return false;
         }
-        "wait" => { end_in(step.ms.unwrap_or(0)); return false }
-        "frames" => { RUN.with_borrow_mut(|run| run.frames = step.on); end_in(0) }
+        "show" => {
+            typed();
+            if let Some(desktop) = desktop::get() {
+                desktop.window.open()
+            }
+            return false;
+        }
+        "wait" => {
+            end_in(step.ms.unwrap_or(0));
+            return false;
+        }
+        "frames" => {
+            RUN.with_borrow_mut(|run| run.frames = step.on);
+            end_in(0)
+        }
         "rect" => {
             let (of, id) = (step.of.clone(), id_of(Some(step)));
             tx.read_elements(move |_: &mut App, all, tx| {
@@ -376,15 +477,26 @@ fn begin(app: &mut App, tx: &mut Tx, step: &Step) -> bool {
             });
             return false;
         }
-        "info" => { info(app, id_of(Some(step))); end_in(0) }
+        "info" => {
+            info(app, id_of(Some(step)));
+            end_in(0)
+        }
         "mark" => {
             let mut extra = json!({ "name": step.name });
-            if let Some(id) = &step.id { extra["id"] = id.clone() }
+            if let Some(id) = &step.id {
+                extra["id"] = id.clone()
+            }
             mark("name", Instant::now(), extra);
             end_in(0);
         }
-        "quit" => { line("step_end", step, RUN.with_borrow(|run| run.number)); tx.quit() }
-        other => { eprintln!("unknown step {other}"); end_in(0) }
+        "quit" => {
+            line("step_end", step, RUN.with_borrow(|run| run.number));
+            tx.quit()
+        }
+        other => {
+            eprintln!("unknown step {other}");
+            end_in(0)
+        }
     }
     true
 }
@@ -458,7 +570,9 @@ fn go_on(app: &mut App, tx: &mut Tx, changed: &mut bool) -> bool {
 const UNDRAWN: Duration = Duration::from_secs(2);
 
 /// The first page may take longer than the others: its reports can be new.
-fn start_limit() -> Duration { step_limit().max(Duration::from_secs(180)) }
+fn start_limit() -> Duration {
+    step_limit().max(Duration::from_secs(180))
+}
 
 /// Why a page is not ready.
 fn state(app: &App) -> Value {
@@ -474,25 +588,47 @@ fn state_of(app: &App, covered: bool, drawn: Option<Instant>, complete: bool) ->
 /// How long a step may take: 20 seconds, or `PALINEX_BENCH_LIMIT`.
 fn step_limit() -> Duration {
     static LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| Duration::from_secs(std::env::var("PALINEX_BENCH_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(20)))
+    *LIMIT.get_or_init(|| {
+        Duration::from_secs(
+            std::env::var("PALINEX_BENCH_LIMIT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20),
+        )
+    })
 }
 
 /// A path without ids and parameters, so that a result names no session.
 fn kind_of(path: &str) -> String {
-    let plain = |part: &str| part.len() <= 24 && part.chars().all(|c| c.is_ascii_lowercase() || c == '-');
-    path.split('?').next().unwrap_or_default().split('/').map(|part| if plain(part) { part } else { "*" }).collect::<Vec<_>>().join("/")
+    let plain =
+        |part: &str| part.len() <= 24 && part.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    path.split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .map(|part| if plain(part) { part } else { "*" })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[test]
 fn a_result_names_no_session() {
-    assert_eq!(kind_of("/api/sessions/claude_code:Ab-12?limit=5&q=secret"), "/api/sessions/*");
-    assert_eq!(kind_of("/api/abandoned-work?project_id=3"), "/api/abandoned-work");
+    assert_eq!(
+        kind_of("/api/sessions/claude_code:Ab-12?limit=5&q=secret"),
+        "/api/sessions/*"
+    );
+    assert_eq!(
+        kind_of("/api/abandoned-work?project_id=3"),
+        "/api/abandoned-work"
+    );
 }
 
 /// The scroll area of the page: the largest one.
 fn main_scroll(all: &[ElementInfo]) -> Option<&ElementInfo> {
     let area = |e: &&ElementInfo| (e.rect[2] * e.rect[3]) as i64;
-    all.iter().filter(|e| e.scroll_axes[1] && !e.exiting && e.key.is_some()).max_by_key(area)
+    all.iter()
+        .filter(|e| e.scroll_axes[1] && !e.exiting && e.key.is_some())
+        .max_by_key(area)
 }
 
 fn info(app: &App, extra: Value) {
@@ -504,6 +640,8 @@ fn info(app: &App, extra: Value) {
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "width": place.map(|p| p.content_size.0), "height": place.map(|p| p.content_size.1), "scale": place.map(|p| p.scale),
     });
-    if let (Some(all), Value::Object(extra)) = (all.as_object_mut(), extra) { all.extend(extra) }
+    if let (Some(all), Value::Object(extra)) = (all.as_object_mut(), extra) {
+        all.extend(extra)
+    }
     mark("info", Instant::now(), all);
 }

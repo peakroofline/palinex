@@ -25,7 +25,9 @@ pub struct Find {
 }
 
 impl Find {
-    pub fn current(&self) -> Option<&str> { self.hits.get(self.at).map(String::as_str) }
+    pub fn current(&self) -> Option<&str> {
+        self.hits.get(self.at).map(String::as_str)
+    }
 }
 
 fn texts(item: &Item) -> Vec<&str> {
@@ -42,17 +44,39 @@ fn texts(item: &Item) -> Vec<&str> {
 
 /// Where `query` (in lower case) is in `text`, without regard to case.
 pub fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() { return Vec::new(); }
+    if query.is_empty() {
+        return Vec::new();
+    }
     let lower = text.to_lowercase();
     // A few letters change their length in lower case. Then only exact ones count.
-    let hay = if lower.len() == text.len() { &lower } else { text };
-    hay.match_indices(query).map(|(at, found)| at..at + found.len()).filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)).collect()
+    let hay = if lower.len() == text.len() {
+        &lower
+    } else {
+        text
+    };
+    hay.match_indices(query)
+        .map(|(at, found)| at..at + found.len())
+        .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+        .collect()
 }
 
 fn hits(items: &[Arc<Item>], full: &HashMap<String, Vec<Arc<str>>>, query: &str) -> Vec<String> {
     let has = |text: &str| !matches(text, query).is_empty();
-    let found = |i: &Arc<Item>| texts(i).into_iter().any(has) || full.get(&i.key).is_some_and(|all| all.iter().any(|t| has(t)));
-    if query.is_empty() { Vec::new() } else { items.iter().filter(|i| found(i)).map(|i| i.key.clone()).collect() }
+    let found = |i: &Arc<Item>| {
+        texts(i).into_iter().any(has)
+            || full
+                .get(&i.key)
+                .is_some_and(|all| all.iter().any(|t| has(t)))
+    };
+    if query.is_empty() {
+        Vec::new()
+    } else {
+        items
+            .iter()
+            .filter(|i| found(i))
+            .map(|i| i.key.clone())
+            .collect()
+    }
 }
 
 /// The text of the search field changed. The search waits for a pause.
@@ -61,18 +85,35 @@ pub fn changed(app: &mut App, id: &str) {
     t.find.run += 1;
     let (run, own) = (t.find.run, id.to_string());
     app.api.later(Duration::from_millis(120), move |app, _| {
-        let Some(t) = get(app, &own).filter(|t| t.find.run == run) else { return };
+        let Some(t) = get(app, &own).filter(|t| t.find.run == run) else {
+            return;
+        };
         let (query, items) = (t.find.edit.text.trim().to_lowercase(), t.items.clone());
         let mut full: HashMap<String, Vec<Arc<str>>> = HashMap::new();
-        for ((key, _), (_, text)) in &t.full { full.entry(key.clone()).or_default().push(text.clone()); }
+        for ((key, _), (_, text)) in &t.full {
+            full.entry(key.clone()).or_default().push(text.clone());
+        }
         app.api.spawn(
-            move || { let hits = hits(&items, &full, &query); (query, hits) },
+            move || {
+                let hits = hits(&items, &full, &query);
+                (query, hits)
+            },
             move |app, tx, (query, hits)| {
-                let Some(t) = get_mut(app, &own).filter(|t| t.find.run == run) else { return };
+                let Some(t) = get_mut(app, &own).filter(|t| t.find.run == run) else {
+                    return;
+                };
                 // The first hit at or below what the reader sees.
                 let first = t.first_row.get().saturating_sub(1);
-                let places: HashMap<&str, usize> = hits.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
-                let next = t.items.iter().skip(first).find_map(|i| places.get(i.key.as_str()).copied());
+                let places: HashMap<&str, usize> = hits
+                    .iter()
+                    .enumerate()
+                    .map(|(at, key)| (key.as_str(), at))
+                    .collect();
+                let next = t
+                    .items
+                    .iter()
+                    .skip(first)
+                    .find_map(|i| places.get(i.key.as_str()).copied());
                 t.find.at = next.unwrap_or(0);
                 t.find.query = query.into();
                 t.find.hits = Rc::new(hits);
@@ -85,16 +126,24 @@ pub fn changed(app: &mut App, id: &str) {
 pub fn next(app: &mut App, id: &str, forward: bool, tx: &mut Tx) {
     let Some(t) = get_mut(app, id) else { return };
     let count = t.find.hits.len();
-    if count == 0 { return; }
+    if count == 0 {
+        return;
+    }
     t.find.at = (t.find.at + if forward { 1 } else { count - 1 }) % count;
     show_hit(app, id, tx);
 }
 
 fn show_hit(app: &mut App, id: &str, tx: &mut Tx) {
     let Some(t) = get(app, id) else { return };
-    let Some(key) = t.find.current().map(String::from) else { return };
-    let hidden = !t.opened.contains_key(&key) && t.item(&key).is_some_and(|i| matches(&shown(i), &t.find.query).is_empty());
-    if hidden { state::show(app, id, &key); }
+    let Some(key) = t.find.current().map(String::from) else {
+        return;
+    };
+    let hidden = !t.opened.contains_key(&key)
+        && t.item(&key)
+            .is_some_and(|i| matches(&shown(i), &t.find.query).is_empty());
+    if hidden {
+        state::show(app, id, &key);
+    }
     tx.scroll_center_unless_visible_in_instant("transcript", key);
 }
 
@@ -103,14 +152,21 @@ fn shown(item: &Item) -> String {
     match &item.kind {
         Kind::Message(m) => m.short.as_ref().unwrap_or(&m.text).to_string(),
         Kind::Note(n) => n.label.clone(),
-        Kind::Call(c) => format!("{} {}", if c.kind.is_empty() { &c.name } else { c.kind }, c.text),
+        Kind::Call(c) => format!(
+            "{} {}",
+            if c.kind.is_empty() { &c.name } else { c.kind },
+            c.text
+        ),
     }
 }
 
 pub fn clear(app: &mut App, id: &str) {
     if let Some(t) = get_mut(app, id) {
         let run = t.find.run + 1;
-        t.find = Find { run, ..Find::default() };
+        t.find = Find {
+            run,
+            ..Find::default()
+        };
     }
 }
 

@@ -10,7 +10,10 @@ const ID: &str = "dev.palinex.app";
 const EARLIER_ID: &str = "Palinex";
 
 fn options() -> LoginItemOptions {
-    LoginItemOptions::new().app_id(ID).display_name("Palinex").arg("--hidden")
+    LoginItemOptions::new()
+        .app_id(ID)
+        .display_name("Palinex")
+        .arg("--hidden")
 }
 
 /// These calls read files or the registry, so keep them off the UI thread.
@@ -19,7 +22,10 @@ pub fn is_on() -> bool {
 }
 
 pub fn can_be_on() -> bool {
-    !matches!(login_item::status_with(&options()), LoginItemStatus::Unsupported | LoginItemStatus::NotFound)
+    !matches!(
+        login_item::status_with(&options()),
+        LoginItemStatus::Unsupported | LoginItemStatus::NotFound
+    )
 }
 
 pub fn set(on: bool) -> Result<()> {

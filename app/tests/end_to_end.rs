@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 
 struct Home(PathBuf);
 
@@ -285,7 +285,9 @@ impl Server {
             .map_while(Result::ok)
             .filter_map(|line| line.split("http://").nth(1).map(str::to_string));
         let address = addresses.next().expect("the engine prints its address");
-        let commands = addresses.next().expect("the engine prints the second address");
+        let commands = addresses
+            .next()
+            .expect("the engine prints the second address");
         Self {
             process,
             address,
@@ -666,12 +668,16 @@ fn a_stopped_wsl_system_is_read_only_on_request() {
     let server = Server::start(&home, &["--no-scan"]);
     let status = server.json("/api/status");
     assert_eq!(status["wsl"], json!([{"name": "Ubuntu", "running": false}]));
-    assert!(server
-        .request("POST", "/api/scan?wsl=Other")
-        .contains("400 Bad Request"));
-    assert!(server
-        .request("POST", "/api/scan?wsl=Ubuntu")
-        .contains("200 OK"));
+    assert!(
+        server
+            .request("POST", "/api/scan?wsl=Other")
+            .contains("400 Bad Request")
+    );
+    assert!(
+        server
+            .request("POST", "/api/scan?wsl=Ubuntu")
+            .contains("200 OK")
+    );
     let status = server.json("/api/status");
     assert_eq!(status["wsl"][0]["running"], true);
     assert_eq!(status["total_sessions"], 2);
@@ -1227,7 +1233,13 @@ fn one_engine_serves_a_database() {
     assert_eq!(server.status("POST", "/api/app/window", &host), missing);
 
     // Other programs cannot read the session data or the pages.
-    for path in ["/", "/api/status", "/api/overview", "/api/search?q=zebra", "/api/changes"] {
+    for path in [
+        "/",
+        "/api/status",
+        "/api/overview",
+        "/api/search?q=zebra",
+        "/api/changes",
+    ] {
         assert_eq!(server.status("GET", path, &host), missing, "{path}");
     }
 
@@ -1239,7 +1251,11 @@ fn one_engine_serves_a_database() {
     let refused = "HTTP/1.1 403 Forbidden";
     let other_name = format!("Host: attacker.example:{port}\r\n");
     assert_eq!(server.status("GET", "/api/app", &other_name), refused);
-    for origin in ["https://attacker.example", "http://localhost:3000", &format!("http://{address}")] {
+    for origin in [
+        "https://attacker.example",
+        "http://localhost:3000",
+        &format!("http://{address}"),
+    ] {
         let website = format!("{host}Origin: {origin}\r\n");
         assert_eq!(server.status("POST", "/api/scan", &website), refused);
     }

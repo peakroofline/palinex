@@ -9,13 +9,14 @@ pub fn ticks(max: f32, parts: usize, whole: bool) -> Vec<f32> {
     }
     let raw = max / parts.max(1) as f64;
     let ten = 10f64.powf(raw.log10().floor());
-    let step = ten * match raw / ten {
-        f if f < 1.5 => 1.0,
-        f if f < 2.5 => 2.0,
-        f if f < 4.0 => 3.0,
-        f if f < 7.0 => 5.0,
-        _ => 10.0,
-    };
+    let step = ten
+        * match raw / ten {
+            f if f < 1.5 => 1.0,
+            f if f < 2.5 => 2.0,
+            f if f < 4.0 => 3.0,
+            f if f < 7.0 => 5.0,
+            _ => 10.0,
+        };
     let step = if whole { step.max(1.0) } else { step };
     // A hair of room, so that 0.6 / 0.2 is three steps and not four.
     let count = (max / step - 1e-6).ceil().max(1.0) as usize;
@@ -38,26 +39,52 @@ mod tests {
 
     #[test]
     fn axis_steps_are_round_and_cover_the_data() {
-        let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3 * b.abs().max(1e-3));
-        assert!(close(&ticks(0.765, 4, false), &[0.0, 0.2, 0.4, 0.6, 0.8]), "as on Home: {:?}", ticks(0.765, 4, false));
-        assert!(close(&ticks(0.6, 3, false), &[0.0, 0.2, 0.4, 0.6]), "no empty step on top");
-        assert!(close(&ticks(986_000.0, 4, false), &[0.0, 200e3, 400e3, 600e3, 800e3, 1e6]));
+        let close = |a: &[f32], b: &[f32]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| (a - b).abs() < 1e-3 * b.abs().max(1e-3))
+        };
+        assert!(
+            close(&ticks(0.765, 4, false), &[0.0, 0.2, 0.4, 0.6, 0.8]),
+            "as on Home: {:?}",
+            ticks(0.765, 4, false)
+        );
+        assert!(
+            close(&ticks(0.6, 3, false), &[0.0, 0.2, 0.4, 0.6]),
+            "no empty step on top"
+        );
+        assert!(close(
+            &ticks(986_000.0, 4, false),
+            &[0.0, 200e3, 400e3, 600e3, 800e3, 1e6]
+        ));
         assert_eq!(ticks(2.0, 4, true), [0.0, 1.0, 2.0], "no half commits");
         for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert_eq!(ticks(bad, 4, false), [0.0]);
         }
         for max in [1e-4, 0.03, 1.0, 7.3, 99.0, 1234.5, 3.7e9] {
             let t = ticks(max, 4, false);
-            assert!(*t.last().unwrap() >= max * 0.999_99 && (3..=7).contains(&t.len()), "{max}: {t:?}");
+            assert!(
+                *t.last().unwrap() >= max * 0.999_99 && (3..=7).contains(&t.len()),
+                "{max}: {t:?}"
+            );
         }
     }
 
     #[test]
     fn labels_never_touch() {
-        for (count, widest, room) in [(5, 40.0, 800.0), (30, 44.0, 640.0), (400, 80.0, 640.0), (24, 36.0, 90.0)] {
+        for (count, widest, room) in [
+            (5, 40.0, 800.0),
+            (30, 44.0, 640.0),
+            (400, 80.0, 640.0),
+            (24, 36.0, 90.0),
+        ] {
             let stride = label_stride(count, widest, room, 14);
             let step = room / count as f32 * stride as f32;
-            assert!(step >= widest || stride >= count, "{count} labels, {step} apart");
+            assert!(
+                step >= widest || stride >= count,
+                "{count} labels, {step} apart"
+            );
             assert!(count.div_ceil(stride) <= 14);
         }
     }

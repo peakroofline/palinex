@@ -27,17 +27,29 @@ fn title(route: &Route) -> (&'static str, &'static str) {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Session { session: Name }
+struct Session {
+    session: Name,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Name { title: Option<String> }
+struct Name {
+    title: Option<String>,
+}
 
 pub fn view(app: &App, shell: &Shell, t: &Rc<Theme>, left: f32, narrow: bool, minute: u64) -> El {
     let session = match &app.route {
         Route::Session(id) => {
-            let name = app.query::<Session>(&format!("/api/sessions/{}?limit=1&offset=0", api::encode(id)));
-            Some(name.data.and_then(|d| d.session.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| id.clone()))
+            let name = app.query::<Session>(&format!(
+                "/api/sessions/{}?limit=1&offset=0",
+                api::encode(id)
+            ));
+            Some(
+                name.data
+                    .and_then(|d| d.session.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| id.clone()),
+            )
         }
         _ => None,
     };
@@ -48,52 +60,176 @@ pub fn view(app: &App, shell: &Shell, t: &Rc<Theme>, left: f32, narrow: bool, mi
     } else if app.api.is_updating() {
         "Updating this report…".into()
     } else {
-        shell.status.as_ref().map(|s| s.last_scan()).unwrap_or_default()
+        shell
+            .status
+            .as_ref()
+            .map(|s| s.last_scan())
+            .unwrap_or_default()
     };
     let scanning = shell.is_scanning();
     let ready = shell.engine == Engine::Ready;
-    let version = (&app.route, &session, &state, scanning, shell.new_data, ready, &shell.update, (narrow, minute, t.dark, t.glass));
-    let bar = memo("topbar", version, || bar(t, app, shell, session.as_deref(), &state, scanning, ready, narrow));
-    el().key("topbar-place").pin(Some(left + EDGE), Some(EDGE), Some(EDGE), None).h(44.0).motion(motion::GLIDE).child(bar)
+    let version = (
+        &app.route,
+        &session,
+        &state,
+        scanning,
+        shell.new_data,
+        ready,
+        &shell.update,
+        (narrow, minute, t.dark, t.glass),
+    );
+    let bar = memo("topbar", version, || {
+        bar(
+            t,
+            app,
+            shell,
+            session.as_deref(),
+            &state,
+            scanning,
+            ready,
+            narrow,
+        )
+    });
+    el().key("topbar-place")
+        .pin(Some(left + EDGE), Some(EDGE), Some(EDGE), None)
+        .h(44.0)
+        .motion(motion::GLIDE)
+        .child(bar)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bar(t: &Theme, app: &App, shell: &Shell, session: Option<&str>, state: &str, scanning: bool, ready: bool, narrow: bool) -> El {
-    let mut bar = row().w_full().h_full().pl(if narrow || session.is_some() { 6.0 } else { 16.0 }).pr(6.0).gap(10.0).center_y();
+fn bar(
+    t: &Theme,
+    app: &App,
+    shell: &Shell,
+    session: Option<&str>,
+    state: &str,
+    scanning: bool,
+    ready: bool,
+    narrow: bool,
+) -> El {
+    let mut bar = row()
+        .w_full()
+        .h_full()
+        .pl(if narrow || session.is_some() {
+            6.0
+        } else {
+            16.0
+        })
+        .pr(6.0)
+        .gap(10.0)
+        .center_y();
     if narrow {
-        bar = bar.child(widgets::icon_button(t, "menu", &icons::MENU, "Open navigation", |app, _| app.shell_mut::<Shell>().drawer = true));
+        bar = bar.child(widgets::icon_button(
+            t,
+            "menu",
+            &icons::MENU,
+            "Open navigation",
+            |app, _| app.shell_mut::<Shell>().drawer = true,
+        ));
     }
     let (name, question) = title(&app.route);
     if let Some(session) = session {
-        let back = |app: &mut App, _: &mut Tx| if app.can_go_back() { app.go_back() } else { sidebar::open_section(app, Section::Work) };
-        bar = bar.child(widgets::icon_button(t, "back", &icons::BACK, "Back", back).help("Back"))
-            .child(text("Work").font(size::BODY).color(t.muted).key("crumb").role("button").focusable(true)
-                .on_press(|app: &mut App, _: &mut Tx| sidebar::open_section(app, Section::Work)))
+        let back = |app: &mut App, _: &mut Tx| {
+            if app.can_go_back() {
+                app.go_back()
+            } else {
+                sidebar::open_section(app, Section::Work)
+            }
+        };
+        bar = bar
+            .child(widgets::icon_button(t, "back", &icons::BACK, "Back", back).help("Back"))
+            .child(
+                text("Work")
+                    .font(size::BODY)
+                    .color(t.muted)
+                    .key("crumb")
+                    .role("button")
+                    .focusable(true)
+                    .on_press(|app: &mut App, _: &mut Tx| {
+                        sidebar::open_section(app, Section::Work)
+                    }),
+            )
             .child(text("/").font(size::BODY).color(t.muted).a11y_hidden())
-            .child(text(session.to_string()).font(size::HEADING).color(t.text).truncate().grow(1.0).w(0.0));
+            .child(
+                text(session.to_string())
+                    .font(size::HEADING)
+                    .color(t.text)
+                    .truncate()
+                    .grow(1.0)
+                    .w(0.0),
+            );
     } else {
         bar = bar.child(text(name).font(size::HEADING).color(t.text).role("heading"));
         let question = if narrow { "" } else { question };
-        bar = bar.child(text(question).font(size::SMALL).color(t.muted).truncate().grow(1.0).w(0.0));
+        bar = bar.child(
+            text(question)
+                .font(size::SMALL)
+                .color(t.muted)
+                .truncate()
+                .grow(1.0)
+                .w(0.0),
+        );
     }
     if !state.is_empty() && !(narrow && session.is_some()) {
-        bar = bar.child(text(state.to_string()).font(size::SMALL).color(t.muted).key("scan-state").live_region(rune::LiveRegion::Polite));
+        bar = bar.child(
+            text(state.to_string())
+                .font(size::SMALL)
+                .color(t.muted)
+                .key("scan-state")
+                .live_region(rune::LiveRegion::Polite),
+        );
     }
     if let Some(version) = shell.update.ready.clone() {
         let press = |app: &mut App, _: &mut Tx| updates::ask(app);
-        bar = bar.child(small(widgets::button(t, "update", "Update…", Look::Plain, press)).help(format!("Palinex {version} is ready")));
+        bar = bar.child(
+            small(widgets::button(t, "update", "Update…", Look::Plain, press))
+                .help(format!("Palinex {version} is ready")),
+        );
     }
     if shell.new_data && !scanning {
-        let label = if narrow { "Refresh" } else { "New data · Refresh" };
-        bar = bar.child(small(widgets::button(t, "new-data", label, Look::Plain, |app, _| scan::show_new_data(app))).transition(motion::popover()));
+        let label = if narrow {
+            "Refresh"
+        } else {
+            "New data · Refresh"
+        };
+        bar = bar.child(
+            small(widgets::button(
+                t,
+                "new-data",
+                label,
+                Look::Plain,
+                |app, _| scan::show_new_data(app),
+            ))
+            .transition(motion::popover()),
+        );
     }
     let off = scanning || !ready;
     let label = if scanning { "Scanning…" } else { "Rescan" };
     let ink = if off { t.muted } else { t.text };
-    let rescan = row().key("rescan").role("button").label("Rescan local data").focusable(true).h(30.0).px(10.0).gap(7.0).center().radius(9.0)
-        .border(1.0, t.border_strong).hover(t.text.alpha(0.07)).press_scale(0.97).disabled(off).on_press(scan::rescan)
-        .child(icons::icon(&icons::REFRESH, 14.0, ink)).child(text(label).font(size::STRONG).color(ink));
-    glass::surface(t, Level::Bar, 14.0).key("topbar").role("banner").w_full().h_full().child(bar.child(rescan))
+    let rescan = row()
+        .key("rescan")
+        .role("button")
+        .label("Rescan local data")
+        .focusable(true)
+        .h(30.0)
+        .px(10.0)
+        .gap(7.0)
+        .center()
+        .radius(9.0)
+        .border(1.0, t.border_strong)
+        .hover(t.text.alpha(0.07))
+        .press_scale(0.97)
+        .disabled(off)
+        .on_press(scan::rescan)
+        .child(icons::icon(&icons::REFRESH, 14.0, ink))
+        .child(text(label).font(size::STRONG).color(ink));
+    glass::surface(t, Level::Bar, 14.0)
+        .key("topbar")
+        .role("banner")
+        .w_full()
+        .h_full()
+        .child(bar.child(rescan))
 }
 
 fn small(button: El) -> El {

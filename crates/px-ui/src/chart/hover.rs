@@ -37,7 +37,13 @@ pub struct Shown {
     pub ring: Color,
 }
 
-struct Row { shown: Live<f32>, color: Live<Color>, name: LiveText, value: LiveText, share: LiveText }
+struct Row {
+    shown: Live<f32>,
+    color: Live<Color>,
+    name: LiveText,
+    value: LiveText,
+    share: LiveText,
+}
 
 pub struct Hover {
     data: RefCell<Option<Shown>>,
@@ -63,17 +69,40 @@ struct Charts(HashMap<String, Rc<Hover>>);
 
 impl Hover {
     pub fn of(key: &str, series: usize) -> Rc<Hover> {
-        let charts = rune::runtime_slot(Charts::default, Some(|c: &mut Charts, _| c.0.retain(|_, h| Rc::strong_count(h) > 1)));
-        let hover = charts.borrow_mut().0.entry(key.to_string()).or_insert_with(|| Rc::new(Hover {
-            data: RefCell::new(None), width: Cell::new(0.0), column: Cell::new(None), pointer: Cell::new([0.0; 2]),
-            mark: LiveShape::default(), opacity: Live::new(0.0), at: Live::new([0.0; 2]), size: Cell::new([80.0, 50.0, 200.0]),
-            tall: Live::new(ROW), head: LiveText::new(""), total: LiveText::new(""), rows: RefCell::default(),
-            labels: std::array::from_fn(|_| (LiveText::new(""), Live::new([0.0; 2]))),
-        })).clone();
+        let charts = rune::runtime_slot(
+            Charts::default,
+            Some(|c: &mut Charts, _| c.0.retain(|_, h| Rc::strong_count(h) > 1)),
+        );
+        let hover = charts
+            .borrow_mut()
+            .0
+            .entry(key.to_string())
+            .or_insert_with(|| {
+                Rc::new(Hover {
+                    data: RefCell::new(None),
+                    width: Cell::new(0.0),
+                    column: Cell::new(None),
+                    pointer: Cell::new([0.0; 2]),
+                    mark: LiveShape::default(),
+                    opacity: Live::new(0.0),
+                    at: Live::new([0.0; 2]),
+                    size: Cell::new([80.0, 50.0, 200.0]),
+                    tall: Live::new(ROW),
+                    head: LiveText::new(""),
+                    total: LiveText::new(""),
+                    rows: RefCell::default(),
+                    labels: std::array::from_fn(|_| (LiveText::new(""), Live::new([0.0; 2]))),
+                })
+            })
+            .clone();
         let mut rows = hover.rows.borrow_mut();
         while rows.len() < series.min(ROWS) {
             rows.push(Rc::new(Row {
-                shown: Live::new(0.0), color: Live::new(Color::TRANSPARENT), name: LiveText::new(""), value: LiveText::new(""), share: LiveText::new(""),
+                shown: Live::new(0.0),
+                color: Live::new(Color::TRANSPARENT),
+                name: LiveText::new(""),
+                value: LiveText::new(""),
+                share: LiveText::new(""),
             }));
         }
         drop(rows);
@@ -82,31 +111,56 @@ impl Hover {
 
     pub fn show(&self, data: Shown) {
         let wide = |s: &str, font| rune::text::measure(s, &[], font, None).0;
-        let names = data.series.iter().map(|s| wide(&s.0, size::SMALL)).fold(70.0, f32::max).min(230.0).ceil();
+        let names = data
+            .series
+            .iter()
+            .map(|s| wide(&s.0, size::SMALL))
+            .fold(70.0, f32::max)
+            .min(230.0)
+            .ceil();
         let highest = data.totals.iter().copied().fold(0.0, f32::max);
         // Smaller values can need more digits than the highest one.
-        let values = [highest, highest * 0.7, highest * 0.11].map(|v| wide(&(data.format)(v), digits(size::STRONG)));
+        let values = [highest, highest * 0.7, highest * 0.11]
+            .map(|v| wide(&(data.format)(v), digits(size::STRONG)));
         let values = (values.into_iter().fold(34.0, f32::max) + 6.0).ceil();
-        let heads = data.heads.iter().take(400).map(|h| wide(h, size::STRONG)).fold(0.0, f32::max);
+        let heads = data
+            .heads
+            .iter()
+            .take(400)
+            .map(|h| wide(h, size::STRONG))
+            .fold(0.0, f32::max);
         let inner = (15.0 + names + 12.0 + values + 42.0).max(heads + 14.0 + values);
         self.size.set([names, values, (inner + 22.0).ceil()]);
         *self.data.borrow_mut() = Some(data);
         self.place_labels();
-        if self.column.get().is_some() { self.fill(); }
+        if self.column.get().is_some() {
+            self.fill();
+        }
     }
 
     pub fn sized(&self, width: f32) {
         if self.width.replace(width) != width {
             self.place_labels();
-            if self.column.get().is_some() { self.fill(); }
+            if self.column.get().is_some() {
+                self.fill();
+            }
         }
     }
 
     pub fn moved(&self, at: [f32; 2]) {
         self.pointer.set(at);
         let width = self.width.get();
-        let column = match &*self.data.borrow() { Some(d) if d.count > 0 && width > 0.0 => pose::column_at(d.style, at[0], d.count, width), _ => return };
-        if self.column.replace(Some(column)) != Some(column) { self.fill(); } else { self.place(); }
+        let column = match &*self.data.borrow() {
+            Some(d) if d.count > 0 && width > 0.0 => {
+                pose::column_at(d.style, at[0], d.count, width)
+            }
+            _ => return,
+        };
+        if self.column.replace(Some(column)) != Some(column) {
+            self.fill();
+        } else {
+            self.place();
+        }
         self.opacity.set(1.0);
     }
 
@@ -126,9 +180,21 @@ impl Hover {
                 None if by == isize::MIN => 0,
                 None => last,
             } as usize;
-            let mut words = vec![format!("{} {}", d.heads.get(column).map_or("", |h| h), (d.format)(d.totals[column]))];
-            words.extend(d.series.iter().filter(|s| s.2[column] > 0.0).map(|s| format!("{} {}", s.0, (d.format)(s.2[column]))));
-            self.pointer.set([pose::middle(d.style, column, d.count, self.width.get()), d.height * 0.3]);
+            let mut words = vec![format!(
+                "{} {}",
+                d.heads.get(column).map_or("", |h| h),
+                (d.format)(d.totals[column])
+            )];
+            words.extend(
+                d.series
+                    .iter()
+                    .filter(|s| s.2[column] > 0.0)
+                    .map(|s| format!("{} {}", s.0, (d.format)(s.2[column]))),
+            );
+            self.pointer.set([
+                pose::middle(d.style, column, d.count, self.width.get()),
+                d.height * 0.3,
+            ]);
             (column, words.join(", "))
         };
         self.column.set(Some(column));
@@ -140,21 +206,33 @@ impl Hover {
     /// Write the values of the column and mark it.
     fn fill(&self) {
         let data = self.data.borrow();
-        let (Some(d), Some(i)) = (&*data, self.column.get()) else { return };
-        let Some(&total) = d.totals.get(i) else { return self.leave() };
+        let (Some(d), Some(i)) = (&*data, self.column.get()) else {
+            return;
+        };
+        let Some(&total) = d.totals.get(i) else {
+            return self.leave();
+        };
         self.head.set(d.heads.get(i).map_or("", |h| h));
         self.total.set((d.format)(total));
 
         // A chart of one thing without a name needs only the total.
-        let mut parts: Vec<_> = d.series.iter().map(|s| (&s.0, s.1, s.2[i])).filter(|p| p.2 > 0.0 && !p.0.is_empty()).collect();
+        let mut parts: Vec<_> = d
+            .series
+            .iter()
+            .map(|s| (&s.0, s.1, s.2[i]))
+            .filter(|p| p.2 > 0.0 && !p.0.is_empty())
+            .collect();
         parts.sort_by(|a, b| b.2.total_cmp(&a.2));
         let rows = self.rows.borrow();
-        let rest = (parts.len() > rows.len()).then(|| parts[rows.len() - 1..].iter().map(|p| p.2).sum::<f32>());
+        let rest = (parts.len() > rows.len())
+            .then(|| parts[rows.len() - 1..].iter().map(|p| p.2).sum::<f32>());
         let hidden = parts.len().saturating_sub(rows.len()) + 1;
         for (r, row) in rows.iter().enumerate() {
             let part = parts.get(r).copied();
             row.shown.set(if part.is_some() { 1.0 } else { 0.0 });
-            let Some((name, color, value)) = part else { continue };
+            let Some((name, color, value)) = part else {
+                continue;
+            };
             let (name, color, value) = match rest.filter(|_| r + 1 == rows.len()) {
                 Some(rest) => (Rc::from(format!("{hidden} more")), d.ink, rest),
                 None => (name.clone(), color, value),
@@ -162,9 +240,13 @@ impl Hover {
             row.color.set(color);
             row.name.set(&*name);
             row.value.set((d.format)(value));
-            row.share.set(match value / total * 100.0 { few if few < 1.0 => "<1%".into(), share => format!("{share:.0}%") });
+            row.share.set(match value / total * 100.0 {
+                few if few < 1.0 => "<1%".into(),
+                share => format!("{share:.0}%"),
+            });
         }
-        self.tall.set(13.0 + ROW + 2.0 + parts.len().min(rows.len()) as f32 * ROW);
+        self.tall
+            .set(13.0 + ROW + 2.0 + parts.len().min(rows.len()) as f32 * ROW);
 
         let (width, height) = (self.width.get(), d.height);
         let x = pose::middle(d.style, i, d.count, width);
@@ -172,7 +254,11 @@ impl Hover {
             Style::Bars => {
                 let band = width / d.count as f32;
                 let wide = band.max(2.0);
-                shape.rounded_rect([x - wide / 2.0, 0.0, wide, height], 4f32.min(wide / 3.0), d.ink.alpha(0.14))
+                shape.rounded_rect(
+                    [x - wide / 2.0, 0.0, wide, height],
+                    4f32.min(wide / 3.0),
+                    d.ink.alpha(0.14),
+                )
             }
             Style::Lines => {
                 let mut shape = shape.rect([x.round() - 0.5, 0.0, 1.0, height], d.ink.alpha(0.6));
@@ -195,11 +281,22 @@ impl Hover {
         let Some(d) = &*data else { return };
         let ([x, y], [_, _, wide], tall) = (self.pointer.get(), self.size.get(), self.tall.get());
         let (left, right) = (-d.gutter, self.width.get());
-        let at = if x + 14.0 + wide <= right { x + 14.0 } else { x - 14.0 - wide };
+        let at = if x + 14.0 + wide <= right {
+            x + 14.0
+        } else {
+            x - 14.0 - wide
+        };
         let room = d.height + 18.0 - tall;
         // A read-out taller than the chart lies over what follows.
-        let down = if room > -8.0 { (y + 14.0).min(room) } else { y + 14.0 };
-        self.at.set([at.clamp(left, (right - wide).max(left)).round(), down.round()]);
+        let down = if room > -8.0 {
+            (y + 14.0).min(room)
+        } else {
+            y + 14.0
+        };
+        self.at.set([
+            at.clamp(left, (right - wide).max(left)).round(),
+            down.round(),
+        ]);
     }
 
     /// Which labels fit, and where.
@@ -213,42 +310,127 @@ impl Hover {
         let mut shown = d.labels.iter().enumerate().step_by(stride);
         let mut before = f32::MIN;
         for (words, at) in &self.labels {
-            let next = shown.next().filter(|_| width > 0.0).and_then(|(i, (label, wide))| {
-                let x = pose::middle(d.style, i, d.count, width) - wide / 2.0;
-                let x = x.clamp(6.0 - d.gutter, (width - wide).max(6.0 - d.gutter));
-                (x >= before + 8.0 || before == f32::MIN).then(|| { before = x + wide; (label, x) })
-            });
+            let next = shown
+                .next()
+                .filter(|_| width > 0.0)
+                .and_then(|(i, (label, wide))| {
+                    let x = pose::middle(d.style, i, d.count, width) - wide / 2.0;
+                    let x = x.clamp(6.0 - d.gutter, (width - wide).max(6.0 - d.gutter));
+                    (x >= before + 8.0 || before == f32::MIN).then(|| {
+                        before = x + wide;
+                        (label, x)
+                    })
+                });
             words.set(next.map_or("", |(label, _)| &**label));
-            if let Some((_, x)) = next { at.snap([x.round(), 0.0]); }
+            if let Some((_, x)) = next {
+                at.snap([x.round(), 0.0]);
+            }
         }
     }
 
     /// One place for a label below the chart.
     pub fn label(&self, i: usize, font: TextStyle, ink: Color, gutter: f32, top: f32) -> El {
         let (words, at) = &self.labels[i];
-        text("").key(format!("label {i}")).font(font).color(ink).absolute(gutter, top).size(180.0, 16.0)
-            .live_text(words).live_offset(at).a11y_hidden()
+        text("")
+            .key(format!("label {i}"))
+            .font(font)
+            .color(ink)
+            .absolute(gutter, top)
+            .size(180.0, 16.0)
+            .live_text(words)
+            .live_offset(at)
+            .a11y_hidden()
     }
 
     pub fn mark(&self) -> El {
-        cover(el().key("mark")).live_shape(&self.mark).live_opacity(self.opacity.smooth(motion::SNAP))
+        cover(el().key("mark"))
+            .live_shape(&self.mark)
+            .live_opacity(self.opacity.smooth(motion::SNAP))
     }
 
     pub fn read_out(&self, t: &Theme) -> El {
         let [names, values, wide] = self.size.get();
         let strong = digits(size::STRONG);
-        let line = |r: &Rc<Row>| row().h(ROW).center_y().live_opacity(&r.shown)
-            .child(el().size(9.0, 9.0).radius(3.0).live_fill(&r.color))
-            .child(text("").w(names).h(16.0).ml(6.0).font(size::SMALL).color(t.text_2).truncate().live_text(&r.name))
-            .child(el().grow(1.0))
-            .child(text("").w(values).h(16.0).font(digits(size::SMALL)).color(t.text).align(Align::End).live_text(&r.value))
-            .child(text("").w(42.0).h(16.0).font(digits(size::CAPTION)).color(t.muted).align(Align::End).live_text(&r.share));
-        col().key("read-out").absolute(0.0, 0.0).w(wide).live_height(&self.tall).px(11.0).pt(6.0)
-            .radius(10.0).fill(t.raised.alpha(0.97)).border(1.0, t.border_strong).shadow(8.0, 24.0, Color::BLACK.alpha(if t.dark { 0.5 } else { 0.14 }))
-            .clip_y().raise().inert().live_offset(&self.at).live_opacity(self.opacity.smooth(motion::SNAP))
-            .child(row().h(ROW).mb(2.0).center_y()
-                .child(text("").grow(1.0).w(0.0).h(17.0).font(size::STRONG).color(t.text).live_text(&self.head))
-                .child(text("").w(values + 8.0).h(17.0).font(strong).color(t.text).align(Align::End).live_text(&self.total)))
+        let line = |r: &Rc<Row>| {
+            row()
+                .h(ROW)
+                .center_y()
+                .live_opacity(&r.shown)
+                .child(el().size(9.0, 9.0).radius(3.0).live_fill(&r.color))
+                .child(
+                    text("")
+                        .w(names)
+                        .h(16.0)
+                        .ml(6.0)
+                        .font(size::SMALL)
+                        .color(t.text_2)
+                        .truncate()
+                        .live_text(&r.name),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text("")
+                        .w(values)
+                        .h(16.0)
+                        .font(digits(size::SMALL))
+                        .color(t.text)
+                        .align(Align::End)
+                        .live_text(&r.value),
+                )
+                .child(
+                    text("")
+                        .w(42.0)
+                        .h(16.0)
+                        .font(digits(size::CAPTION))
+                        .color(t.muted)
+                        .align(Align::End)
+                        .live_text(&r.share),
+                )
+        };
+        col()
+            .key("read-out")
+            .absolute(0.0, 0.0)
+            .w(wide)
+            .live_height(&self.tall)
+            .px(11.0)
+            .pt(6.0)
+            .radius(10.0)
+            .fill(t.raised.alpha(0.97))
+            .border(1.0, t.border_strong)
+            .shadow(
+                8.0,
+                24.0,
+                Color::BLACK.alpha(if t.dark { 0.5 } else { 0.14 }),
+            )
+            .clip_y()
+            .raise()
+            .inert()
+            .live_offset(&self.at)
+            .live_opacity(self.opacity.smooth(motion::SNAP))
+            .child(
+                row()
+                    .h(ROW)
+                    .mb(2.0)
+                    .center_y()
+                    .child(
+                        text("")
+                            .grow(1.0)
+                            .w(0.0)
+                            .h(17.0)
+                            .font(size::STRONG)
+                            .color(t.text)
+                            .live_text(&self.head),
+                    )
+                    .child(
+                        text("")
+                            .w(values + 8.0)
+                            .h(17.0)
+                            .font(strong)
+                            .color(t.text)
+                            .align(Align::End)
+                            .live_text(&self.total),
+                    ),
+            )
             .children(self.rows.borrow().iter().map(line))
     }
 }
@@ -259,7 +441,9 @@ impl Hover {
     pub fn shown(&self) -> Option<String> {
         self.column.get()?;
         let mut out = format!("{} {}", self.head.get(), self.total.get());
-        for r in self.rows.borrow().iter().filter(|r| r.shown.get() > 0.0) { out += &format!(", {} {}", r.name.get(), r.value.get()); }
+        for r in self.rows.borrow().iter().filter(|r| r.shown.get() > 0.0) {
+            out += &format!(", {} {}", r.name.get(), r.value.get());
+        }
         Some(out)
     }
 }

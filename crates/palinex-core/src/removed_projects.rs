@@ -257,7 +257,14 @@ mod tests {
             assert_eq!(count(&conn, table), 1, "{table}");
         }
         assert_eq!(count(&conn, "tasks"), 0);
-        assert_eq!(count(&conn, "environments WHERE task_id IS NULL AND project_id IS NULL"), 1, "kept, unlinked");
+        assert_eq!(
+            count(
+                &conn,
+                "environments WHERE task_id IS NULL AND project_id IS NULL"
+            ),
+            1,
+            "kept, unlinked"
+        );
 
         // New sessions stay out, in the project and its worktrees only.
         assert!(skip_session(&conn, "/synthetic/a", Some("/logs/3")).unwrap());

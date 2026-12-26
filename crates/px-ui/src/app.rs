@@ -15,7 +15,12 @@ use crate::route::{Route, WorkFilter, WorkTab};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ThemeChoice { System, Light, #[default] Dark }
+pub enum ThemeChoice {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
 
 /// Saved between starts, as the dashboard saves them in the browser.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,8 +43,14 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::Dark, glass: true, sidebar_collapsed: false, range: "all".into(), custom_range: None,
-            chart_style: "bars".into(), guide_hidden: false, other: HashMap::new(),
+            theme: ThemeChoice::Dark,
+            glass: true,
+            sidebar_collapsed: false,
+            range: "all".into(),
+            custom_range: None,
+            chart_style: "bars".into(),
+            guide_hidden: false,
+            other: HashMap::new(),
         }
     }
 }
@@ -56,7 +67,11 @@ impl Prefs {
 
 /// A short message at the bottom of the window.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Toast { pub id: u64, pub text: String, pub bad: bool }
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub bad: bool,
+}
 
 pub struct App {
     pub api: Api,
@@ -78,8 +93,18 @@ pub struct App {
 impl App {
     pub fn new(api: Api, prefs: Prefs, prefs_file: Option<PathBuf>) -> Self {
         Self {
-            api, route: Route::Home, back: Vec::new(), prefs, prefs_file, toasts: Vec::new(), next_toast: 1,
-            slots: HashMap::new(), changes: 0, arrived: Instant::now(), clock: 0.0, next_cleanup: 120.0,
+            api,
+            route: Route::Home,
+            back: Vec::new(),
+            prefs,
+            prefs_file,
+            toasts: Vec::new(),
+            next_toast: 1,
+            slots: HashMap::new(),
+            changes: 0,
+            arrived: Instant::now(),
+            clock: 0.0,
+            next_cleanup: 120.0,
         }
     }
 
@@ -103,14 +128,20 @@ impl App {
     /// As `slot_mut`, for state that no page shows, such as the search palette.
     /// It does not count in `revision`.
     pub fn shell_mut<T: Default + 'static>(&mut self) -> &mut T {
-        let slot = self.slots.entry(TypeId::of::<T>()).or_insert_with(|| Box::<T>::default());
-        slot.downcast_mut().expect("a slot holds the type of its key")
+        let slot = self
+            .slots
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::<T>::default());
+        slot.downcast_mut()
+            .expect("a slot holds the type of its key")
     }
 
     /// Grows with everything a page can show: its slots, the route, the saved
     /// choices and the data. The shell keeps a page while this stays the same,
     /// so a screen must keep all of its state in slots.
-    pub fn revision(&self) -> u64 { self.changes + self.api.revision() }
+    pub fn revision(&self) -> u64 {
+        self.changes + self.api.revision()
+    }
 
     fn arrive(&mut self) {
         self.changes += 1;
@@ -130,10 +161,15 @@ impl App {
     /// Open the list of all work with a search.
     pub fn go_work(&mut self, filter: WorkFilter) {
         *self.slot_mut::<WorkFilter>() = filter;
-        self.go(Route::Work { project: None, tab: WorkTab::Overview });
+        self.go(Route::Work {
+            project: None,
+            tab: WorkTab::Overview,
+        });
     }
 
-    pub fn can_go_back(&self) -> bool { !self.back.is_empty() }
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
 
     pub fn go_back(&mut self) {
         if let Some(route) = self.back.pop() {
@@ -146,10 +182,18 @@ impl App {
         let id = self.next_toast;
         self.next_toast += 1;
         let text = text.into();
-        tx.announce(text.clone(), if bad { rune::LiveRegion::Assertive } else { rune::LiveRegion::Polite });
+        tx.announce(
+            text.clone(),
+            if bad {
+                rune::LiveRegion::Assertive
+            } else {
+                rune::LiveRegion::Polite
+            },
+        );
         self.toasts.push(Toast { id, text, bad });
         let time = Duration::from_secs(if bad { 7 } else { 4 });
-        self.api.later(time, move |app, _| app.toasts.retain(|t| t.id != id));
+        self.api
+            .later(time, move |app, _| app.toasts.retain(|t| t.id != id));
     }
 
     /// Change what is saved between starts.
@@ -157,7 +201,9 @@ impl App {
         let before = self.prefs.clone();
         change(&mut self.prefs);
         self.changes += 1;
-        let Some(file) = self.prefs_file.clone().filter(|_| before != self.prefs) else { return };
+        let Some(file) = self.prefs_file.clone().filter(|_| before != self.prefs) else {
+            return;
+        };
         let text = serde_json::to_string_pretty(&self.prefs).unwrap_or_default();
         let _ = rune::task::spawn("save", move || drop(std::fs::write(file, text)));
     }
@@ -172,7 +218,8 @@ impl App {
         }
         if clock > self.next_cleanup {
             self.next_cleanup = clock + 120.0;
-            self.api.forget_unused(Duration::from_secs(600), self.arrived);
+            self.api
+                .forget_unused(Duration::from_secs(600), self.arrived);
         }
         changed
     }
@@ -208,9 +255,19 @@ mod tests {
     #[test]
     fn another_page_opens_work_with_a_search() {
         let mut app = App::new(Api::waiting(), Prefs::default(), None);
-        let filter = WorkFilter { q: "login".into(), agent: Some("pi".into()), ..Default::default() };
+        let filter = WorkFilter {
+            q: "login".into(),
+            agent: Some("pi".into()),
+            ..Default::default()
+        };
         app.go_work(filter.clone());
-        assert_eq!(app.route, Route::Work { project: None, tab: WorkTab::Overview });
+        assert_eq!(
+            app.route,
+            Route::Work {
+                project: None,
+                tab: WorkTab::Overview
+            }
+        );
         assert_eq!(app.slot::<WorkFilter>(), Some(&filter));
     }
 }

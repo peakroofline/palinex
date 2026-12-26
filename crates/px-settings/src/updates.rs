@@ -14,7 +14,10 @@ pub enum UpdateState {
     Unknown,
     Checking,
     Current,
-    Available { version: String, notes: String },
+    Available {
+        version: String,
+        notes: String,
+    },
     /// The part that is loaded, 0 to 1.
     Loading(f32),
     /// Loaded. It installs when the user says yes.
@@ -42,26 +45,69 @@ pub fn updates_by_itself(prefs: &Prefs) -> bool {
 pub(crate) fn view(t: &Theme, app: &App, status: Option<&Status>) -> El {
     let version = status.map_or("—".into(), |s| format!("v{}", s.version));
     let info = app.slot::<UpdateInfo>();
-    let mut card = widgets::section(t, "Application", None).child(setting(t, "Version", "", small(t, version)));
+    let mut card = widgets::section(t, "Application", None).child(setting(
+        t,
+        "Version",
+        "",
+        small(t, version),
+    ));
     if let Some(info) = info {
         let on = updates_by_itself(&app.prefs);
         card = card.child(setting(t, "Automatic updates", "Palinex looks at its releases on GitHub and downloads a new version. It asks before it installs it. It sends nothing about you.",
             switch(t, "automatic updates", "Automatic updates", on, move |app, _| app.set_prefs(|p| drop(p.other.insert(BY_ITSELF.into(), (!on).into()))))));
         let (words, error) = words(&info.state);
         let action = match &info.state {
-            UpdateState::Available { .. } => widgets::button(t, "install update", "Install", Look::Main, |app, _| app.slot_mut::<UpdateInfo>().install = true).disabled(info.install),
-            UpdateState::Ready => widgets::button(t, "install update", "Update…", Look::Main, |app, _| app.slot_mut::<UpdateInfo>().install = true).disabled(info.install),
+            UpdateState::Available { .. } => {
+                widgets::button(t, "install update", "Install", Look::Main, |app, _| {
+                    app.slot_mut::<UpdateInfo>().install = true
+                })
+                .disabled(info.install)
+            }
+            UpdateState::Ready => {
+                widgets::button(t, "install update", "Update…", Look::Main, |app, _| {
+                    app.slot_mut::<UpdateInfo>().install = true
+                })
+                .disabled(info.install)
+            }
             _ => {
-                let busy = info.check || matches!(info.state, UpdateState::Checking | UpdateState::Loading(_));
-                widgets::button(t, "check update", if busy { "Checking…" } else { "Check for updates" }, Look::Plain, |app, _| app.slot_mut::<UpdateInfo>().check = true).disabled(busy)
+                let busy = info.check
+                    || matches!(info.state, UpdateState::Checking | UpdateState::Loading(_));
+                widgets::button(
+                    t,
+                    "check update",
+                    if busy {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    },
+                    Look::Plain,
+                    |app, _| app.slot_mut::<UpdateInfo>().check = true,
+                )
+                .disabled(busy)
             }
         };
-        let action = if matches!(info.state, UpdateState::Loading(_)) { row() } else { action };
-        card = card.child(setting(t, "Updates", if error { "" } else { &words }, action));
-        if error { card = card.child(wrong(t, &words)); }
-        if let UpdateState::Available { notes, .. } = &info.state && !notes.is_empty() { card = card.child(note(t, notes.clone())); }
+        let action = if matches!(info.state, UpdateState::Loading(_)) {
+            row()
+        } else {
+            action
+        };
+        card = card.child(setting(
+            t,
+            "Updates",
+            if error { "" } else { &words },
+            action,
+        ));
+        if error {
+            card = card.child(wrong(t, &words));
+        }
+        if let UpdateState::Available { notes, .. } = &info.state
+            && !notes.is_empty()
+        {
+            card = card.child(note(t, notes.clone()));
+        }
     }
-    card.child(widgets::body(t, "Local database")).child(mono(t, status.map_or("—".into(), |s| s.db_path.clone())))
+    card.child(widgets::body(t, "Local database"))
+        .child(mono(t, status.map_or("—".into(), |s| s.db_path.clone())))
 }
 
 /// What the state means, and if it is an error.
@@ -70,8 +116,13 @@ fn words(state: &UpdateState) -> (String, bool) {
         UpdateState::Unknown => (String::new(), false),
         UpdateState::Checking => ("Looking for a new version…".into(), false),
         UpdateState::Current => ("Palinex is up to date.".into(), false),
-        UpdateState::Available { version, .. } => (format!("Version {version} is available."), false),
-        UpdateState::Loading(part) => (format!("Downloading… {:.0}%", part.clamp(0.0, 1.0) * 100.0), false),
+        UpdateState::Available { version, .. } => {
+            (format!("Version {version} is available."), false)
+        }
+        UpdateState::Loading(part) => (
+            format!("Downloading… {:.0}%", part.clamp(0.0, 1.0) * 100.0),
+            false,
+        ),
         UpdateState::Ready => ("A new version is ready to install.".into(), false),
         UpdateState::Failed(e) => (format!("Could not update: {e}"), true),
     }

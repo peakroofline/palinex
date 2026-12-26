@@ -33,7 +33,10 @@ pub struct Overview {
 
 impl Overview {
     pub fn all_tokens(&self) -> f64 {
-        self.total_input_tokens + self.total_output_tokens + self.total_cache_read_tokens + self.total_cache_write_tokens
+        self.total_input_tokens
+            + self.total_output_tokens
+            + self.total_cache_read_tokens
+            + self.total_cache_write_tokens
     }
 }
 
@@ -66,10 +69,18 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn in_out(&self) -> f64 { self.input_tokens + self.output_tokens }
-    pub fn cache(&self) -> f64 { self.cache_read_tokens + self.cache_write_tokens }
-    pub fn all_tokens(&self) -> f64 { self.in_out() + self.cache() }
-    pub fn unpriced(&self) -> bool { self.pricing_status == "includes_unknown_model" }
+    pub fn in_out(&self) -> f64 {
+        self.input_tokens + self.output_tokens
+    }
+    pub fn cache(&self) -> f64 {
+        self.cache_read_tokens + self.cache_write_tokens
+    }
+    pub fn all_tokens(&self) -> f64 {
+        self.in_out() + self.cache()
+    }
+    pub fn unpriced(&self) -> bool {
+        self.pricing_status == "includes_unknown_model"
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -86,10 +97,20 @@ pub struct Project {
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
-pub struct Tool { pub tool_name: String, pub calls: f64, pub errors: f64 }
+pub struct Tool {
+    pub tool_name: String,
+    pub calls: f64,
+    pub errors: f64,
+}
 
 impl Tool {
-    pub fn error_rate(&self) -> f64 { if self.calls > 0.0 { self.errors / self.calls * 100.0 } else { 0.0 } }
+    pub fn error_rate(&self) -> f64 {
+        if self.calls > 0.0 {
+            self.errors / self.calls * 100.0
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -125,21 +146,36 @@ pub struct Source {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub struct Scan { pub scanning: bool, pub first_scan: bool, pub last_error: Option<String> }
+pub struct Scan {
+    pub scanning: bool,
+    pub first_scan: bool,
+    pub last_error: Option<String>,
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub struct Distro { pub name: String, pub running: bool }
+pub struct Distro {
+    pub name: String,
+    pub running: bool,
+}
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
-pub struct AgentCommand { pub agent: String, pub command: String, pub source: String }
+pub struct AgentCommand {
+    pub agent: String,
+    pub command: String,
+    pub source: String,
+}
 
 impl Status {
-    pub fn scanning(&self) -> bool { self.background_scan.as_ref().is_some_and(|s| s.scanning) }
+    pub fn scanning(&self) -> bool {
+        self.background_scan.as_ref().is_some_and(|s| s.scanning)
+    }
 
     pub fn first_scan_running(&self) -> bool {
-        self.background_scan.as_ref().is_some_and(|s| s.scanning && s.first_scan)
+        self.background_scan
+            .as_ref()
+            .is_some_and(|s| s.scanning && s.first_scan)
     }
 
     /// Why the last scan failed, unless one runs now.
@@ -157,9 +193,14 @@ impl Status {
 
     /// WSL systems that do not run and that no scan read yet.
     pub fn unread_wsl(&self) -> impl Iterator<Item = &Distro> {
-        self.wsl.iter().filter(|d| !d.running && !self.sources.iter().any(|s| {
-            s.root_path.lines().any(|folder| folder.replace('\\', "/").contains(&format!("/{}/", d.name)))
-        }))
+        self.wsl.iter().filter(|d| {
+            !d.running
+                && !self.sources.iter().any(|s| {
+                    s.root_path
+                        .lines()
+                        .any(|folder| folder.replace('\\', "/").contains(&format!("/{}/", d.name)))
+                })
+        })
     }
 }
 
@@ -182,16 +223,30 @@ pub struct Session {
 
 /// A title without the marks and entities that some agents write into it.
 pub fn plain_title(text: &str) -> String {
-    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
-        .replace("&amp;", "&").replace('`', "").trim().to_string()
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .replace('`', "")
+        .trim()
+        .to_string()
 }
 
 /// Two letters for the square in front of a project.
 pub fn monogram(name: &str) -> String {
-    let mut words = name.split(|c: char| c.is_whitespace() || "_-./".contains(c)).filter(|w| !w.is_empty());
+    let mut words = name
+        .split(|c: char| c.is_whitespace() || "_-./".contains(c))
+        .filter(|w| !w.is_empty());
     match (words.next(), words.next()) {
         (None, _) => "PX".into(),
         (Some(one), None) => one.chars().take(2).collect::<String>().to_uppercase(),
-        (Some(a), Some(b)) => a.chars().take(1).chain(b.chars().take(1)).collect::<String>().to_uppercase(),
+        (Some(a), Some(b)) => a
+            .chars()
+            .take(1)
+            .chain(b.chars().take(1))
+            .collect::<String>()
+            .to_uppercase(),
     }
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use px_ui::{App, ApiError, fmt};
+use px_ui::{ApiError, App, fmt};
 use rune::Tx;
 use serde::Deserialize;
 
@@ -38,7 +38,12 @@ impl Status {
     }
 
     pub fn last_scan(&self) -> String {
-        match self.sources.iter().filter_map(|s| s.last_scanned_at.as_deref()).max() {
+        match self
+            .sources
+            .iter()
+            .filter_map(|s| s.last_scanned_at.as_deref())
+            .max()
+        {
             Some(time) => format!("Last scanned {}", fmt::ago(time)),
             None => "Not scanned yet".into(),
         }
@@ -67,7 +72,11 @@ impl Summary {
         if !self.errors.is_empty() {
             let shown: Vec<_> = self.errors.iter().take(2).map(String::as_str).collect();
             let more = if self.errors.len() > 2 { "…" } else { "" };
-            text += &format!(" {}: {}{more}", fmt::count(self.errors.len() as i64, "source issue"), shown.join("; "));
+            text += &format!(
+                " {}: {}{more}",
+                fmt::count(self.errors.len() as i64, "source issue"),
+                shown.join("; ")
+            );
         }
         text
     }
@@ -80,7 +89,9 @@ pub fn load_status(app: &mut App, _: &mut Tx) {
     shell.status_number += 1;
     let number = shell.status_number;
     if app.api.is_connected() {
-        app.api.get("/api/status", move |app, tx, answer| got_status(app, tx, number, answer));
+        app.api.get("/api/status", move |app, tx, answer| {
+            got_status(app, tx, number, answer)
+        });
     }
 }
 
@@ -128,15 +139,16 @@ pub fn rescan(app: &mut App, _: &mut Tx) {
     shell.rescanning = true;
     shell.new_data = false;
     app.api.later(Duration::from_millis(300), load_status);
-    app.api.post("/api/scan", &(), |app, tx, answer: Result<Summary, _>| {
-        match answer {
-            Ok(summary) => app.toast(summary.text(), !summary.errors.is_empty(), tx),
-            Err(error) => app.toast(format!("Scan failed: {error}"), true, tx),
-        }
-        show_new_data(app);
-        app.shell_mut::<Shell>().rescanning = false;
-        load_status(app, tx);
-    });
+    app.api
+        .post("/api/scan", &(), |app, tx, answer: Result<Summary, _>| {
+            match answer {
+                Ok(summary) => app.toast(summary.text(), !summary.errors.is_empty(), tx),
+                Err(error) => app.toast(format!("Scan failed: {error}"), true, tx),
+            }
+            show_new_data(app);
+            app.shell_mut::<Shell>().rescanning = false;
+            load_status(app, tx);
+        });
 }
 
 #[cfg(test)]
@@ -145,8 +157,17 @@ mod tests {
 
     #[test]
     fn a_scan_reports_as_the_dashboard_did() {
-        let mut summary = Summary { files_scanned: 1, files_skipped: 1200, sessions_indexed: 2, events_indexed: 30, errors: vec![] };
-        assert_eq!(summary.text(), "Scanned 1 updated file, 1,200 unchanged; indexed 2 sessions, 30 events.");
+        let mut summary = Summary {
+            files_scanned: 1,
+            files_skipped: 1200,
+            sessions_indexed: 2,
+            events_indexed: 30,
+            errors: vec![],
+        };
+        assert_eq!(
+            summary.text(),
+            "Scanned 1 updated file, 1,200 unchanged; indexed 2 sessions, 30 events."
+        );
         summary.errors = ["a", "b", "c"].map(String::from).to_vec();
         assert!(summary.text().ends_with(" 3 source issues: a; b…"));
     }

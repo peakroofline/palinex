@@ -5,10 +5,12 @@
 pub fn on_top() {
     #[cfg(windows)]
     if std::env::var_os("PALINEX_BENCH_TOP").is_some() {
-        std::thread::spawn(|| loop {
-            // SAFETY: `each` has the signature that `EnumWindows` asks for and keeps nothing.
-            unsafe { win::EnumWindows(win::each, 0) };
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::spawn(|| {
+            loop {
+                // SAFETY: `each` has the signature that `EnumWindows` asks for and keeps nothing.
+                unsafe { win::EnumWindows(win::each, 0) };
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         });
     }
 }
@@ -19,14 +21,25 @@ mod win {
     type Window = *mut c_void;
     #[link(name = "user32")]
     unsafe extern "system" {
-        pub fn EnumWindows(each: unsafe extern "system" fn(Window, isize) -> i32, extra: isize) -> i32;
+        pub fn EnumWindows(
+            each: unsafe extern "system" fn(Window, isize) -> i32,
+            extra: isize,
+        ) -> i32;
         fn GetWindowThreadProcessId(window: Window, process: *mut u32) -> u32;
         fn IsWindowVisible(window: Window) -> i32;
         fn IsIconic(window: Window) -> i32;
         fn GetWindowTextLengthW(window: Window) -> i32;
         fn GetWindowLongW(window: Window, index: i32) -> i32;
         fn ShowWindowAsync(window: Window, how: i32) -> i32;
-        fn SetWindowPos(window: Window, after: Window, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+        fn SetWindowPos(
+            window: Window,
+            after: Window,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            flags: u32,
+        ) -> i32;
     }
 
     pub unsafe extern "system" fn each(window: Window, _: isize) -> i32 {
@@ -43,7 +56,10 @@ mod win {
             GetWindowThreadProcessId(window, &mut process);
             let ours = process == std::process::id() && IsWindowVisible(window) != 0;
             // The window with the pages, not a helper of the tray or a tooltip.
-            if !ours || GetWindowTextLengthW(window) == 0 || GetWindowLongW(window, STYLE) & CAPTION == 0 {
+            if !ours
+                || GetWindowTextLengthW(window) == 0
+                || GetWindowLongW(window, STYLE) & CAPTION == 0
+            {
                 return 1;
             }
             if IsIconic(window) != 0 {

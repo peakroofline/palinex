@@ -106,9 +106,9 @@ const BROWSER_OPTIONS: [&str; 2] = ["--no-open", "--port"];
 /// Whether the arguments ask for the app, not for a terminal command.
 pub fn wants_app(args: &[String]) -> bool {
     cli::subcommand_of(args).is_none()
-        && !args
-            .iter()
-            .any(|a| ["--demo", "scan"].contains(&a.as_str()) || BROWSER_OPTIONS.contains(&a.as_str()))
+        && !args.iter().any(|a| {
+            ["--demo", "scan"].contains(&a.as_str()) || BROWSER_OPTIONS.contains(&a.as_str())
+        })
 }
 
 /// Help, version and every terminal command, as in the original `main`.
@@ -174,8 +174,14 @@ fn no_such_command(args: &[String]) -> anyhow::Error {
     match cli::subcommand_of(args) {
         Some("serve") => {}
         _ if args.iter().any(is_browser) => {}
-        Some(name) => return anyhow::anyhow!("Palinex has no command `{name}`. See `palinex --help`."),
-        None => return anyhow::anyhow!("The Palinex app needs a screen. For the terminal commands, see `palinex --help`."),
+        Some(name) => {
+            return anyhow::anyhow!("Palinex has no command `{name}`. See `palinex --help`.")
+        }
+        None => {
+            return anyhow::anyhow!(
+                "The Palinex app needs a screen. For the terminal commands, see `palinex --help`."
+            )
+        }
     }
     anyhow::anyhow!("Palinex has no browser version any more. Run `palinex` to open the app.")
 }
