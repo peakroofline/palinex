@@ -54,9 +54,9 @@ struct Optics {
 impl Optics {
     fn of(level: Level, dark: bool) -> Self {
         let (tone, light) = match (level, dark) {
-            (Level::Bar, true) => ([0.055, 0.17, 0.34, 0.032], [0.30, 0.12, 0.0, 0.03]),
-            (Level::Floating, true) => ([0.085, 0.19, 0.38, 0.036], [0.55, 0.30, 0.0, 0.07]),
-            (Level::Control, true) => ([0.13, 0.20, 0.45, 0.038], [0.50, 0.26, 0.0, 0.05]),
+            (Level::Bar, true) => ([0.055, 0.17, 0.34, 0.024], [0.30, 0.12, 0.0, 0.03]),
+            (Level::Floating, true) => ([0.085, 0.19, 0.38, 0.024], [0.55, 0.30, 0.0, 0.07]),
+            (Level::Control, true) => ([0.13, 0.20, 0.45, 0.024], [0.50, 0.26, 0.0, 0.05]),
             (Level::Bar, false) => ([0.945, 0.978, 0.30, 0.885], [0.9, 0.5, 0.10, 0.0]),
             (Level::Floating, false) => ([0.945, 0.995, 0.34, 0.885], [1.0, 0.7, 0.20, 0.0]),
             (Level::Control, false) => ([0.965, 1.0, 0.40, 0.90], [1.0, 0.7, 0.20, 0.0]),
@@ -113,9 +113,9 @@ fn unpack(data: f32) -> (Level, bool) {
 fn plain(t: &Theme, level: Level) -> Color {
     match (level, t.dark) {
         (Level::Control, true) => t.selected,
-        (Level::Bar, true) => Color::srgb(0x0f0f10),
-        (Level::Floating, true) => Color::srgb(0x1a1a1c),
-        (Level::Bar, false) => Color::srgb(0xf6f6f7),
+        (Level::Bar, true) => Color::srgb(0x111318),
+        (Level::Floating, true) => Color::srgb(0x1a1d26),
+        (Level::Bar, false) => Color::srgb(0xf4f5f7),
         (_, false) => Color::srgb(0xffffff),
     }
 }
@@ -187,9 +187,9 @@ pub fn backdrop(t: &Theme) -> El {
             .radial_gradient(center, radius, stops)
     };
     let (blue, violet, strength) = if t.dark {
-        (0x1d4ed8, 0x6d28d9, 0.16)
+        (0x1d4ed8, 0x6d28d9, 0.11)
     } else {
-        (0x3b82f6, 0x8b5cf6, 0.055)
+        (0x3b82f6, 0x8b5cf6, 0.045)
     };
     rune::el()
         .key("backdrop")

@@ -15,6 +15,7 @@ pub mod models;
 pub mod motion;
 pub mod preview;
 pub mod route;
+pub mod tabs;
 pub mod theme;
 pub mod widgets;
 

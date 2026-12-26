@@ -9,8 +9,7 @@ use px_ui::api::params;
 use px_ui::data::{Project, Status};
 use px_ui::route::{DoctorTab, SessionJump, WorkFilter, WorkTab};
 use px_ui::theme::size;
-use px_ui::widgets;
-use px_ui::{App, Route, Screen, Theme, float};
+use px_ui::{App, Route, Screen, Theme, float, tabs, widgets};
 use rune::{Color, Cx, El, Tx, row, text};
 use serde::Deserialize;
 
@@ -24,23 +23,10 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
         Route::Doctor(tab) => tab,
         _ => DoctorTab::Fixes,
     };
-    let tabs = widgets::segmented(
-        t,
-        "doctor tabs",
-        &["Fixes", "Patterns", "Opportunities"],
-        tab as usize,
-        |app, i, _| {
-            app.go(Route::Doctor(
-                [
-                    DoctorTab::Fixes,
-                    DoctorTab::Insights,
-                    DoctorTab::Opportunities,
-                ][i],
-            ));
-        },
-    );
     let mut layer = Vec::new();
-    let mut page = vec![row().w_full().child(tabs)];
+    let mut page: Vec<El> = tabs::in_page(t, app, cx.window_width())
+        .into_iter()
+        .collect();
     match tab {
         DoctorTab::Fixes => fixes::view(t, app, &mut page, &mut layer),
         DoctorTab::Insights => patterns::view(t, app, &mut page, &mut layer),

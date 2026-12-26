@@ -27,7 +27,7 @@ const FORMS: [(&str, &str); 5] = [
     ("Import a file", "JSON or JSONL"),
 ];
 
-pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
+pub fn view(app: &App, state: &Compare, t: &Theme, tabs: Option<El>) -> Screen {
     let s = &state.sets;
     let mut layer = Vec::new();
     let (about, button) = match s.creating {
@@ -72,7 +72,7 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
         None => library(app, s, t).key("library"),
     };
     Screen {
-        body: widgets::page(t, "compare sets", [bar, body]),
+        body: widgets::page(t, "compare sets", tabs.into_iter().chain([bar, body])),
         layer,
     }
 }

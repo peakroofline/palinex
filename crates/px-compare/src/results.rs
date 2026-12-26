@@ -20,8 +20,8 @@ const OBJECTIVES: [(&str, &str); 4] = [
     ("open_weight_best", "Open-weight only"),
 ];
 
-pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
-    let tabs = widgets::segmented(
+pub fn view(app: &App, state: &Compare, t: &Theme, tabs: Option<El>) -> Screen {
+    let kinds = widgets::segmented(
         t,
         "results view",
         &["Ranking", "Past runs"],
@@ -35,7 +35,11 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
         ranking(app, state, t)
     };
     Screen {
-        body: widgets::page(t, "compare results", [row().w_full().child(tabs), body]),
+        body: widgets::page(
+            t,
+            "compare results",
+            tabs.into_iter().chain([row().w_full().child(kinds), body]),
+        ),
         layer,
     }
 }

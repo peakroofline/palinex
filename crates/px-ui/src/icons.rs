@@ -2,6 +2,11 @@
 
 use rune::{Color, El, Icon};
 
+/// The letter of the app icon.
+pub static PALINEX: Icon = Icon::svg(
+    "palinex",
+    r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 20V4.5h4.75a4.75 4.75 0 0 1 0 9.5H8"/></svg>"##,
+);
 pub static OVERVIEW: Icon = Icon::svg(
     "overview",
     r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>"##,

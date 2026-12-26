@@ -13,7 +13,7 @@ use crate::parts::{self, message, note};
 use crate::result;
 use crate::state::{self, Compare, Facts, List, RunState, Step, Then, of};
 
-pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
+pub fn view(app: &App, state: &Compare, t: &Theme, tabs: Option<El>) -> Screen {
     let run = &state.run;
     let facts = Facts::of(app, run);
     let mut layer = Vec::new();
@@ -92,7 +92,7 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
     };
     layer.extend(result::drawer(app, run, t));
     Screen {
-        body: widgets::page(t, "compare run", [head, body]),
+        body: widgets::page(t, "compare run", tabs.into_iter().chain([head, body])),
         layer,
     }
 }

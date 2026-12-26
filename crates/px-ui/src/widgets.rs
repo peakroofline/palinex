@@ -1,8 +1,8 @@
 //! Parts that every page uses. Keep pages calm: one heading, plain cards,
 //! room between them.
 
-use rune::{Align, Color, El, Icon, IntoTextStr, Tx, col, el, row, text};
-use rune_kit::Skeleton;
+use rune::{Align, Color, El, Icon, IntoTextStr, Shadow, Tx, col, el, row, text};
+use rune_kit::{ScrollBar, Skeleton};
 
 use crate::api::ApiError;
 use crate::app::App;
@@ -47,6 +47,25 @@ pub fn page(t: &Theme, key: &str, children: impl IntoIterator<Item = El>) -> El 
         })
         .center_y()
         .child(content)
+        .scroll_bar(&t.kit)
+}
+
+/// A card on a dark page catches light at its top. On a light page it has a
+/// small shadow.
+pub fn lift(t: &Theme) -> Shadow {
+    let (blur, color) = if t.dark {
+        (0.0, Color::WHITE.alpha(0.04))
+    } else {
+        (3.0, Color::BLACK.alpha(0.045))
+    };
+    Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur,
+        spread: 0.0,
+        color,
+        inset: t.dark,
+    }
 }
 
 pub fn card(t: &Theme) -> El {
@@ -55,6 +74,7 @@ pub fn card(t: &Theme) -> El {
         .radius(14.0)
         .fill(t.surface)
         .border(1.0, t.border)
+        .box_shadow(lift(t))
         .padding(18.0)
         .gap(12.0)
 }
@@ -127,6 +147,11 @@ pub fn button(
         Look::Quiet => (Color::TRANSPARENT, t.text_2, Color::TRANSPARENT),
         Look::Danger => (t.bad.alpha(0.14), t.bad, Color::TRANSPARENT),
     };
+    let hover = match look {
+        Look::Main => Color::WHITE.alpha(0.12),
+        Look::Danger => t.bad.alpha(0.22),
+        Look::Plain | Look::Quiet => t.text.alpha(0.07),
+    };
     row()
         .key(key)
         .role("button")
@@ -139,7 +164,8 @@ pub fn button(
         .radius(9.0)
         .fill(fill)
         .border(1.0, line)
-        .hover(t.text.alpha(0.07))
+        .hover(hover)
+        .motion(motion::SNAP)
         .press_scale(0.97)
         .on_press(press)
         .child(text(label).font(size::STRONG).color(ink))
@@ -179,6 +205,11 @@ pub fn segmented(
         .fit()
         .on_pick(pick)
         .build(&t.kit)
+}
+
+/// The small title above a group, in capitals.
+pub fn eyebrow(t: &Theme, s: &str) -> El {
+    text(s.to_uppercase()).font(size::EYEBROW).color(t.muted)
 }
 
 /// A small label with a tint, such as a state.

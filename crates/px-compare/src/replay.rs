@@ -36,7 +36,7 @@ const STEPS: [(&str, &str); 3] = [
     ),
 ];
 
-pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
+pub fn view(app: &App, state: &Compare, t: &Theme, tabs: Option<El>) -> Screen {
     let r = &state.replay;
     let mut layer = Vec::new();
     let steps = row()
@@ -149,7 +149,7 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
         layer.extend(drawer(app, state, t, id));
     }
     Screen {
-        body: widgets::page(t, "compare replay", parts_of_page),
+        body: widgets::page(t, "compare replay", tabs.into_iter().chain(parts_of_page)),
         layer,
     }
 }

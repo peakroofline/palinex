@@ -161,6 +161,12 @@ fn panel(
                 .pin(Some(PAD), Some(y_of(index)), Some(PAD), None)
                 .h(ROW)
                 .motion(motion::MORPH)
+                .child(
+                    el().absolute(2.0, (ROW - 14.0) / 2.0 - 1.0)
+                        .size(3.0, 14.0)
+                        .radius(1.5)
+                        .fill(t.accent),
+                )
         });
     let items = ITEMS.iter().enumerate().map(|(index, item)| {
         nav(
@@ -201,11 +207,11 @@ fn panel(
 
 fn brand(t: &Theme, collapsed: bool, narrow: bool) -> Vec<El> {
     let logo = el()
-        .size(20.0, 20.0)
-        .radius(6.0)
-        .fill(t.text)
+        .size(22.0, 22.0)
+        .radius(6.5)
+        .fill(t.accent_solid)
         .center()
-        .child(text("P").font(size::CAPTION).color(t.bg));
+        .child(icons::icon(&icons::PALINEX, 15.0, Color::WHITE));
     let name = row()
         .key("brand")
         .role("button")

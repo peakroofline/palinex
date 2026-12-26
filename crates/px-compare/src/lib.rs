@@ -11,7 +11,7 @@ mod sets;
 mod state;
 
 use px_ui::route::CompareTab;
-use px_ui::{App, Route, Screen, Theme};
+use px_ui::{App, Route, Screen, Theme, tabs};
 use rune::Cx;
 
 pub use state::{Compare, Then, open_env, open_run, open_set, show_run};
@@ -25,11 +25,12 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     } else {
         CompareTab::Run
     };
+    let tabs = tabs::in_page(&t, app, cx.window_width());
     let mut screen = match tab {
-        CompareTab::Run => run::view(app, state, &t),
-        CompareTab::Results => results::view(app, state, &t),
-        CompareTab::Sets => sets::view(app, state, &t),
-        CompareTab::Replay => replay::view(app, state, &t),
+        CompareTab::Run => run::view(app, state, &t, tabs),
+        CompareTab::Results => results::view(app, state, &t, tabs),
+        CompareTab::Sets => sets::view(app, state, &t, tabs),
+        CompareTab::Replay => replay::view(app, state, &t, tabs),
     };
     screen.body = screen.body.on_mount(|app: &mut App, _| state::arrive(app));
     screen.layer.extend(run::exec_question(app, state, &t));

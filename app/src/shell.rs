@@ -4,19 +4,17 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use px_ui::data::Status;
-use px_ui::glass::Level;
-use px_ui::route::{CompareTab, Section};
-use px_ui::{App, Route, Screen, Theme, api, glass, motion, widgets};
+use px_ui::route::Section;
+use px_ui::tabs::{self, NARROW};
+use px_ui::{App, Route, Screen, Theme, api, glass, motion};
 use rune::{Cx, El, Tx, WindowPlacement, el, memo};
 
 use crate::{bench, notices, palette, scan, sidebar, topbar, updates};
 
-/// Up to this width the sidebar is a drawer.
-const NARROW: f32 = 760.0;
 /// Between the glass and the edge of the window.
 pub const EDGE: f32 = 8.0;
-/// Room for the tabs of Compare.
-const TABS: f32 = 42.0;
+/// Content fades over this height at the top of the window.
+const FADE: f32 = 20.0;
 pub const LAYER: &str = "layer";
 
 #[derive(Clone, Debug, Default, PartialEq, Hash)]
@@ -144,6 +142,8 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         sidebar::width(app.prefs.sidebar_collapsed) + EDGE
     };
 
+    let tabs = tabs::in_top_bar(app, cx.window_width());
+
     // Times such as "5 min ago" are true for one minute.
     let minute = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -160,6 +160,7 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         &shell.engine,
         app.api.is_connected(),
         shows_times.then_some(minute),
+        tabs,
         t.dark,
         t.glass,
     );
@@ -178,7 +179,8 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         .fill(t.bg)
         .child(glass::backdrop(&t))
         .child(content)
-        .child(topbar::view(app, shell, &t, left, narrow, minute))
+        .child(fade(&t, left))
+        .child(topbar::view(app, shell, &t, left, narrow, tabs, minute))
         .children(sidebar::view(app, shell, &t, narrow))
         // The dialogs and menus of the pages.
         .child(
@@ -192,16 +194,22 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
     all.children(notices::view(app, shell, &t))
 }
 
+/// Content that scrolls away fades before the edge of the window.
+fn fade(t: &Theme, left: f32) -> El {
+    el().key("edge")
+        .pin(Some(left), Some(0.0), Some(0.0), None)
+        .h(FADE)
+        .inert()
+        .a11y_hidden()
+        .linear_gradient(std::f32::consts::PI, [(0.0, t.bg), (1.0, t.bg.alpha(0.0))])
+        .motion(motion::GLIDE)
+}
+
 fn page(app: &App, shell: &Shell, cx: &mut Cx<App>, t: &Rc<Theme>) -> El {
     let (key, screen): (String, Screen) = match &shell.engine {
         Engine::Failed(error) => ("stopped".into(), notices::stopped(t, error).into()),
         _ => (page_key(&app.route), route(app, cx)),
     };
-    let tabs = match app.route {
-        Route::Compare(tab) if key != "stopped" => Some(compare_tabs(t, tab)),
-        _ => None,
-    };
-    let below = if tabs.is_some() { TABS } else { 0.0 };
     let mut page = el()
         .key(key)
         .absolute(0.0, 0.0)
@@ -210,38 +218,13 @@ fn page(app: &App, shell: &Shell, cx: &mut Cx<App>, t: &Rc<Theme>) -> El {
         .transition(motion::page())
         .child(
             rune::col()
-                .pin(Some(0.0), Some(below), Some(0.0), Some(0.0))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .child(screen.body),
-        )
-        .children(tabs);
+        );
     for layer in screen.layer {
         page = page.portal(LAYER, layer);
     }
     el().w_full().h_full().child(page)
-}
-
-/// Doctor and the projects draw their own tabs. These float below the top bar,
-/// and the page starts lower.
-fn compare_tabs(t: &Theme, tab: CompareTab) -> El {
-    const ALL: [CompareTab; 4] = [
-        CompareTab::Run,
-        CompareTab::Results,
-        CompareTab::Sets,
-        CompareTab::Replay,
-    ];
-    let names = ["Run a test", "Results", "Task sets", "Commit replay"];
-    let choice = widgets::segmented(
-        t,
-        "compare tabs",
-        &names,
-        ALL.iter().position(|a| *a == tab).unwrap_or(0),
-        |app, i, _| app.go(Route::Compare(ALL[i])),
-    );
-    glass::surface(t, Level::Bar, 11.0)
-        .key("compare-tabs")
-        .pin(Some(26.0), Some(60.0), None, None)
-        .padding(2.0)
-        .child(choice)
 }
 
 /// Tabs of one page change inside it. Only another page moves in.
