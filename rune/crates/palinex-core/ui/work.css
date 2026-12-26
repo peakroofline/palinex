@@ -1,0 +1,294 @@
+/* Work: projects on the left, search results or the selected project on the right. */
+
+.sidebar-search-btn {
+  width: 100%;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sidebar-kbd {
+  margin-left: auto;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.app.sidebar-collapsed .sidebar-kbd {
+  display: none;
+}
+
+.content.work-content {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.content.work-content > .view-work {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--border);
+  background: var(--background);
+}
+
+.content.work-content > .view-work-detail-head {
+  grid-column: 2;
+  grid-row: 1;
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+
+.content.work-content > .view-work-detail-head .view-inner {
+  padding: 10px var(--space-6);
+}
+
+.content.work-content > .view-work-search,
+.content.work-content > .view-work-home,
+.content.work-content > .view-project-intel,
+.content.work-content > .view-project-handoff,
+.content.work-content > .view-project-sessions,
+.content.work-content > .view-optimizer {
+  grid-column: 2;
+  grid-row: 2;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.work-projects-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.work-projects-pane .pane-header {
+  padding-bottom: var(--space-2);
+}
+
+.work-search-field {
+  flex: none;
+  max-width: none;
+  margin: 0 var(--space-3) var(--space-2);
+}
+
+.work-filter-grid {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 0 var(--space-3) var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.work-filter-grid .select-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.work-filter-grid > select:nth-child(3) {
+  grid-column: 1 / -1;
+}
+
+.work-date-row {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.work-date-row .inline-field {
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.work-date-row .date-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.work-clear-filters {
+  grid-column: 1 / -1;
+  justify-self: start;
+  font-size: 12px;
+}
+
+.work-projects-pane > .state {
+  padding: var(--space-3) var(--space-4);
+}
+
+.work-project-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 var(--space-2) var(--space-4);
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.work-project-list:hover,
+.work-project-list:focus-within {
+  scrollbar-color: color-mix(in srgb, var(--text) 20%, transparent) transparent;
+}
+
+.work-project-table {
+  table-layout: fixed;
+  font-size: 12.5px;
+}
+
+.work-project-table th:last-child,
+.work-project-table td:last-child {
+  width: 62px;
+}
+
+.work-project-table .cell-main,
+.work-project-table .project-cell {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.work-project-table .project-cell .table-link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-project-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--background);
+  padding-top: 8px;
+}
+
+.work-project-table tbody tr.selected {
+  background: var(--surface-selected);
+}
+
+.work-project-table td {
+  padding-top: 7px;
+  padding-bottom: 7px;
+  vertical-align: top;
+}
+
+.work-project-table .cell-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Search results in the right pane */
+
+.work-search-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+
+.work-result-section {
+  margin-top: var(--space-4);
+}
+
+.work-result-section .subsection-title {
+  margin-bottom: var(--space-2);
+}
+
+.work-project-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.work-project-result {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.work-project-result:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.work-project-result-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.work-project-result-main .cell-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-result-section .search-results {
+  border-top: 1px solid var(--border);
+}
+
+.work-result-section .recall-block {
+  margin-top: var(--space-3);
+}
+
+.work-welcome {
+  max-width: 640px;
+  margin-top: var(--space-5);
+}
+
+@media (max-width: 900px) {
+  .content.work-content {
+    display: block;
+    overflow-y: auto;
+  }
+
+  .content.work-content > .view-work {
+    height: auto;
+    max-height: 46vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .content.work-content > .view-work-detail-head,
+  .content.work-content > .view-work-search,
+  .content.work-content > .view-work-home,
+  .content.work-content > .view-project-intel,
+  .content.work-content > .view-project-handoff,
+  .content.work-content > .view-project-sessions,
+  .content.work-content > .view-optimizer {
+    height: auto;
+    overflow: visible;
+  }
+}

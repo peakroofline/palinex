@@ -1,0 +1,18 @@
+[package]
+name = "px-trends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+px-ui.workspace = true
+palinex-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+rune = { workspace = true, features = ["headless", "devtools"] }

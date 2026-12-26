@@ -1,0 +1,41 @@
+{
+  "description": "Synthetic repeated-read fixture covering reads after a known edit, reads confirmed unchanged by identical content, reads with unknown revision state (empty result content), changing content without observed edits, and a persistent instruction file.",
+  "sessions": [
+    {
+      "id": "s1",
+      "started_at": "2026-01-01T10:00:00Z",
+      "events": [
+        { "seq": 1, "timestamp": "2026-01-01T10:00:10Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/changed.rs\"}", "tool_name": "Read" },
+        { "seq": 2, "timestamp": "2026-01-01T10:00:11Z", "role": "tool", "event_type": "tool_result", "content": "version one", "tool_name": "Read" },
+        { "seq": 3, "timestamp": "2026-01-01T10:00:20Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/changed.rs\",\"old_string\":\"one\",\"new_string\":\"two\"}", "tool_name": "Edit" },
+        { "seq": 4, "timestamp": "2026-01-01T10:00:21Z", "role": "tool", "event_type": "tool_result", "content": "updated", "tool_name": "Edit" },
+        { "seq": 5, "timestamp": "2026-01-01T10:00:30Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/changed.rs\"}", "tool_name": "Read" },
+        { "seq": 6, "timestamp": "2026-01-01T10:00:31Z", "role": "tool", "event_type": "tool_result", "content": "version two", "tool_name": "Read" },
+        { "seq": 7, "timestamp": "2026-01-01T10:00:40Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/stable.rs\"}", "tool_name": "Read" },
+        { "seq": 8, "timestamp": "2026-01-01T10:00:41Z", "role": "tool", "event_type": "tool_result", "content": "same content", "tool_name": "Read" },
+        { "seq": 9, "timestamp": "2026-01-01T10:00:50Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/unknown.rs\"}", "tool_name": "Read" },
+        { "seq": 10, "timestamp": "2026-01-01T10:00:51Z", "role": "tool", "event_type": "tool_result", "content": "", "tool_name": "Read" },
+        { "seq": 11, "timestamp": "2026-01-01T10:01:00Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/drift.rs\"}", "tool_name": "Read" },
+        { "seq": 12, "timestamp": "2026-01-01T10:01:01Z", "role": "tool", "event_type": "tool_result", "content": "drift A", "tool_name": "Read" },
+        { "seq": 13, "timestamp": "2026-01-01T10:01:10Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"AGENTS.md\"}", "tool_name": "Read" },
+        { "seq": 14, "timestamp": "2026-01-01T10:01:11Z", "role": "tool", "event_type": "tool_result", "content": "rules v1", "tool_name": "Read" }
+      ]
+    },
+    {
+      "id": "s2",
+      "started_at": "2026-01-02T10:00:00Z",
+      "events": [
+        { "seq": 1, "timestamp": "2026-01-02T10:00:10Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/changed.rs\"}", "tool_name": "Read" },
+        { "seq": 2, "timestamp": "2026-01-02T10:00:11Z", "role": "tool", "event_type": "tool_result", "content": "version two", "tool_name": "Read" },
+        { "seq": 3, "timestamp": "2026-01-02T10:00:20Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/stable.rs\"}", "tool_name": "Read" },
+        { "seq": 4, "timestamp": "2026-01-02T10:00:21Z", "role": "tool", "event_type": "tool_result", "content": "same content", "tool_name": "Read" },
+        { "seq": 5, "timestamp": "2026-01-02T10:00:30Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/unknown.rs\"}", "tool_name": "Read" },
+        { "seq": 6, "timestamp": "2026-01-02T10:00:31Z", "role": "tool", "event_type": "tool_result", "content": "", "tool_name": "Read" },
+        { "seq": 7, "timestamp": "2026-01-02T10:00:40Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"src/drift.rs\"}", "tool_name": "Read" },
+        { "seq": 8, "timestamp": "2026-01-02T10:00:41Z", "role": "tool", "event_type": "tool_result", "content": "drift B", "tool_name": "Read" },
+        { "seq": 9, "timestamp": "2026-01-02T10:00:50Z", "role": "assistant", "event_type": "tool_use", "content": "{\"file_path\":\"AGENTS.md\"}", "tool_name": "Read" },
+        { "seq": 10, "timestamp": "2026-01-02T10:00:51Z", "role": "tool", "event_type": "tool_result", "content": "rules v1", "tool_name": "Read" }
+      ]
+    }
+  ]
+}

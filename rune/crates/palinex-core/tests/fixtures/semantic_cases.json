@@ -1,0 +1,68 @@
+{
+  "fixture_version": "1",
+  "description": "Synthetic semantic intelligence evaluation cases. Fabricated content only; loaded by src/semantic/fixtures.rs.",
+  "cases": [
+    {
+      "id": "multiple_objectives_one_session",
+      "session_id": "sess_multi",
+      "expected": ["two task segments", "distinct task keys", "non-overlapping event ranges"]
+    },
+    {
+      "id": "interrupted_session",
+      "session_id": "sess_interrupted",
+      "expected": ["interruption intervention", "continuation_request intervention", "one task"]
+    },
+    {
+      "id": "correction_followed_by_resolution",
+      "session_id": "sess_correction",
+      "expected": ["correction intervention", "claimed_resolved not verified"]
+    },
+    {
+      "id": "changed_requirement",
+      "session_id": "sess_requirement",
+      "expected": ["single task", "requirement_change intervention", "later requirement retained"]
+    },
+    {
+      "id": "system_continuation_summary",
+      "session_id": "sess_continuation",
+      "expected": ["zero candidate human turns", "ineligible for semantic analysis"]
+    },
+    {
+      "id": "duplicate_user_records",
+      "session_id": "sess_duplicate",
+      "expected": ["duplicate excluded", "one candidate human turn"]
+    },
+    {
+      "id": "completion_claim_without_tests",
+      "session_id": "sess_claim",
+      "expected": ["claimed_resolved", "zero test runs", "no_test_evidence missing evidence"]
+    },
+    {
+      "id": "failed_test_then_passing_test",
+      "session_id": "sess_failed_pass",
+      "expected": ["two test runs", "one failing run", "same-command pass after failure"]
+    },
+    {
+      "id": "missing_repository_information",
+      "session_id": "sess_norepo",
+      "expected": ["null project_id", "missing_project_link"]
+    },
+    {
+      "id": "sensitive_content",
+      "session_id": "sess_sensitive",
+      "expected": ["redacted api key/email/path/private url", "blocked from automatic submission by default"]
+    },
+    {
+      "id": "invalid_model_output",
+      "expected": ["schema validation rejects invalid JSON", "unknown fields rejected"]
+    },
+    {
+      "id": "hallucinated_evidence_reference",
+      "expected": ["event id not in input evidence rejected", "task marked failed and retryable"]
+    },
+    {
+      "id": "verified_claim_forbidden",
+      "expected": ["resolution.status=verified rejected"]
+    }
+  ]
+}
