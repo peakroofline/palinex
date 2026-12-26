@@ -106,6 +106,7 @@ fn add(c: El, more: Option<El>) -> El {
 pub fn view(app: &App, t: &Theme, w: &Work, id: i64, intel: &Query<Intelligence>) -> El {
     let Some(i) = intel.data.as_deref() else {
         return page(
+            t,
             "overview",
             match &intel.error {
                 Some(e) => vec![widgets::failed(t, e, path(id)).key("failed")],
@@ -274,6 +275,7 @@ pub fn view(app: &App, t: &Theme, w: &Work, id: i64, intel: &Query<Intelligence>
             .child(b.grow(1.0).w(0.0).min_w(320.0))
     };
     page(
+        t,
         "overview",
         [
             stopped.key("stopped"),

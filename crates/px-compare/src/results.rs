@@ -35,7 +35,7 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
         ranking(app, state, t)
     };
     Screen {
-        body: widgets::page("compare results", [row().w_full().child(tabs), body]),
+        body: widgets::page(t, "compare results", [row().w_full().child(tabs), body]),
         layer,
     }
 }

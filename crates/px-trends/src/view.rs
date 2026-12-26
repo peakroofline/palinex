@@ -252,7 +252,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
             Some(failed) => parts.push(failed),
             None => parts.extend(loading(&t)),
         }
-        return widgets::page("trends", parts).into();
+        return widgets::page(&t, "trends", parts).into();
     };
 
     let vs = app
@@ -335,7 +335,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
         .into_iter()
         .collect();
     Screen {
-        body: widgets::page("trends", parts),
+        body: widgets::page(&t, "trends", parts),
         layer,
     }
 }

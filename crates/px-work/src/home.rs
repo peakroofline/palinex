@@ -32,7 +32,7 @@ pub fn view(app: &App, t: &Theme, w: &Work) -> El {
     }
     parts.push(col().w_full().gap(8.0).child(widgets::heading(t, "One place for projects and sessions"))
         .child(widgets::body(t, "Pick a project on the left to see its overview, handoff and context files. Type in the search to find projects, sessions, messages and known fixes across everything.").max_w(620.0)));
-    widgets::page("work home", parts).w(0.0).h_full()
+    widgets::page(t, "work home", parts).w(0.0).h_full()
 }
 
 fn go_on(app: &App, t: &Theme, w: &Work, p: &Project) -> El {

@@ -565,6 +565,7 @@ pub fn view(
         layer.extend(ask(t, d, project, c.busy == Some(Busy::Write)));
     }
     page(
+        t,
         "context",
         head.into_iter()
             .chain([col().key(TABS[c.tab]).w_full().gap(16.0).children(parts)]),

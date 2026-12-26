@@ -7,8 +7,8 @@ use std::sync::Arc;
 use px_ui::theme::{digits, size};
 use px_ui::{App, Route, Theme, fmt, glass, icons, widgets};
 use rune::{
-    Color, El, GrowthSpec, Icon, KeyEvent, LineFill, ScrollSpec, Span, TextHighlight, TextStyle,
-    Tx, col, el, memo, row, text,
+    Align, Color, El, GrowthSpec, Icon, KeyEvent, LineFill, ScrollSpec, Span, TextHighlight,
+    TextStyle, Tx, col, el, memo, row, text,
 };
 use rune_kit::{Markdown, MarkdownStyle, ScrollBar, TextInput};
 
@@ -72,6 +72,7 @@ pub fn view(app: &App, t: &Rc<Theme>, s: &Transcript) -> El {
         .key("transcript")
         .w_full()
         .h_full()
+        .fill(if t.glass { Color::TRANSPARENT } else { t.bg })
         .scroll(ScrollSpec {
             stick_bottom: s.follow,
         })
@@ -161,7 +162,10 @@ fn bar(_app: &App, t: &Theme, s: &Transcript) -> El {
                     text(s.range.get().to_string())
                         .font(digits(size::SMALL))
                         .color(t.text_2)
-                        .live_text_reflow(&s.range),
+                        // A fixed width: the page scrolls without a new layout.
+                        .w(118.0)
+                        .align(Align::Start)
+                        .live_text(&s.range),
                 ),
         )
         .child(small(

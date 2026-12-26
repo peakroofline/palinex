@@ -66,6 +66,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     };
     let small = data(&t, 5, 1, demo.other);
     widgets::page(
+        &t,
         "charts",
         [
             widgets::card(&t).child(usage(&t, "main", &d, style, 340.0)),

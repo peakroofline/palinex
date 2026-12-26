@@ -17,6 +17,8 @@ struct Look {
     tone: vec4<f32>,       // darkest, brightest, colour kept, limit of the luminance
     light: vec4<f32>,      // rim to the light, rim away from it, dark outline, glow inside
     mode: vec4<f32>,       // dark theme 1, frost, frost at the rim, opacity of the whole pane
+    taps: array<vec4<f32>, 4>, // the blur: offset in cells and weight, twice
+    blur: vec4<f32>,       // weight of the middle, number of taps to each side, 1 to draw all of the lens, _
 }
 
 @group(0) @binding(0) var<uniform> g: Look;
@@ -50,26 +52,27 @@ fn fs_shrink(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return sum / f32(n * n);
 }
 
-fn blur(at: vec2<i32>, dir: vec2<i32>) -> vec4<f32> {
-    let last = vec2<i32>(g.cells.xy) - 1;
-    let sigma = max(g.cells.z, 0.01);
-    let reach = i32(ceil(sigma * 3.0));
-    var sum = textureLoad(soft, at, 0);
-    var all = 1.0;
-    for (var i = 1; i <= reach; i++) {
-        let w = exp(-0.5 * f32(i * i) / (sigma * sigma));
-        sum += w * textureLoad(soft, clamp(at + dir * i, vec2<i32>(0), last), 0);
-        sum += w * textureLoad(soft, clamp(at - dir * i, vec2<i32>(0), last), 0);
-        all += 2.0 * w;
+// Each tap lies between two cells, so the sampler reads both at once.
+fn blur(at: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
+    let first = 0.5 * g.texel.zw;
+    let last = (g.cells.xy - 0.5) * g.texel.zw;
+    let uv = at * g.texel.zw;
+    let step = dir * g.texel.zw;
+    var sum = g.blur.x * textureSampleLevel(soft, smp, uv, 0.0);
+    for (var i = 0; i < i32(g.blur.y); i++) {
+        let two = g.taps[i / 2];
+        let tap = select(two.zw, two.xy, i % 2 == 0);
+        sum += tap.y * textureSampleLevel(soft, smp, clamp(uv + step * tap.x, first, last), 0.0);
+        sum += tap.y * textureSampleLevel(soft, smp, clamp(uv - step * tap.x, first, last), 0.0);
     }
-    return sum / all;
+    return sum;
 }
 
 @fragment
-fn fs_across(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> { return blur(vec2<i32>(pos.xy), vec2<i32>(1, 0)); }
+fn fs_across(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> { return blur(pos.xy, vec2<f32>(1.0, 0.0)); }
 
 @fragment
-fn fs_down(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> { return blur(vec2<i32>(pos.xy), vec2<i32>(0, 1)); }
+fn fs_down(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> { return blur(pos.xy, vec2<f32>(0.0, 1.0)); }
 
 // The blurred copy at window position `p`: a cubic B-spline from four samples, so cells never show.
 fn frosted(p: vec2<f32>) -> vec4<f32> {
@@ -141,19 +144,29 @@ fn fs_lens(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let cover = clamp(0.5 - shape(p, g.rect, g.radii), 0.0, 1.0);
     if (cover <= 0.0) { return vec4<f32>(0.0); }
 
-    let e = 0.75;
+    let dark = g.mode.x > 0.5;
+    let centre = g.rect.xy + g.rect.zw * 0.5;
+    let at = centre + (p - centre) / mix(1.0, g.optics.w, there);
     let d = shape(p, g.lens, g.lens_radii);
+    let depth = max(-d, 0.0);
+    let t = clamp(depth / g.optics.x, 0.0, 1.0);
+
+    // Most of a pane is flat and all frost: nothing bends there, and no light reaches it.
+    if (t >= 0.999 && depth > 8.0 * k && g.mode.y * early >= 0.999 && g.blur.z < 0.5) {
+        let f = frosted(at);
+        let flat = f.rgb + (1.0 - f.a) * select(vec3<f32>(1.0), vec3<f32>(0.04), dark);
+        let calm = body(flat, g.tone.w) + grain(p) / 255.0;
+        return vec4<f32>(clamp(calm, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * (cover * g.mode.w);
+    }
+
+    let e = 0.75;
     let slope = vec2<f32>(
         shape(p + vec2<f32>(e, 0.0), g.lens, g.lens_radii) - shape(p - vec2<f32>(e, 0.0), g.lens, g.lens_radii),
         shape(p + vec2<f32>(0.0, e), g.lens, g.lens_radii) - shape(p - vec2<f32>(0.0, e), g.lens, g.lens_radii));
     let out = slope / max(length(slope), 1e-4);
-    let depth = max(-d, 0.0);
-    let t = clamp(depth / g.optics.x, 0.0, 1.0);
 
     // Where the light that leaves here came in.
     let bend = -out * bend_at(t) * g.optics.y * there;
-    let centre = g.rect.xy + g.rect.zw * 0.5;
-    let at = centre + (p - centre) / mix(1.0, g.optics.w, there);
 
     // Six wavelengths along the bend: red bends least, blue most.
     var clear = vec4<f32>(0.0);
@@ -174,7 +187,6 @@ fn fs_lens(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         a = mix(a, f.a, ice);
     }
     // In a layer that has nothing behind the pane, the pane is its own plain colour.
-    let dark = g.mode.x > 0.5;
     c += (1.0 - a) * select(vec3<f32>(1.0), vec3<f32>(0.04), dark);
 
     // The body is calm; the edge, where no text stands, shows more of what it bends.

@@ -93,18 +93,18 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
         page.push(guide(t, st).key("guide"));
     }
     if first.is_some() {
-        return widgets::page("home", page).into();
+        return widgets::page(t, "home", page).into();
     }
 
     if let (None, Some(error)) = (&overview.data, &overview.error) {
         page.push(widgets::failed(t, error, path).key("failed"));
-        return widgets::page("home", page).into();
+        return widgets::page(t, "home", page).into();
     }
     let Some(o) = overview.data else {
         page.extend(
             [120.0, 420.0, 96.0].map(|h| widgets::card_loading(t, h).key(format!("loading {h}"))),
         );
-        return widgets::page("home", page).into();
+        return widgets::page(t, "home", page).into();
     };
 
     if app.prefs.other.get(CARDS_HIDDEN).is_none_or(|v| v != true) {
@@ -190,7 +190,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
         ));
     }
     Screen {
-        body: widgets::page("home", page),
+        body: widgets::page(t, "home", page),
         layer,
     }
 }

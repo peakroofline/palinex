@@ -152,7 +152,7 @@ pub fn view(app: &App, t: &Theme, filter: &WorkFilter) -> El {
             }
         }
     }
-    widgets::page("results", parts).w(0.0)
+    widgets::page(t, "results", parts).w(0.0)
 }
 
 /// One result that opens something.

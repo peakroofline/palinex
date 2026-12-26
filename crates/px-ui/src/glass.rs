@@ -79,6 +79,20 @@ impl Optics {
     }
 }
 
+/// The second number of `effect_data`: the pane stands at the left of the page.
+const DOCKED: f32 = 1.0;
+
+/// A `Bar` at the left edge of the window with the page beside it. It shows
+/// nothing of the page, so a page that scrolls costs it nothing.
+pub fn docked(t: &Theme, radius: f32) -> El {
+    let pane = surface(t, Level::Bar, radius);
+    if t.glass {
+        pane.effect_data([pack(Level::Bar, t.dark), DOCKED, 0.0, 0.0])
+    } else {
+        pane
+    }
+}
+
 fn pack(level: Level, dark: bool) -> f32 {
     (level as u32 | u32::from(dark) << 2) as f32
 }
@@ -154,6 +168,14 @@ pub fn surface(t: &Theme, level: Level, radius: f32) -> El {
 
 /// Soft colour behind the glass, so there is light to bend. Fills the window.
 pub fn backdrop(t: &Theme) -> El {
+    if !t.glass {
+        return rune::el()
+            .key("backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(t.bg);
+    }
     let field = |center, radius: [f32; 2], color: Color, alpha: f32| {
         // Eased stops: a straight ramp shows its end as an edge.
         let stops = [0.0, 0.25, 0.5, 0.75, 1.0]

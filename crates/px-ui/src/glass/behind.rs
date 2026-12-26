@@ -18,6 +18,8 @@ pub(super) struct Slot {
     /// Sides that continue in the window's edge or in a neighbour: left, top, right, bottom.
     pub open: [bool; 4],
     pub key: u64,
+    /// `key` without everything that scrolls.
+    pub fixed: u64,
 }
 
 /// A scrolled part of the window: where it is and what it is cut to.
@@ -70,6 +72,17 @@ struct Layer {
     hash: u64,
     seen: u64,
     whole: Option<u64>,
+    fixed: Option<u64>,
+}
+
+impl Slot {
+    /// Adds a part of the picture. `fixed` is `None` for a part that scrolls.
+    fn mix(&mut self, word: u64, fixed: Option<u64>) {
+        self.key = mix(self.key, word);
+        if let Some(fixed) = fixed {
+            self.fixed = mix(self.fixed, fixed);
+        }
+    }
 }
 
 /// Finds the panes and gives each its key. `base` holds what every pane
@@ -92,12 +105,16 @@ pub(super) fn find(
         let [x, y, rw, rh] = i.rect;
         let bleed = i.params[2].max(0.0);
         let clip = i.clip;
-        let region = [
+        let mut region = [
             (x - bleed).max(clip[0] - bleed).max(0.0).floor(),
             (y - bleed).max(clip[1] - bleed).max(0.0).floor(),
             (x + rw + bleed).min(clip[2] + bleed).min(w).ceil(),
             (y + rh + bleed).min(clip[3] + bleed).min(h).ceil(),
         ];
+        // Beside a docked pane lies the page. It scrolls, and the pane does not read it.
+        if i.uv[1] == super::DOCKED {
+            region[2] = region[2].min((x + rw).floor()).max(region[0] + 1.0);
+        }
         slots.push(Slot {
             index,
             rect: i.rect,
@@ -108,6 +125,7 @@ pub(super) fn find(
             region,
             open: [false; 4],
             key: base,
+            fixed: 0,
         });
     }
     // Bars continue in the window's edge, and two bars that touch are one piece.
@@ -161,6 +179,7 @@ pub(super) fn find(
         ]
         .iter()
         .fold(mix(s.key, sides), |key, part| floats(key, part));
+        s.fixed = s.key;
     }
 
     let Some(last) = slots.last().map(|s| s.index) else {
@@ -170,7 +189,8 @@ pub(super) fn find(
     let mut next = 0;
     for (index, i) in instances[..=last].iter().enumerate() {
         if slots.get(next).is_some_and(|s| s.index == index) {
-            slots[next].key = mix(slots[next].key, layers.len() as u64);
+            let depth = layers.len() as u64;
+            slots[next].mix(depth, Some(depth));
             next += 1;
         }
         let kind = i.kind();
@@ -178,7 +198,7 @@ pub(super) fn find(
             if let Some(layer) = layers.pop() {
                 for (at, s) in slots.iter_mut().enumerate() {
                     if layer.seen >> at & 1 == 1 {
-                        s.key = mix(s.key, 7);
+                        s.mix(7, layer.fixed.map(|_| 7));
                     }
                 }
             }
@@ -215,10 +235,12 @@ pub(super) fn find(
         if hit == 0 && kind != Some(Kind::Layer) {
             continue;
         }
-        let hash = if is_glass(i) {
-            next.checked_sub(1).map_or(0, |at| slots[at].key)
+        let (hash, fixed) = if is_glass(i) {
+            let below = next.checked_sub(1).map(|at| &slots[at]);
+            (below.map_or(0, |s| s.key), below.map(|s| s.fixed))
         } else {
-            mix(content(i), node.map_or(0, |n| n.hash))
+            let hash = mix(content(i), node.map_or(0, |n| n.hash));
+            (hash, (i.spatial_id() == 0).then_some(hash))
         };
         if kind == Some(Kind::Layer) {
             let whole = layers
@@ -229,6 +251,7 @@ pub(super) fn find(
                 hash,
                 seen: 0,
                 whole,
+                fixed,
             });
             continue;
         }
@@ -237,13 +260,13 @@ pub(super) fn find(
             layer.seen |= hit;
             for (at, s) in slots.iter_mut().enumerate() {
                 if new >> at & 1 == 1 {
-                    s.key = mix(s.key, layer.hash);
+                    s.mix(layer.hash, layer.fixed);
                 }
             }
         }
         for (at, s) in slots.iter_mut().enumerate() {
             if hit >> at & 1 == 1 {
-                s.key = mix(s.key, hash);
+                s.mix(hash, fixed);
             }
         }
     }

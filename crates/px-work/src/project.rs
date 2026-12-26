@@ -161,11 +161,16 @@ pub fn view(app: &App, t: &Rc<Theme>, w: &Work, id: i64, tab: WorkTab, layer: &m
 }
 
 /// The scrolling part below the head.
-pub fn page(key: &str, parts: impl IntoIterator<Item = El>) -> El {
+pub fn page(t: &Theme, key: &str, parts: impl IntoIterator<Item = El>) -> El {
     col()
         .key(key)
         .w_full()
         .h_full()
+        .fill(if t.glass {
+            rune::Color::TRANSPARENT
+        } else {
+            t.bg
+        })
         .scroll(rune::ScrollSpec::default())
         .child(
             col()

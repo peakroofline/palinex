@@ -3,20 +3,38 @@
 //! texture. A changed pane costs one copy of what is behind it and four small
 //! passes: shrink, blur across, blur down, bend.
 
+use std::time::{Duration, Instant};
+
 use rune::compose::{CacheTrim, DeviceKey, EffectCompositor, PaintFrame};
 use rune::render::{CLIP_WGSL, EffectPhase, EffectSite};
 use rune_gpu as gpu;
 
-use super::Optics;
 use super::behind::{self, Node, Slot};
+use super::{Level, Optics};
 
-const SOFT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
+const SOFT: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
 const PANE: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
-const LOOK_BYTES: u64 = 13 * 16;
-const PLACE_BYTES: u64 = 8 * 16;
+const LOOK_BYTES: usize = 18 * 16;
+const PLACE_BYTES: usize = 8 * 16;
+/// Taps of the blur to each side, as many as `Look::taps` holds.
+pub(super) const TAPS: usize = 8;
+/// While the page only scrolls, bars and floating panes draw again this often.
+/// The eye does not see it in the frost, and it is most of the work.
+const HOLD: Duration = Duration::from_millis(50);
 
-fn bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+/// The numbers of a uniform, without an allocation.
+fn bytes<const N: usize>(values: &[[f32; 4]]) -> [u8; N] {
+    let mut out = [0; N];
+    assert_eq!(values.len() * 16, N);
+    for (to, v) in out
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(values.iter().flatten())
+    {
+        *to = v.to_ne_bytes();
+    }
+    out
 }
 
 fn texture(
@@ -43,10 +61,10 @@ fn texture(
         .create_view(&Default::default())
 }
 
-fn uniform(device: &gpu::Device, size: u64) -> gpu::Buffer {
+fn uniform(device: &gpu::Device, size: usize) -> gpu::Buffer {
     device.create_buffer(&gpu::BufferDescriptor {
         label: Some("glass"),
-        size,
+        size: size as u64,
         usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -66,6 +84,8 @@ struct Engine {
     places: Vec<(gpu::TextureFormat, gpu::RenderPipeline)>,
     soft: [gpu::TextureView; 2],
     soft_size: [u32; 2],
+    /// Counts the pairs of `soft`.
+    soft_number: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,6 +201,7 @@ impl Engine {
                 texture(device, "glass blur", [1, 1], SOFT),
             ],
             soft_size: [1, 1],
+            soft_number: 0,
             look,
             place,
         }
@@ -220,19 +241,30 @@ impl Engine {
         }
         self.soft_size = [0, 1].map(|i| need[i].max(self.soft_size[i]).next_multiple_of(32));
         self.soft = [0, 1].map(|_| texture(device, "glass blur", self.soft_size, SOFT));
+        self.soft_number += 1;
     }
+}
+
+/// The bindings of the lens for one pair of blurred copies and one backdrop.
+struct Reads {
+    soft_number: u64,
+    backdrop: gpu::TextureView,
+    from: [gpu::BindGroup; 2],
 }
 
 /// The finished picture of one pane.
 struct Pane {
     /// What it shows; `None` until it was drawn.
     key: Option<u64>,
+    /// `Slot::fixed` of what it shows.
+    fixed: u64,
     size: [u32; 2],
     view: gpu::TextureView,
     look: gpu::Buffer,
     place: gpu::Buffer,
     bind: gpu::BindGroup,
-    placed: Vec<u8>,
+    reads: Option<Reads>,
+    placed: [u8; PLACE_BYTES],
     used: bool,
 }
 
@@ -258,12 +290,14 @@ impl Pane {
         });
         Pane {
             key: None,
+            fixed: 0,
             size,
             view,
             look: uniform(device, LOOK_BYTES),
             place,
             bind,
-            placed: Vec::new(),
+            reads: None,
+            placed: [0; PLACE_BYTES],
             used: false,
         }
     }
@@ -284,13 +318,38 @@ pub fn take_work() -> Work {
     WORK.take()
 }
 
-#[derive(Default)]
 pub(super) struct Glass {
+    /// How long a pane can stay as it is while the page scrolls.
+    pub hold: Duration,
+    /// Always draw all of the lens, to compare with.
+    pub whole: bool,
+    /// Where every scrolled part was in the last frame.
+    offsets: u64,
+    drawn_at: Option<Instant>,
+    /// A pane shows an older picture, so another frame must follow.
+    late: bool,
     engine: Option<Engine>,
     panes: Vec<Pane>,
     slots: Vec<Slot>,
     nodes: Vec<Node>,
     pane_of: Vec<usize>,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Glass {
+            hold: HOLD,
+            whole: false,
+            offsets: 0,
+            drawn_at: None,
+            late: false,
+            engine: None,
+            panes: Vec::new(),
+            slots: Vec::new(),
+            nodes: Vec::new(),
+            pane_of: Vec::new(),
+        }
+    }
 }
 
 /// Pixels of the pane's texture: its rectangle, cut to the window.
@@ -305,8 +364,9 @@ fn covered(s: &Slot, size: (u32, u32)) -> [f32; 4] {
 }
 
 impl Glass {
-    /// Gives every slot a pane: the one that already shows it, or one to draw into.
-    fn assign(&mut self, device: &gpu::Device, size: (u32, u32)) {
+    /// Gives every slot a pane: the one that already shows it, or one to draw
+    /// into. With `hold`, a pane also stays when only the page scrolled.
+    fn assign(&mut self, device: &gpu::Device, size: (u32, u32), hold: bool) {
         let engine = self.engine.as_ref().expect("the engine was made");
         self.panes.iter_mut().for_each(|p| p.used = false);
         self.pane_of.clear();
@@ -319,6 +379,22 @@ impl Glass {
             {
                 self.panes[found].used = true;
                 self.pane_of[at] = found;
+            }
+        }
+        self.late = false;
+        for (at, s) in self.slots.iter_mut().enumerate() {
+            if !hold
+                || self.pane_of[at] != usize::MAX
+                || super::unpack(s.data[0]).0 == Level::Control
+            {
+                continue;
+            }
+            let same = |p: &Pane| !p.used && p.key.is_some() && p.fixed == s.fixed;
+            if let Some(found) = self.panes.iter().position(same) {
+                self.panes[found].used = true;
+                self.pane_of[at] = found;
+                s.key = self.panes[found].key.expect("the pane was drawn");
+                self.late = true;
             }
         }
         for (at, s) in self.slots.iter().enumerate() {
@@ -384,15 +460,35 @@ fn grid(s: &Slot, optics: &Optics) -> Grid {
     }
 }
 
+/// The weights of a normal blur, for a sampler that reads two cells at once:
+/// the middle, then the offset and the weight of each tap to one side.
+pub(super) fn taps(sigma: f32) -> (f32, [[f32; 2]; TAPS], usize) {
+    let weight = |i: usize| (-0.5 * (i * i) as f32 / (sigma * sigma)).exp();
+    let reach = ((sigma * 3.0).ceil() as usize).min(TAPS * 2);
+    let all = 1.0 + 2.0 * (1..=reach).map(weight).sum::<f32>();
+    let mut out = [[0.0; 2]; TAPS];
+    let count = reach.div_ceil(2);
+    for (n, tap) in out.iter_mut().take(count).enumerate() {
+        let i = 2 * n + 1;
+        let (near, far) = (weight(i), if i < reach { weight(i + 1) } else { 0.0 });
+        // Far from the middle both weights can be too small for a number.
+        let both = (near + far).max(f32::MIN_POSITIVE);
+        *tap = [i as f32 + far / both, (near + far) / all];
+    }
+    (1.0 / all, out, count)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn look(
     s: &Slot,
     g: &Grid,
     optics: &Optics,
     dark: bool,
     still: bool,
+    whole: bool,
     size: (u32, u32),
     soft: [u32; 2],
-) -> Vec<u8> {
+) -> [u8; LOOK_BYTES] {
     let k = s.scale;
     let far = (optics.bevel + 40.0) * k;
     let grow = s.open.map(|open| if open { far } else { 0.0 });
@@ -420,39 +516,43 @@ fn look(
     } else {
         (opacity, 1.0)
     };
-    bytes(
-        &[
-            s.rect,
-            lens,
-            s.radii,
-            round,
-            s.region,
-            [g.origin[0], g.origin[1], g.cell, 1.0 / g.cell],
-            [g.columns as f32, g.rows as f32, g.sigma, 0.0],
-            [
-                1.0 / size.0 as f32,
-                1.0 / size.1 as f32,
-                1.0 / soft[0] as f32,
-                1.0 / soft[1] as f32,
-            ],
-            [c[0], c[1], k, there],
-            [
-                optics.bevel * k,
-                optics.depth * k,
-                optics.dispersion,
-                optics.magnify,
-            ],
-            optics.tone,
-            optics.light,
-            [
-                f32::from(u8::from(dark)),
-                if optics.frost > 0.0 { 1.0 } else { 0.0 },
-                optics.rim_frost,
-                fade,
-            ],
-        ]
-        .concat(),
-    )
+    let (middle, taps, count) = taps(g.sigma);
+    let pair = |i: usize| [taps[i][0], taps[i][1], taps[i + 1][0], taps[i + 1][1]];
+    bytes(&[
+        s.rect,
+        lens,
+        s.radii,
+        round,
+        s.region,
+        [g.origin[0], g.origin[1], g.cell, 1.0 / g.cell],
+        [g.columns as f32, g.rows as f32, g.sigma, 0.0],
+        [
+            1.0 / size.0 as f32,
+            1.0 / size.1 as f32,
+            1.0 / soft[0] as f32,
+            1.0 / soft[1] as f32,
+        ],
+        [c[0], c[1], k, there],
+        [
+            optics.bevel * k,
+            optics.depth * k,
+            optics.dispersion,
+            optics.magnify,
+        ],
+        optics.tone,
+        optics.light,
+        [
+            f32::from(u8::from(dark)),
+            if optics.frost > 0.0 { 1.0 } else { 0.0 },
+            optics.rim_frost,
+            fade,
+        ],
+        pair(0),
+        pair(2),
+        pair(4),
+        pair(6),
+        [middle, count as f32, f32::from(u8::from(whole)), 0.0],
+    ])
 }
 
 /// Shrinks, blurs and bends what is behind one slot into its pane.
@@ -465,6 +565,7 @@ fn draw_pane(
     pane: &mut Pane,
     s: &Slot,
     still: bool,
+    whole: bool,
     size: (u32, u32),
     backdrop: &gpu::TextureView,
 ) {
@@ -478,7 +579,7 @@ fn draw_pane(
     queue.write_buffer(
         &pane.look,
         0,
-        &look(s, &g, &optics, dark, still, size, engine.soft_size),
+        &look(s, &g, &optics, dark, still, whole, size, engine.soft_size),
     );
     let bind = |soft: &gpu::TextureView| {
         device.create_bind_group(&gpu::BindGroupDescriptor {
@@ -531,7 +632,16 @@ fn draw_pane(
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     };
-    let from = [bind(&engine.soft[0]), bind(&engine.soft[1])];
+    let known = pane
+        .reads
+        .take()
+        .filter(|r| r.soft_number == engine.soft_number && r.backdrop == *backdrop);
+    let reads = known.unwrap_or_else(|| Reads {
+        soft_number: engine.soft_number,
+        backdrop: backdrop.clone(),
+        from: [bind(&engine.soft[0]), bind(&engine.soft[1])],
+    });
+    let from = &reads.from;
     if frosted {
         let cells = (g.columns, g.rows);
         pass(
@@ -558,7 +668,9 @@ fn draw_pane(
         &from[0],
         ((c[2] - c[0]).max(1.0) as u32, (c[3] - c[1]).max(1.0) as u32),
     );
+    pane.reads = Some(reads);
     pane.key = Some(s.key);
+    pane.fixed = s.fixed;
     WORK.set({
         let w = WORK.get();
         Work {
@@ -589,29 +701,22 @@ fn put(
         let shade = Optics::of(level, dark).tone[0];
         [shade, shade, shade, s.opacity]
     };
-    let mut place = bytes(
-        &[
-            c,
-            [
-                site.origin[0],
-                site.origin[1],
-                site.size[0] as f32,
-                site.size[1] as f32,
-            ],
-            i.clip,
-        ]
-        .concat(),
-    );
-    place.extend(i.fade.iter().flat_map(|v| v.to_ne_bytes()));
-    place.extend(bytes(
-        &[
-            [c[0], c[1], site.fade_stops[0], site.fade_stops[1]],
-            plain,
-            s.rect,
-            s.radii,
-        ]
-        .concat(),
-    ));
+    let place: [u8; PLACE_BYTES] = bytes(&[
+        c,
+        [
+            site.origin[0],
+            site.origin[1],
+            site.size[0] as f32,
+            site.size[1] as f32,
+        ],
+        i.clip,
+        // Whole numbers, bit for bit.
+        i.fade.map(f32::from_bits),
+        [c[0], c[1], site.fade_stops[0], site.fade_stops[1]],
+        plain,
+        s.rect,
+        s.radii,
+    ]);
     if pane.placed != place {
         queue.write_buffer(&pane.place, 0, &place);
         pane.placed = place;
@@ -651,6 +756,7 @@ impl EffectCompositor for Glass {
         );
         if self.slots.is_empty() {
             self.panes.clear();
+            self.late = false;
             return f.draw_ui();
         }
         if self.engine.as_ref().is_none_or(|e| e.key != f.device_key()) {
@@ -662,7 +768,18 @@ impl EffectCompositor for Glass {
             ));
             f.note_pipeline_compiled();
         }
-        self.assign(f.device, f.size);
+        let offsets = self
+            .nodes
+            .iter()
+            .fold(1, |h, n| behind::floats(h, &n.offset));
+        let scrolls = std::mem::replace(&mut self.offsets, offsets) != offsets;
+        let fresh = self.drawn_at.is_some_and(|at| at.elapsed() < self.hold);
+        self.assign(f.device, f.size, scrolls && fresh);
+        // Bindings must not keep a blurred copy that nothing draws into.
+        let number = self.engine.as_ref().map(|e| e.soft_number);
+        for pane in &mut self.panes {
+            pane.reads.take_if(|r| Some(r.soft_number) != number);
+        }
         WORK.set({
             let w = WORK.get();
             Work {
@@ -679,9 +796,13 @@ impl EffectCompositor for Glass {
             changed |= stale;
         }
         f.prepare_ui();
+        if changed && !self.late {
+            self.drawn_at = Some(Instant::now());
+        }
         if !changed {
             f.effects_unchanged();
         }
+        let whole = self.whole;
         let Glass {
             engine: Some(engine),
             panes,
@@ -705,7 +826,7 @@ impl EffectCompositor for Glass {
                         && let Some(backdrop) = site.backdrop
                     {
                         draw_pane(
-                            device, queue, encoder, engine, pane, s, still, size, backdrop,
+                            device, queue, encoder, engine, pane, s, still, whole, size, backdrop,
                         );
                     }
                 }
@@ -744,7 +865,7 @@ impl EffectCompositor for Glass {
     }
 
     fn animating(&self) -> bool {
-        false
+        self.late
     }
     fn draws_own(&self) -> bool {
         false

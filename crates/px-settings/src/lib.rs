@@ -72,7 +72,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     page.push(quality::view(t, app, s).key("quality card"));
     page.push(updates::view(t, app, status.data.as_deref()).key("updates card"));
     Screen {
-        body: widgets::page("settings", page),
+        body: widgets::page(t, "settings", page),
         layer,
     }
 }

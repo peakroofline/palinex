@@ -48,6 +48,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     // A key per tab: each one arrives and scrolls on its own.
     Screen {
         body: widgets::page(
+            t,
             ["doctor fixes", "doctor patterns", "doctor opportunities"][tab as usize],
             page,
         ),

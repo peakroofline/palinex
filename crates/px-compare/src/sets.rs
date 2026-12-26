@@ -72,7 +72,7 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
         None => library(app, s, t).key("library"),
     };
     Screen {
-        body: widgets::page("compare sets", [bar, body]),
+        body: widgets::page(t, "compare sets", [bar, body]),
         layer,
     }
 }

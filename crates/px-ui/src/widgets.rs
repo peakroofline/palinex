@@ -26,7 +26,7 @@ impl From<El> for Screen {
 }
 
 /// The scrolling page below the top bar. Content is at most 1180 wide.
-pub fn page(key: &str, children: impl IntoIterator<Item = El>) -> El {
+pub fn page(t: &Theme, key: &str, children: impl IntoIterator<Item = El>) -> El {
     let content = col()
         .w_full()
         .max_w(1180.0)
@@ -40,6 +40,8 @@ pub fn page(key: &str, children: impl IntoIterator<Item = El>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        // A solid ground lets a scroll copy pixels. Glass needs the backdrop.
+        .fill(if t.glass { Color::TRANSPARENT } else { t.bg })
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })

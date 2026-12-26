@@ -290,7 +290,7 @@ pub fn view(app: &App, t: &Theme, w: &Work, id: i64) -> El {
         None => {}
     }
     parts.push(memory(app, t, id).key("memory"));
-    page("handoff", parts)
+    page(t, "handoff", parts)
 }
 
 fn freshness(t: &Theme, state: &str) -> Color {

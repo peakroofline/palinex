@@ -92,7 +92,7 @@ pub fn view(app: &App, state: &Compare, t: &Theme) -> Screen {
     };
     layer.extend(result::drawer(app, run, t));
     Screen {
-        body: widgets::page("compare run", [head, body]),
+        body: widgets::page(t, "compare run", [head, body]),
         layer,
     }
 }

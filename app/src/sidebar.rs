@@ -154,7 +154,9 @@ fn panel(
         .iter()
         .position(|i| i.section == Some(section))
         .map(|index| {
-            glass::surface(t, Level::Control, 9.0)
+            el().radius(9.0)
+                .fill(t.text.alpha(if t.dark { 0.09 } else { 0.07 }))
+                .border(1.0, t.border)
                 .key("marker")
                 .pin(Some(PAD), Some(y_of(index)), Some(PAD), None)
                 .h(ROW)
@@ -179,8 +181,12 @@ fn panel(
         )
         .h(1.0)
         .fill(t.border);
-    glass::surface(t, Level::Bar, 16.0)
-        .key("sidebar")
+    let pane = if narrow {
+        glass::surface(t, Level::Bar, 16.0)
+    } else {
+        glass::docked(t, 16.0)
+    };
+    pane.key("sidebar")
         .role("navigation")
         .label("Primary")
         .w_full()
