@@ -1,5 +1,0 @@
-target*/
-*.db
-*.db-*
-*.setup
-dist/

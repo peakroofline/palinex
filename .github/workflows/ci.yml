@@ -24,15 +24,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy, rustfmt
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -46,16 +43,14 @@ jobs:
           key: ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ci-${{ runner.os }}-
 
+      - name: Libraries of the window
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
       - name: Formatting
         if: runner.os == 'Linux'
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Lints
         if: runner.os == 'Linux'
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Unit and end-to-end tests
-        run: cargo test --locked
-      - name: Dashboard logic
-        run: node --test tests/ui/app.test.mjs
-      - name: Dashboard in a browser
-        if: runner.os == 'Linux'
-        run: node --test tests/ui/browser.test.mjs
+        run: cargo test --workspace --locked

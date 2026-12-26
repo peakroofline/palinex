@@ -40,16 +40,16 @@ Key properties:
   work locally; real jobs return a clear configuration error.
 
 Files:
-- `src/redaction.rs` — local privacy filters, stable placeholders, outbound redaction.
-- `src/tasks.rs` — provenance, segmentation, compact evidence, task persistence,
+- `crates/palinex-core/src/redaction.rs` — local privacy filters, stable placeholders, outbound redaction.
+- `crates/palinex-core/src/tasks.rs` — provenance, segmentation, compact evidence, task persistence,
   bounded relationships, deterministic outcome/readiness signals.
-- `src/inference.rs` — extended Fireworks client + provider trait, cancellation,
+- `crates/palinex-core/src/inference.rs` — extended Fireworks client + provider trait, cancellation,
   retries, rate-limit handling, timeouts, structured JSON schema requests, usage.
-- `src/semantic/` — `schema`, `config`, `cache`, `prompt`, `mock`, `pipeline`,
+- `crates/palinex-core/src/semantic/` — `schema`, `config`, `cache`, `prompt`, `mock`, `pipeline`,
   `cross_task`, `api`, `fixtures`, `demo`, `tests`.
 - `migrations/005_semantic_intelligence.sql` — task inventory extensions, task events,
   relationships, semantic jobs/runs/usage/findings.
-- `tests/fixtures/semantic_cases.json` — synthetic evaluation case manifest.
+- `crates/palinex-core/tests/fixtures/semantic_cases.json` — synthetic evaluation case manifest.
 
 ## 2. Schema changes (005_semantic_intelligence.sql)
 
@@ -79,11 +79,10 @@ New tables:
 
 Routes are provided by `crate::semantic::api::routes()`. Integration:
 ```rust
-// src/server.rs build_router
+// crates/palinex-core/src/server.rs build_router
 Router::new()
     // existing routes...
     .merge(crate::semantic::api::routes())
-    .fallback(serve_static)
     .with_state(state)
 ```
 `main.rs` already declares `mod redaction; mod semantic; mod tasks;`.
@@ -188,7 +187,7 @@ delay/cancellation and failure injection. Used by all tests and synthetic demo.
 
 ## 5. Privacy behavior
 
-`src/redaction.rs` performs local filtering for:
+`crates/palinex-core/src/redaction.rs` performs local filtering for:
 - Private key blocks, API keys (`sk-` etc.), access tokens (`ghp_`, `xox*`, AWS, JWT,
   `Bearer`), credential assignments (`password=`, `api_key:`, `token=`), secret
   environment configuration (`API_KEY=...`, `export ...`), emails, personal

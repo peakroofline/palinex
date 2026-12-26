@@ -2,18 +2,23 @@ Palinex includes work adapted from other projects.
 
 T3 Code (https://github.com/pingdotgg/t3code)
 The layout of the usage page, its chart style and its segmented controls are
-adapted from T3 Code. So are the rules that price recorded usage (src/rates.rs)
+adapted from T3 Code. So are the rules that price recorded usage (crates/palinex-core/src/rates.rs)
 and the readers for Antigravity, Codex and OpenCode token usage
-(src/adapters/antigravity_usage.rs, codex_usage.rs, opencode.rs).
+(crates/palinex-core/src/adapters/antigravity_usage.rs, codex_usage.rs,
+opencode.rs).
 
-Model prices (assets/model-rates.json.zst) are a reduced copy of LiteLLM's
+Model prices (crates/palinex-core/assets/model-rates.json.zst) are a reduced copy of LiteLLM's
 public price list (https://github.com/BerriAI/litellm), MIT License,
 Copyright (c) 2023 Berri AI. The license text below applies to both.
 
-Agent and model logos (ui/vendor/logos) come from @lobehub/icons-static-svg
+Agent and model logos (crates/px-ui/assets/logos) come from @lobehub/icons-static-svg
 1.107.0 (https://github.com/lobehub/lobe-icons), MIT License.
-Model open and closed flags (assets/model-weights.json) come from the public
+Model open and closed flags (crates/palinex-core/assets/model-weights.json) come from the public
 models.dev list (https://github.com/sst/models.dev), MIT License.
+
+The app is built with Rune (https://github.com/anomalyco/rune), MIT License,
+Copyright (c) 2026 Anomaly, and updates itself with Velopack
+(https://github.com/velopack/velopack), MIT License.
 
 MIT License
 

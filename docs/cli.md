@@ -1,10 +1,9 @@
 # Command line
 
 ```bash
-palinex                                         # Start the dashboard on 127.0.0.1:8472 (or 8473 to 8480) and read logs as they grow
+palinex                                         # Open the app and read logs as they grow
+palinex --hidden                                # Start the app in the tray without a window
 palinex --no-scan                               # Skip the full scan at the start; new changes are still read
-palinex --port <PORT>                           # Bind a specific loopback port
-palinex --no-open                               # Start the server without opening the browser
 palinex scan                                    # Run an incremental scan and exit; an open Palinex does the scan if there is one
 palinex scan --wsl                              # On Windows: also start the WSL systems that are stopped, and read them
 palinex status [--project-id <id>] [--json]     # Show canonical project intelligence for the current directory

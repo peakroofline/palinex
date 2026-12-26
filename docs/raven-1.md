@@ -3,7 +3,7 @@
 Palinex can send a redacted session trace to OpenRouter for a `raven-1` trajectory evaluation. This is optional. The rest of Palinex works without an OpenRouter key.
 
 1. Create an API key at [openrouter.ai/keys](https://openrouter.ai/keys). It starts with `sk-or-v1-`.
-2. Open the dashboard and go to **Settings**. Scroll to the **OpenRouter** section, or open `#/settings` directly.
+2. Open Palinex and go to **Settings**. Scroll to the **OpenRouter** section.
 3. Paste the key into **OpenRouter API key**.
 4. Keep **OpenRouter base URL** as `https://openrouter.ai/api/v1` unless you use a proxy.
 5. Choose a **Trajectory model**:

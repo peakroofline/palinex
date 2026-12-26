@@ -14,9 +14,9 @@ If the full steps let someone attack users before a fix is available, describe o
 
 ## Scope
 
-Palinex reads local agent logs and serves a dashboard on `127.0.0.1`. These are in scope:
+Palinex reads local agent logs. It opens a port on `127.0.0.1` for its own commands. These are in scope:
 
-- Access to the dashboard or its API from another computer or from a web page.
+- Access to that port from another computer or from a web page.
 - Secrets that are not removed before data goes to Fireworks or OpenRouter.
 - Changes to agent data or project files that the user did not ask for.
 - Code that runs on the host without the user's consent.

@@ -1,0 +1,28 @@
+[package]
+name = "palinex-core"
+description = "The Palinex engine: readers, database, analysis, API and command line."
+version.workspace = true
+license.workspace = true
+publish = false
+edition = "2021"
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5.0"
+notify = "9.0.1"
+rand = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+walkdir = "2.5"
+zstd = "0.14"
