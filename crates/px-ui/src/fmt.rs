@@ -2,6 +2,28 @@
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 
+/// The name of the system in a message, such as "Windows did not save it".
+pub fn system_name() -> &'static str {
+    system_name_of(std::env::consts::OS)
+}
+
+pub fn system_name_of(os: &str) -> &'static str {
+    match os {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => "The system",
+    }
+}
+
+/// What this program is called on `os`, such as "Windows app".
+pub fn app_name_of(os: &str) -> &'static str {
+    match os {
+        "windows" => "Windows app",
+        "macos" => "macOS app",
+        _ => "Desktop app",
+    }
+}
+
 pub fn number(n: impl Into<f64>) -> String {
     let n = n.into();
     let (whole, part) = (n.abs().trunc() as u64, n.abs().fract());

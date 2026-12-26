@@ -150,13 +150,40 @@ fn each_page_shows_an_error_and_tries_again() {
     }
 }
 
+const NO_AGENT: &str = "No coding agent was found.";
+
+#[test]
+fn a_test_says_why_it_cannot_list_the_agents() {
+    let mut palinex = Palinex::open_with(Data::Full, |calls, _| {
+        calls.fail("GET /api/arena/harnesses", "The disk is full.")
+    });
+    palinex.go(Route::Compare(CompareTab::Run));
+    palinex.must_see("The disk is full.");
+    palinex.must_not_see(NO_AGENT);
+
+    // The agents answer again, and there is none.
+    palinex.calls.work_again();
+    palinex.click("button", "Try again");
+    palinex.wait_for("the answer", |p| p.sees(NO_AGENT));
+    palinex.must_not_see("The disk is full.");
+}
+
+#[test]
+fn empty_results_have_no_note_about_a_ranking() {
+    let mut palinex = Palinex::open(Data::Empty);
+    palinex.go(Route::Compare(CompareTab::Results));
+    palinex.must_see("No results for this choice yet");
+    palinex.must_not_see("did not run the same tasks");
+    palinex.must_not_see("Show details");
+}
+
 #[test]
 fn a_test_without_an_agent_or_a_key_explains_what_to_do() {
     for data in [Data::Full, Data::Empty] {
         let mut palinex = Palinex::open(data);
         palinex.go(Route::Compare(CompareTab::Run));
         palinex.must_see("Quick Python tests");
-        palinex.must_see("No coding agent was found.");
+        palinex.must_see(NO_AGENT);
         palinex.must_see("Choose an agent or connect a provider in step 2 first.");
         assert!(palinex.calls.sent("POST").is_empty());
     }

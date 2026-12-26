@@ -5,7 +5,7 @@ use std::rc::Rc;
 use px_ui::glass::{self, Level};
 use px_ui::theme::size;
 use px_ui::widgets::{self, Look};
-use px_ui::{ApiError, App, Theme, icons, motion};
+use px_ui::{ApiError, App, Theme, fmt, icons, motion};
 use rune::{El, Tx, col, el, row, text};
 use serde::Deserialize;
 
@@ -37,7 +37,7 @@ fn answer_sign_in(app: &mut App, on: bool) {
             match answer {
                 Ok(answer) => shell.ask_sign_in = answer.ask_about_sign_in,
                 Err(error) => app.toast(
-                    format!("{} did not save the change: {error}", system()),
+                    format!("{} did not save the change: {error}", fmt::system_name()),
                     true,
                     tx,
                 ),
@@ -45,16 +45,6 @@ fn answer_sign_in(app: &mut App, on: bool) {
             app.api.refresh("/api/app");
         },
     );
-}
-
-pub fn system() -> &'static str {
-    if cfg!(windows) {
-        "Windows"
-    } else if cfg!(target_os = "macos") {
-        "macOS"
-    } else {
-        "The system"
-    }
 }
 
 pub fn view(app: &App, shell: &Shell, t: &Rc<Theme>) -> Vec<El> {

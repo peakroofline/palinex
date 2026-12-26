@@ -168,6 +168,10 @@ struct Desktop {
     start_at_sign_in: bool,
 }
 
+fn not_saved(system: &str, why: &str) -> String {
+    format!("{system} did not save the change: {why}")
+}
+
 /// Only the desktop app can start with the computer.
 pub fn desktop(t: &Theme, app: &App, s: &SettingsState) -> Option<El> {
     let d = app
@@ -175,14 +179,14 @@ pub fn desktop(t: &Theme, app: &App, s: &SettingsState) -> Option<El> {
         .data
         .filter(|d| d.desktop)?;
     let on = !d.start_at_sign_in;
-    Some(widgets::section(t, "Windows app", None)
+    Some(widgets::section(t, fmt::app_name_of(std::env::consts::OS), None)
         .child(note(t, "Palinex stays in the tray when you close the window, and reads new messages while your agents write them."))
         .child(setting(t, "Start at sign-in", "", switch(t, "sign in", "Start at sign-in", d.start_at_sign_in, move |app, _| {
             if std::mem::replace(&mut state(app).sign_in_busy, true) { return; }
             app.api.post::<Value>("/api/app", &json!({ "start_at_sign_in": on }), |app, tx, answer| {
                 state(app).sign_in_busy = false;
                 app.api.refresh("/api/app");
-                if let Err(e) = answer { app.toast(format!("Windows did not save the change: {}", e.message), true, tx); }
+                if let Err(e) = answer { app.toast(not_saved(fmt::system_name(), &e.message), true, tx); }
             });
         }).opacity(if s.sign_in_busy { 0.5 } else { 1.0 }))))
 }
@@ -266,4 +270,25 @@ fn restore(app: &mut App, key: &str, name: &str) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_words_name_the_system_that_runs() {
+        let app = ["windows", "macos", "linux"].map(fmt::app_name_of);
+        assert_eq!(app, ["Windows app", "macOS app", "Desktop app"]);
+        let error = |os| not_saved(fmt::system_name_of(os), "Access is denied.");
+        assert_eq!(
+            error("macos"),
+            "macOS did not save the change: Access is denied."
+        );
+        assert_eq!(
+            error("linux"),
+            "The system did not save the change: Access is denied."
+        );
+        assert!(error("windows").starts_with("Windows did not"));
+    }
 }

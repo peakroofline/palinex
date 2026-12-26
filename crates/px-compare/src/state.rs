@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::{Datelike, Days, NaiveDate, Utc};
 use px_ui::route::{CompareTab, NewTask, ReplayProject};
-use px_ui::{App, Route, fmt};
+use px_ui::{ApiError, App, Route, fmt};
 use rune::{FileDialogOptions, TextEdit, Tx};
 use rune_kit::NumberFieldState;
 use serde_json::{Value, json};
@@ -346,6 +346,8 @@ pub fn show_run(app: &mut App, answer: Value) {
 pub struct Facts {
     pub benches: Option<Rc<Vec<Bench>>>,
     pub harnesses: Rc<Vec<Harness>>,
+    /// Why no agent is in the list, when the question itself failed.
+    pub harnesses_error: Option<ApiError>,
     pub looking: bool,
     pub providers: Option<Rc<Providers>>,
     pub pool: Vec<Choice>,
@@ -359,7 +361,14 @@ impl Facts {
         let quick = app.query::<Vec<Harness>>("/api/arena/harnesses?quick=true");
         let full = (!quick.first_load()).then(|| app.query::<Vec<Harness>>("/api/arena/harnesses"));
         let looking = full.as_ref().is_none_or(|f| f.first_load());
-        let harnesses = full.and_then(|f| f.data).or(quick.data).unwrap_or_default();
+        let (found, full_error) = full.map_or((None, None), |f| (f.data, f.error));
+        // The full list counts more than the quick one, also when it is empty.
+        let error = match (&found, looking) {
+            (None, false) => full_error.or(quick.error),
+            _ => None,
+        };
+        let harnesses = found.or(quick.data).unwrap_or_default();
+        let harnesses_error = error.filter(|_| harnesses.is_empty());
         let semantic = app.query::<Semantic>("/api/semantic/status").data;
         let answer = app.query::<Providers>("/api/arena/providers");
         let providers = answer.data.or_else(|| {
@@ -394,6 +403,7 @@ impl Facts {
         Self {
             benches: app.query("/api/benchmarks").data,
             harnesses,
+            harnesses_error,
             looking,
             providers,
             pool,

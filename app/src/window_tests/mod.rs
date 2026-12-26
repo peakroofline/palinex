@@ -47,7 +47,6 @@ fn hide_the_user() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let home = home();
-        std::fs::create_dir_all(&home).unwrap();
         let set = [
             ("HOME", home.clone()),
             ("USERPROFILE", home.clone()),
@@ -89,25 +88,52 @@ pub enum Data {
     Empty,
 }
 
+/// The folder of one window. One window runs at a time, so everything that the
+/// tests wrote goes with the last owner of the folder.
+#[derive(Clone)]
+pub struct Folder(Arc<Files>);
+
+struct Files(PathBuf);
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0.0
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        // Windows keeps a file until the last thread that uses it closes it.
+        let start = Instant::now();
+        while let Err(error) = std::fs::remove_dir_all(home()) {
+            if !home().exists() {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                assert!(std::thread::panicking(), "the files stay: {error}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// A new folder with its own database.
-fn new_folder(data: Data) -> PathBuf {
+fn new_folder(data: Data) -> Folder {
     static NUMBER: AtomicUsize = AtomicUsize::new(0);
-    static FULL: OnceLock<PathBuf> = OnceLock::new();
+    static FULL: OnceLock<Vec<u8>> = OnceLock::new();
     hide_the_user();
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-    // The earlier windows are closed, so their files can go.
-    for old in 0..number {
-        let _ = std::fs::remove_dir_all(home().join(old.to_string()));
-    }
-    let folder = home().join(number.to_string());
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = Folder(Arc::new(Files(home().join(number.to_string()))));
+    std::fs::create_dir_all(&*folder).unwrap();
     if data == Data::Full {
         let full = FULL.get_or_init(|| {
             let file = home().join("full.db");
             palinex_core::test_workspace::seed(&file).unwrap();
-            file
+            std::fs::read(file).unwrap()
         });
-        std::fs::copy(full, folder.join("palinex.db")).unwrap();
+        std::fs::write(folder.join("palinex.db"), full).unwrap();
     }
     folder
 }
@@ -234,7 +260,9 @@ pub struct Palinex {
     pub calls: Calls,
     pub sign_in: Arc<SignIn>,
     pub desktop: &'static Desktop,
-    pub folder: PathBuf,
+    /// The threads of the real engine, in a test that starts it.
+    pub engine: Option<tokio::runtime::Runtime>,
+    pub folder: Folder,
     one: Option<MutexGuard<'static, ()>>,
 }
 
@@ -259,7 +287,7 @@ impl Palinex {
     }
 
     fn start(
-        folder: PathBuf,
+        folder: Folder,
         one: MutexGuard<'static, ()>,
         before: impl FnOnce(&Calls, &SignIn),
     ) -> Self {
@@ -290,7 +318,7 @@ impl Palinex {
 
     fn with(
         api: Api,
-        folder: PathBuf,
+        folder: Folder,
         one: MutexGuard<'static, ()>,
         calls: Calls,
         sign_in: Arc<SignIn>,
@@ -309,6 +337,7 @@ impl Palinex {
             calls,
             sign_in,
             desktop,
+            engine: None,
             folder,
             one: Some(one),
         }
@@ -437,5 +466,9 @@ impl Drop for Palinex {
     fn drop(&mut self) {
         desktop::FOR_TEST.set(None);
         crate::updates::start_again(None);
+        if let Some(engine) = self.engine.take() {
+            engine.shutdown_timeout(Duration::from_secs(5));
+            self.desktop.forget_engine();
+        }
     }
 }

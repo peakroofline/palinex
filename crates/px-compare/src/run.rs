@@ -217,8 +217,11 @@ fn models(app: &App, t: &Theme, run: &RunState, facts: &Facts) -> Vec<El> {
             .key("found"),
         );
     }
+    if let Some(error) = &facts.harnesses_error {
+        out.push(widgets::failed(t, error, "/api/arena/harnesses").key("no agents"));
+    }
     if !facts.any_provider() {
-        if facts.providers.is_some() && !facts.looking {
+        if facts.harnesses_error.is_none() && facts.providers.is_some() && !facts.looking {
             out.push(connect(t, run));
         }
         return out;

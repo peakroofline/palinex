@@ -111,7 +111,9 @@ fn an_earlier_palinex_without_a_window_stops_the_start() {
     let mut palinex = Palinex::waiting();
     let earlier = palinex_without_a_window();
     let desktop = palinex.desktop;
-    std::thread::spawn(move || desktop::keep_running(desktop));
+    let engine = tokio::runtime::Runtime::new().unwrap();
+    engine.spawn(desktop::keep_engine(desktop));
+    palinex.engine = Some(engine);
     palinex.wait_for("the error", |p| p.sees("Palinex stopped"));
     palinex.must_see("Another Palinex runs without a window, for example `palinex serve` of an earlier version. Stop it, then try again.");
     assert!(!palinex.quits());

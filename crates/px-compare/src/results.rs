@@ -146,7 +146,7 @@ fn board_view(state: &Compare, t: &Theme, board: &Leaderboard) -> Vec<El> {
                 parts::bullet(t, format!("#{} · {title} · {} attempted{why}", s.task_id, fmt::count(s.models_attempted, "model")))
             })));
     }
-    if !board.matched_caveat.is_empty() {
+    if !board.models.is_empty() && !board.matched_caveat.is_empty() {
         out.push(message(t.warn, t, "These models did not run the same tasks with the same settings, so some results are left out of the ranking."));
         out.push(parts::disclosure(
             t,

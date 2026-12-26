@@ -84,6 +84,12 @@ impl Desktop {
         self.state.lock().unwrap().clone()
     }
 
+    /// Close the files of an engine that stopped with its threads.
+    #[cfg(test)]
+    pub fn forget_engine(&self) {
+        *self.state.lock().unwrap() = State::Starting;
+    }
+
     pub fn writer(&self) -> Option<Writer> {
         match self.state() {
             State::Running(writer) => Some(writer),
@@ -195,18 +201,20 @@ pub fn keep_running(desktop: &'static Desktop) {
         Ok(runtime) => runtime,
         Err(e) => return desktop.set_state(State::Failed(e.to_string())),
     };
-    runtime.block_on(async {
-        loop {
-            let error = match tokio::spawn(run_engine(desktop)).await {
-                Ok(Ok(())) => return,
-                Ok(Err(e)) => format!("{e:#}"),
-                Err(_) => "Palinex stopped after an error.".to_string(),
-            };
-            desktop.set_state(State::Failed(error));
-            desktop.restart.notified().await;
-            desktop.set_state(State::Starting);
-        }
-    });
+    runtime.block_on(keep_engine(desktop));
+}
+
+pub async fn keep_engine(desktop: &'static Desktop) {
+    loop {
+        let error = match tokio::spawn(run_engine(desktop)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "Palinex stopped after an error.".to_string(),
+        };
+        desktop.set_state(State::Failed(error));
+        desktop.restart.notified().await;
+        desktop.set_state(State::Starting);
+    }
 }
 
 /// Returns without an error only when another Palinex runs already.

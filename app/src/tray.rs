@@ -140,7 +140,10 @@ pub fn on_event(desktop: &'static Desktop, event: TrayEvent) {
                 if let Err(error) = sign_in::set(!sign_in::is_on()) {
                     desktop.mailbox.send(move |app, tx| {
                         app.toast(
-                            format!("{} did not save the change: {error}", notices::system()),
+                            format!(
+                                "{} did not save the change: {error}",
+                                px_ui::fmt::system_name()
+                            ),
                             true,
                             tx,
                         )
