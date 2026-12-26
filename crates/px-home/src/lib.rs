@@ -12,7 +12,7 @@ use px_ui::chart::{Style, Usage as Chart};
 use px_ui::route::{CompareTab, DoctorTab, WorkTab};
 use px_ui::theme::{digits, size};
 use px_ui::widgets::{self, Look};
-use px_ui::{App, Route, Screen, Theme, doctor, fmt, icons, motion};
+use px_ui::{App, Route, Screen, Theme, count, doctor, fmt, icons, motion};
 use rune::{Cx, El, Tx, col, el, row, text};
 use serde::Deserialize;
 use serde_json::json;
@@ -42,6 +42,7 @@ const CARDS_HIDDEN: &str = "next_cards_hidden";
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     let t = &*Theme::of(app, cx);
+    let still = cx.system_reduced_motion();
     let none = HomeState::default();
     let s = app.slot::<HomeState>().unwrap_or(&none);
     let (range, custom) = (&*app.prefs.range, app.prefs.custom_range.as_ref());
@@ -157,7 +158,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
         &note,
     );
     page.push(kept(t, "home usage card", version, || {
-        usage_card(t, &o, &u, s, lines, note.clone()).key("usage")
+        usage_card(t, &o, &u, s, lines, note.clone(), still).key("usage")
     }));
     page.push(kept(t, "home totals", Rc::as_ptr(&o) as usize, || {
         totals(t, &o)
@@ -584,8 +585,9 @@ fn usage_card(
     s: &HomeState,
     lines: bool,
     note: Option<String>,
+    still: bool,
 ) -> El {
-    let cost = s.metric == Metric::Cost;
+    let (metric, cost) = (s.metric, s.metric == Metric::Cost);
     let summary = col()
         .flex_basis(300.0)
         .grow(1.0)
@@ -595,9 +597,13 @@ fn usage_card(
             col()
                 .gap(2.0)
                 .child(
-                    text(s.metric.write(u.total))
-                        .font(digits(size::FIGURE))
-                        .color(t.text),
+                    count::figure("home usage", metric as u64, u.total, still, move |v| {
+                        metric.write(v)
+                    })
+                    .font(digits(size::FIGURE))
+                    .color(t.text)
+                    .w_full()
+                    .h(36.0),
                 )
                 .child(
                     row()

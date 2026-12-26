@@ -6,7 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Align, Color, El, LineCap, Live, LiveShape, LiveText, TextStyle, col, el, row, text};
+use rune::{
+    Align, Color, El, LineCap, Live, LiveShape, LiveText, Shadow, TextStyle, col, el, row, text,
+};
 
 use super::{Style, cover, label_font, pose, scale};
 use crate::motion;
@@ -17,6 +19,9 @@ pub const LABELS: usize = 14;
 /// More series than this end in one row for the rest.
 const ROWS: usize = 12;
 const ROW: f32 = 18.0;
+/// The space inside the read-out, at the sides and at the top.
+const SIDE: f32 = 12.0;
+const TOP: f32 = 8.0;
 
 type Formatted = Rc<dyn Fn(f32) -> String>;
 
@@ -134,7 +139,7 @@ impl Hover {
             .map(|h| wide(h, size::STRONG))
             .fold(0.0, f32::max);
         let inner = (15.0 + names + 12.0 + values + 42.0).max(heads + 14.0 + values);
-        self.size.set([names, values, (inner + 22.0).ceil()]);
+        self.size.set([names, values, (inner + 2.0 * SIDE).ceil()]);
         *self.data.borrow_mut() = Some(data);
         self.place_labels();
         if self.column.get().is_some() {
@@ -160,12 +165,13 @@ impl Hover {
             }
             _ => return,
         };
-        if self.column.replace(Some(column)) != Some(column) {
+        let before = self.column.replace(Some(column));
+        if before != Some(column) {
             self.fill();
         } else {
             self.place();
         }
-        self.opacity.set(1.0);
+        self.appear(before);
     }
 
     pub fn leave(&self) {
@@ -201,10 +207,19 @@ impl Hover {
             ]);
             (column, words.join(", "))
         };
-        self.column.set(Some(column));
+        let before = self.column.replace(Some(column));
         self.fill();
-        self.opacity.set(1.0);
+        self.appear(before);
         Some(words)
+    }
+
+    /// The read-out glides between columns. The first time it stands in its
+    /// place at once, or it would fly in from where it was last.
+    fn appear(&self, before: Option<usize>) {
+        if before.is_none() {
+            self.at.snap(self.at.get());
+        }
+        self.opacity.set(1.0);
     }
 
     /// Write the values of the column and mark it.
@@ -250,7 +265,7 @@ impl Hover {
             });
         }
         self.tall
-            .set(13.0 + ROW + 2.0 + parts.len().min(rows.len()) as f32 * ROW);
+            .set(2.0 * TOP + ROW + 2.0 + parts.len().min(rows.len()) as f32 * ROW);
 
         let (width, height) = (self.width.get(), d.height);
         let x = pose::middle(d.style, i, d.count, width);
@@ -393,8 +408,8 @@ impl Hover {
             .absolute(0.0, 0.0)
             .w(wide)
             .live_height(&self.tall)
-            .px(11.0)
-            .pt(6.0)
+            .px(SIDE)
+            .pt(TOP)
             .radius(10.0)
             .fill(t.raised.alpha(0.97))
             .border(1.0, t.border_strong)
@@ -403,10 +418,18 @@ impl Hover {
                 24.0,
                 Color::BLACK.alpha(if t.dark { 0.5 } else { 0.14 }),
             )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: Color::WHITE.alpha(if t.dark { 0.06 } else { 0.8 }),
+                inset: true,
+            })
             .clip_y()
             .raise()
             .inert()
-            .live_offset(&self.at)
+            .live_offset(self.at.smooth(motion::SNAP))
             .live_opacity(self.opacity.smooth(motion::SNAP))
             .child(
                 row()

@@ -34,6 +34,7 @@ pub struct List {
     sort: String,
     offset: usize,
     menu: Option<&'static str>,
+    filters_open: bool,
     open: HashSet<String>,
 }
 
@@ -176,28 +177,26 @@ pub fn view(app: &App, t: &Rc<Theme>, picked: &str, layer: &mut Vec<El>) -> El {
     };
     let half = |e: El| col().grow(1.0).w(0.0).child(e);
     let bad = |e: &TextEdit| !e.text.trim().is_empty() && date(&e.text).is_none();
-    let mut head = col()
+    let head = col().w_full().gap(8.0).px(14.0).pb(12.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .child(widgets::heading(t, "Sessions").grow(1.0))
+            .child(
+                text(format!("{count} shown"))
+                    .font(digits(size::SMALL))
+                    .color(t.muted),
+            ),
+    );
+    let search = field(
+        &l.text,
+        "Title, project or model",
+        "Filter sessions by title, project or model",
+        |l| &mut l.text,
+    );
+    let mut fields = col()
         .w_full()
         .gap(8.0)
-        .px(14.0)
-        .pb(12.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(widgets::heading(t, "Sessions").grow(1.0))
-                .child(
-                    text(format!("{count} shown"))
-                        .font(digits(size::SMALL))
-                        .color(t.muted),
-                ),
-        )
-        .child(field(
-            &l.text,
-            "Title, project or model",
-            "Filter sessions by title, project or model",
-            |l| &mut l.text,
-        ))
         .child(
             row()
                 .w_full()
@@ -223,12 +222,31 @@ pub fn view(app: &App, t: &Rc<Theme>, picked: &str, layer: &mut Vec<El>) -> El {
                 ))),
         );
     if bad(&l.from) || bad(&l.to) {
-        head = head.child(
+        fields = fields.child(
             text("Write dates as 2026-01-31.")
                 .font(size::CAPTION)
                 .color(t.warn),
         );
     }
+    let chips = chips(t, l, &status);
+    let toggle = widgets::filters_button(t, l.filters_open, chips.len(), |app, _| {
+        let l = list(app);
+        l.filters_open = !l.filters_open;
+        l.menu = None;
+    });
+    let head = head.child(
+        col()
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(half(search))
+                    .child(toggle),
+            )
+            .child(widgets::filters(l.filters_open, fields, chips)),
+    );
 
     let body = match (&answer.data, &answer.error) {
         (None, Some(error)) => {
@@ -357,6 +375,39 @@ pub fn view(app: &App, t: &Rc<Theme>, picked: &str, layer: &mut Vec<El>) -> El {
                 .child(el().grow(1.0))
                 .child(step("after", "Next", more, true)),
         )
+}
+
+/// One chip for each choice that is on, besides the words.
+fn chips(t: &Theme, l: &List, status: &Status) -> Vec<El> {
+    let mut on = Vec::new();
+    let mut chip = |key: &str, label: String, clear: fn(&mut List)| {
+        on.push(widgets::filter_chip(t, key, &label, move |app, _| {
+            let l = list(app);
+            clear(l);
+            l.offset = 0;
+        }))
+    };
+    if !l.source.is_empty() {
+        chip("source", status.label(&l.source).to_string(), |l| {
+            l.source.clear()
+        });
+    }
+    if let Some((_, label)) = SORTS.iter().find(|s| !s.0.is_empty() && s.0 == l.sort) {
+        chip("sort", label.to_string(), |l| l.sort.clear());
+    }
+    if let Some(from) = date(&l.asked[1]) {
+        chip("from", format!("From {from}"), |l| {
+            l.from = TextEdit::default();
+            l.asked[1].clear();
+        });
+    }
+    if let Some(to) = date(&l.asked[2]) {
+        chip("to", format!("To {to}"), |l| {
+            l.to = TextEdit::default();
+            l.asked[2].clear();
+        });
+    }
+    on
 }
 
 fn line(t: &Theme, r: &Row, on: bool, open: bool, nested: bool, source: &str) -> El {

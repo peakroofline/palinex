@@ -8,7 +8,7 @@ use px_ui::glass::{self, Level};
 use px_ui::route::SessionJump;
 use px_ui::theme::size;
 use px_ui::widgets::{self, Look};
-use px_ui::{ApiError, App, Route, Theme, WorkFilter, api, fmt, icons, motion};
+use px_ui::{ApiError, App, Route, Theme, WorkFilter, api, fmt, icons, logos, motion};
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, el, row, text, text_input};
 use serde::Deserialize;
 
@@ -58,6 +58,15 @@ enum State {
     Failed(String),
 }
 
+/// What Enter or a press opens.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Project(i64),
+    /// The session that a fix comes from, when it is known.
+    Fix(Option<String>),
+    Session(String, Option<i64>),
+}
+
 #[derive(Default)]
 pub struct Palette {
     open: bool,
@@ -68,11 +77,27 @@ pub struct Palette {
     projects: Vec<Project>,
     fixes: Vec<Fix>,
     sessions: Vec<Hit>,
+    /// The place in `targets`.
     picked: usize,
     /// Only the answer to the last question counts.
     number: u64,
     /// What the shown results are for.
     asked: String,
+}
+
+impl Palette {
+    /// All that the list shows, from top to bottom.
+    fn targets(&self) -> Vec<Target> {
+        let projects = self.projects.iter().map(|p| Target::Project(p.id));
+        let fixes = self.fixes.iter().map(|f| Target::Fix(f.session_id.clone()));
+        let sessions = self
+            .sessions
+            .iter()
+            // The sessions of the last search are hidden until the new ones come.
+            .filter(|_| self.state == State::Done)
+            .map(|h| Target::Session(h.session_id.clone(), h.seq));
+        projects.chain(fixes).chain(sessions).collect()
+    }
 }
 
 pub fn open(app: &mut App, tx: &mut Tx) {
@@ -157,6 +182,9 @@ fn search(app: &mut App, number: u64) {
                 return;
             }
             palette.asked = query;
+            // Projects show before the answer, so the user can be further down.
+            let picked = palette.targets().get(palette.picked).cloned();
+            let moved = palette.picked > 0;
             match answer {
                 Ok(found) => {
                     if !found.projects.is_empty() {
@@ -168,7 +196,10 @@ fn search(app: &mut App, number: u64) {
                 }
                 Err(error) => palette.state = State::Failed(format!("Search failed: {error}")),
             }
-            palette.picked = 0;
+            palette.picked = picked
+                .filter(|_| moved)
+                .and_then(|old| palette.targets().iter().position(|t| *t == old))
+                .unwrap_or(0);
         });
 }
 
@@ -187,26 +218,35 @@ fn open_session(app: &mut App, tx: &mut Tx, id: String, seq: Option<i64>) {
     app.go(Route::Session(id));
 }
 
+fn open_target(app: &mut App, tx: &mut Tx, target: Target) {
+    match target {
+        Target::Project(id) => {
+            close(app, tx);
+            app.go(Route::project(id));
+        }
+        Target::Fix(Some(id)) => open_session(app, tx, id, None),
+        Target::Fix(None) => show_all(app, tx),
+        Target::Session(id, seq) => open_session(app, tx, id, seq),
+    }
+}
+
 fn on_key(app: &mut App, key: &KeyEvent, tx: &mut Tx) -> bool {
     let palette = app.shell_mut::<Palette>();
-    let count = palette.sessions.len();
+    let mut targets = palette.targets();
+    let count = targets.len();
     match key.key {
-        Key::Up | Key::Down if palette.state == State::Done && count > 0 => {
+        Key::Up | Key::Down if count > 0 => {
             palette.picked =
                 (palette.picked + if key.key == Key::Down { 1 } else { count - 1 }) % count;
-            tx.scroll_into_view(format!("hit {}", palette.picked));
+            tx.scroll_into_view(format!("palette-item {}", palette.picked));
         }
         Key::Up | Key::Down => {}
-        Key::Enter => match palette
-            .sessions
-            .get(palette.picked)
-            .filter(|_| palette.state == State::Done)
-            .cloned()
-        {
-            Some(hit) => open_session(app, tx, hit.session_id, hit.seq),
-            None if !palette.field.text.trim().is_empty() => show_all(app, tx),
-            None => {}
-        },
+        Key::Enter if palette.picked < count => {
+            let target = targets.swap_remove(palette.picked);
+            open_target(app, tx, target)
+        }
+        Key::Enter if !palette.field.text.trim().is_empty() => show_all(app, tx),
+        Key::Enter => {}
         Key::Escape => close(app, tx),
         _ => {
             if bench::is_on() {
@@ -335,20 +375,34 @@ fn results(t: &Theme, palette: &Palette, agent: impl Fn(&str) -> String) -> El {
                 .child(text(s).font(size::BODY).color(t.muted).wrap()),
         )
     };
+    let targets = palette.targets();
+    // Each part of the list goes on with the number where the last one ended.
+    let item = |i: usize, icon: El, name: &str, meta: String| {
+        let target = targets[i].clone();
+        entry(t, i, icon, name, meta, palette.picked == i)
+            .on_hover(move |app: &mut App| app.shell_mut::<Palette>().picked = i)
+            .on_press(move |app: &mut App, tx: &mut Tx| open_target(app, tx, target.clone()))
+    };
+    let head = |words: &str| {
+        row()
+            .w_full()
+            .px(10.0)
+            .pt(8.0)
+            .pb(3.0)
+            .child(widgets::eyebrow(t, words))
+    };
     let mut list = col().w_full().padding(6.0).gap(2.0);
+    if !palette.projects.is_empty() {
+        list = list.child(head("Projects"));
+    }
     list = list.children(palette.projects.iter().enumerate().map(|(i, p)| {
-        let id = p.id;
         let meta = format!(
             "{} · {}",
             p.root_path.as_deref().unwrap_or(""),
             fmt::count(p.sessions, "session")
         );
-        entry(t, format!("project {i}"), &p.name, meta, false).on_press(
-            move |app: &mut App, tx: &mut Tx| {
-                close(app, tx);
-                app.go(Route::project(id))
-            },
-        )
+        let icon = icons::icon(&icons::PROJECTS, 16.0, t.muted);
+        item(i, icon, &p.name, meta)
     }));
     let state = match &palette.state {
         State::Initial => note("Type to search projects, sessions and fixes.".into()),
@@ -389,6 +443,10 @@ fn results(t: &Theme, palette: &Palette, agent: impl Fn(&str) -> String) -> El {
         State::Done => None,
     };
     list = list.children(state);
+    if !palette.fixes.is_empty() {
+        list = list.child(head("Known fixes"));
+    }
+    let before = palette.projects.len();
     list = list.children(palette.fixes.iter().enumerate().map(|(i, fix)| {
         let name = [&fix.snippet, &fix.command]
             .into_iter()
@@ -403,26 +461,24 @@ fn results(t: &Theme, palette: &Palette, agent: impl Fn(&str) -> String) -> El {
                 .replace('_', " "),
             fix.project_name.as_deref().unwrap_or("all projects")
         );
-        let session = fix.session_id.clone();
-        entry(t, format!("fix {i}"), &marked(name).0, meta, false).on_press(
-            move |app: &mut App, tx: &mut Tx| match &session {
-                Some(id) => open_session(app, tx, id.clone(), None),
-                None => show_all(app, tx),
-            },
-        )
+        let icon = icons::icon(&icons::DOCTOR, 16.0, t.warn);
+        item(before + i, icon, &marked(name).0, meta)
     }));
-    if palette.state != State::Done {
+    if palette.state != State::Done || palette.sessions.is_empty() {
         return list;
     }
+    let before = before + palette.fixes.len();
+    list = list.child(head("Sessions"));
     list.children(palette.sessions.iter().enumerate().map(|(i, hit)| {
-        let picked = palette.picked == i;
         let name = hit
             .session_title
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&hit.session_id);
+        let agent = agent(&hit.source_name);
+        let icon = logos::agent(t, &hit.source_name, &agent, 16.0);
         let meta: Vec<_> = [
-            Some(agent(&hit.source_name)),
+            Some(agent),
             hit.project_name.clone(),
             hit.primary_model.clone(),
         ]
@@ -430,10 +486,7 @@ fn results(t: &Theme, palette: &Palette, agent: impl Fn(&str) -> String) -> El {
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
-        let (id, seq) = (hit.session_id.clone(), hit.seq);
-        let mut line = entry(t, format!("hit {i}"), name, meta.join(" · "), picked)
-            .on_hover(move |app: &mut App| app.shell_mut::<Palette>().picked = i)
-            .on_press(move |app: &mut App, tx: &mut Tx| open_session(app, tx, id.clone(), seq));
+        let mut line = item(before + i, icon, name, meta.join(" · "));
         if let Some(snippet) = hit.snippet.as_deref().filter(|s| !s.trim().is_empty()) {
             let (plain, marks) = marked(snippet);
             let spans: Vec<Span> = marks
@@ -446,7 +499,8 @@ fn results(t: &Theme, palette: &Palette, agent: impl Fn(&str) -> String) -> El {
                     .color(t.muted)
                     .spans(spans)
                     .max_lines(2)
-                    .w_full(),
+                    .w_full()
+                    .pl(26.0),
             );
         }
         line
@@ -462,9 +516,9 @@ fn agent_name(app: &App, source: &str) -> String {
         .unwrap_or_else(|| source.into())
 }
 
-fn entry(t: &Theme, key: String, name: &str, meta: String, picked: bool) -> El {
+fn entry(t: &Theme, i: usize, icon: El, name: &str, meta: String, picked: bool) -> El {
     col()
-        .key(key)
+        .key(format!("palette-item {i}"))
         .role("option")
         .a11y_selected(picked)
         .w_full()
@@ -481,8 +535,9 @@ fn entry(t: &Theme, key: String, name: &str, meta: String, picked: bool) -> El {
         .child(
             row()
                 .w_full()
-                .gap(12.0)
+                .gap(10.0)
                 .center_y()
+                .child(icon)
                 .child(
                     text(one_line(name))
                         .font(size::STRONG)
@@ -586,5 +641,81 @@ mod tests {
         assert_eq!(app.route, Route::Session("b".into()));
         assert_eq!(app.slot::<SessionJump>().unwrap().0, Some(7));
         assert!(!app.slot::<Palette>().unwrap().open);
+    }
+
+    /// A palette with two projects, two fixes and one session.
+    fn filled() -> App {
+        let mut app = App::new(Api::waiting(), Prefs::default(), None);
+        open(&mut app, &mut Tx::default());
+        let palette = app.shell_mut::<Palette>();
+        palette.field = TextEdit::new("login");
+        palette.projects = [3, 4]
+            .map(|id| Project {
+                id,
+                ..Default::default()
+            })
+            .into();
+        palette.fixes = [Some("old".to_string()), None]
+            .map(|session_id| Fix {
+                session_id,
+                ..Default::default()
+            })
+            .into();
+        palette.sessions = vec![Hit {
+            session_id: "s".into(),
+            seq: Some(7),
+            ..Default::default()
+        }];
+        palette.state = State::Done;
+        app
+    }
+
+    fn press(app: &mut App, key: Key) {
+        let event = KeyEvent {
+            key,
+            mods: Default::default(),
+        };
+        assert!(on_key(app, &event, &mut Tx::default()));
+    }
+
+    #[test]
+    fn the_keyboard_goes_through_projects_fixes_and_sessions_and_around() {
+        let mut app = filled();
+        let picked = |app: &mut App| app.shell_mut::<Palette>().picked;
+        for at in [1, 2, 3, 4, 0] {
+            press(&mut app, Key::Down);
+            assert_eq!(picked(&mut app), at);
+        }
+        press(&mut app, Key::Up);
+        assert_eq!(picked(&mut app), 4);
+        let work = Route::Work {
+            project: None,
+            tab: Default::default(),
+        };
+        let ends = [
+            Route::project(3),
+            Route::project(4),
+            Route::Session("old".into()),
+            work,
+            Route::Session("s".into()),
+        ];
+        for (down, end) in ends.into_iter().enumerate() {
+            let mut app = filled();
+            for _ in 0..down {
+                press(&mut app, Key::Down);
+            }
+            press(&mut app, Key::Enter);
+            assert_eq!(app.route, end, "{down} down");
+            assert!(!app.slot::<Palette>().unwrap().open);
+        }
+    }
+
+    #[test]
+    fn sessions_of_the_last_search_cannot_be_picked_during_the_next() {
+        let mut app = filled();
+        app.shell_mut::<Palette>().state = State::Searching;
+        assert_eq!(app.shell_mut::<Palette>().targets().len(), 4);
+        press(&mut app, Key::Up);
+        assert_eq!(app.shell_mut::<Palette>().picked, 3);
     }
 }

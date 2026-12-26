@@ -10,7 +10,7 @@ use rune::{El, TextStyle, col, el, row, text};
 use crate::events::{Session, heading};
 use crate::raven;
 use crate::state::{Transcript, get_mut};
-use crate::transcript::text_link;
+use crate::transcript::{column, text_link};
 
 /// Sessions of one thread have one title, so the agent tells them apart.
 fn linked_title(status: &Status, source: &str, title: &str, kind: Option<&str>) -> String {
@@ -92,7 +92,6 @@ pub fn view(app: &App, t: &Theme, s: &Transcript) -> El {
 
     let mut c = col()
         .w_full()
-        .px(22.0)
         .pt(70.0)
         .pb(10.0)
         .gap(7.0)
@@ -257,5 +256,5 @@ pub fn view(app: &App, t: &Theme, s: &Transcript) -> El {
     if let Some(panel) = raven::view(t, s, configured, answer.as_deref()) {
         c = c.child(el().h(4.0)).child(panel);
     }
-    c.child(el().h(4.0)).child(widgets::divider(t))
+    column(c.child(el().h(4.0)).child(widgets::divider(t)))
 }

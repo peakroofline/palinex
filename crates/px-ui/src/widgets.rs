@@ -212,6 +212,107 @@ pub fn eyebrow(t: &Theme, s: &str) -> El {
     text(s.to_uppercase()).font(size::EYEBROW).color(t.muted)
 }
 
+/// Opens and closes the filters below a search, and says how many are on.
+pub fn filters_button(
+    t: &Theme,
+    open: bool,
+    on: usize,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let label = match on {
+        0 => "Filters".to_string(),
+        n => format!("Filters, {n} on"),
+    };
+    let button = row()
+        .key("filters")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .expanded(open)
+        .h(32.0)
+        .px(10.0)
+        .gap(6.0)
+        .center()
+        .radius(9.0)
+        .border(1.0, t.border)
+        .fill(if open { t.selected } else { t.raised })
+        .hover(t.hover)
+        .motion(motion::SNAP)
+        .on_press(press)
+        .child(icons::icon(&icons::FILTERS, 14.0, t.text_2))
+        .child(text("Filters").font(size::BODY).color(t.text_2));
+    match on {
+        0 => button,
+        n => button.child(
+            row()
+                .min_w(17.0)
+                .h(17.0)
+                .px(5.0)
+                .center()
+                .radius(8.5)
+                .fill(t.accent_soft)
+                .child(
+                    text(n.to_string())
+                        .font(digits(size::CAPTION))
+                        .color(t.accent),
+                ),
+        ),
+    }
+}
+
+/// One filter that is on. A press takes it away.
+pub fn filter_chip(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(format!("chip {key}"))
+        .role("button")
+        .label(format!("Remove filter: {label}"))
+        .focusable(true)
+        .max_w_full()
+        .h(24.0)
+        .pl(10.0)
+        .pr(7.0)
+        .gap(5.0)
+        .center_y()
+        .radius(12.0)
+        .border(1.0, t.border)
+        .fill(t.raised)
+        .hover(t.hover)
+        .on_press(press)
+        .child(text(label).font(size::SMALL).color(t.text_2).truncate())
+        .child(icons::icon(&icons::CLOSE, 11.0, t.muted))
+}
+
+/// The filters that open below a search, or while they are closed the ones
+/// that are on.
+pub fn filters(open: bool, all: El, on: Vec<El>) -> El {
+    let details = motion::details(
+        col()
+            .key("filter fields")
+            .w_full()
+            .child(col().w_full().pt(8.0).gap(8.0).child(all)),
+        open,
+    );
+    let details = if open { details } else { details.inert() };
+    let c = col().w_full().child(details);
+    if open || on.is_empty() {
+        return c;
+    }
+    c.child(
+        row()
+            .key("filter chips")
+            .w_full()
+            .pt(8.0)
+            .flex_wrap()
+            .gaps(6.0, 6.0)
+            .children(on),
+    )
+}
+
 /// A small label with a tint, such as a state.
 pub fn pill(label: impl IntoTextStr, color: Color) -> El {
     row()

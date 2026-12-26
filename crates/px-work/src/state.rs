@@ -19,6 +19,7 @@ pub struct Work {
     pub applied: WorkFilter,
     run: u64,
     pub menu: Option<&'static str>,
+    pub filters_open: bool,
     pub sort_by_name: bool,
     pub sort_up: bool,
     /// Lists that show all their items.

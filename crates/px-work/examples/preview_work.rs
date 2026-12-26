@@ -1,4 +1,4 @@
-//! `--scene home|project|handoff|context|sessions|search`
+//! `--scene home|project|handoff|context|sessions|search|filtered`
 use px_ui::route::WorkTab;
 use px_ui::{App, Route, WorkFilter};
 
@@ -18,6 +18,13 @@ fn main() {
             ("search", |app| {
                 app.go_work(WorkFilter {
                     q: "retry".into(),
+                    ..WorkFilter::default()
+                })
+            }),
+            ("filtered", |app| {
+                app.go_work(WorkFilter {
+                    agent: Some("claude_code".into()),
+                    from: Some("2026-01-31".into()),
                     ..WorkFilter::default()
                 })
             }),

@@ -188,3 +188,22 @@ fn a_test_without_an_agent_or_a_key_explains_what_to_do() {
         assert!(palinex.calls.sent("POST").is_empty());
     }
 }
+
+#[test]
+fn a_filter_that_is_on_stays_in_sight_and_can_be_taken_away() {
+    let mut palinex = Palinex::open(Data::Full);
+    palinex.go(Route::Work {
+        project: None,
+        tab: WorkTab::Overview,
+    });
+    let on = "Filters, 1 on";
+    let chip = "Remove filter: From 2026-01-31";
+    palinex.click("button", "Filters");
+    palinex.write("Sessions from date", "2026-01-31");
+    palinex.wait_for("the search", |p| p.has("button", on));
+    assert!(!palinex.has("button", chip));
+    palinex.click("button", on);
+    palinex.click("button", chip);
+    palinex.wait_for("no filter", |p| p.has("button", "Filters"));
+    assert!(!palinex.has("button", chip));
+}

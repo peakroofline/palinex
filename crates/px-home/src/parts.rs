@@ -4,7 +4,7 @@ use std::hash::Hash;
 
 use px_ui::theme::{digits, size};
 use px_ui::widgets::{self, Look};
-use px_ui::{App, Theme};
+use px_ui::{App, Theme, motion};
 use rune::{Color, El, Link, Span, Tx, col, el, rich, row, text};
 
 /// Text with links, written as "Open a project in [Work] and ..".
@@ -103,10 +103,12 @@ pub fn line(
 /// A thin bar, `part` from 0 to 1.
 pub fn bar(t: &Theme, part: f64, color: Color) -> El {
     el().w_full().h(3.0).radius(1.5).fill(t.grid).child(
-        el().h(3.0)
+        el().key("part")
+            .h(3.0)
             .radius(1.5)
             .fill(color)
-            .w_frac(part.clamp(0.0, 1.0) as f32),
+            .w_frac(part.clamp(0.0, 1.0) as f32)
+            .motion(motion::GROW),
     )
 }
 

@@ -32,6 +32,9 @@ const SEEN: f32 = 0.2;
 /// The space between stacked parts, in points.
 const GAP: f32 = 1.0;
 
+/// How strong the area under a line is, from the line down to zero.
+const FADE: [f32; 3] = [0.14, 0.06, 0.02];
+
 /// The middle of column `i` from the left edge.
 pub fn middle(style: Style, i: usize, count: usize, width: f32) -> f32 {
     match style {
@@ -231,22 +234,24 @@ fn lines(c: &Columns, mut shape: Shape, width: f32, height: f32, grown: f32) -> 
             continue;
         }
         let curve = smooth(&points);
-        let mut area = Vec::with_capacity(curve.len() * 6);
+        let mut area = Vec::with_capacity(curve.len() * 6 * FADE.len());
+        let mut colors = Vec::with_capacity(curve.len() * 2 * FADE.len());
         for pair in curve.windows(2) {
             let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
-            if height - y0 > SEEN || height - y1 > SEEN {
-                area.extend([
-                    [x0, y0],
-                    [x1, y1],
-                    [x1, height],
-                    [x0, y0],
-                    [x1, height],
-                    [x0, height],
-                ]);
+            if height - y0 <= SEEN && height - y1 <= SEEN {
+                continue;
+            }
+            for (band, alpha) in FADE.into_iter().enumerate() {
+                let down =
+                    |y: f32, bands: usize| y + (height - y) * bands as f32 / FADE.len() as f32;
+                let (a0, a1) = (down(y0, band), down(y1, band));
+                let (b0, b1) = (down(y0, band + 1), down(y1, band + 1));
+                area.extend([[x0, a0], [x1, a1], [x1, b1], [x0, a0], [x1, b1], [x0, b0]]);
+                colors.extend([part.color.alpha(alpha); 2]);
             }
         }
-        shape = shape.triangles(area, [part.color.alpha(0.12)]);
-        shape = shape.stroke(curve, 2.0, part.color);
+        shape = shape.triangles(area, colors);
+        shape = shape.stroke(curve, 2.2, part.color);
     }
     shape
 }

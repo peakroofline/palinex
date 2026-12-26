@@ -22,7 +22,25 @@ static CHEVRON_UP: Icon = Icon::svg(
     "chevron-up",
     r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>"##,
 );
-const PROSE: f32 = 640.0;
+const PROSE: f32 = 720.0;
+const COLUMN: f32 = 860.0;
+
+/// The column in the middle that every row of the transcript stands in.
+pub fn column(inner: El) -> El {
+    col()
+        .w_full()
+        .px(22.0)
+        .items_center()
+        .child(inner.w_full().max_w(COLUMN))
+}
+
+/// The opened part of a row, with a line that leads from its first line down.
+fn opened(t: &Theme) -> El {
+    col()
+        .w_full()
+        .pl(12.0)
+        .border_sides([0.0, 0.0, 0.0, 2.0], t.border_strong)
+}
 
 pub fn view(app: &App, t: &Rc<Theme>, s: &Transcript) -> El {
     let (count, id) = (s.items.len() + 2, s.id.clone());
@@ -265,18 +283,17 @@ fn item_row(t: &Rc<Theme>, s: &Transcript, item: &Arc<Item>) -> El {
             Kind::Note(n) => note(t, s, item, n, current),
             Kind::Call(c) => call(t, s, item, c, current),
         };
-        let row = col().w_full().px(22.0).child(inner);
-        if marked {
-            row.child(
-                el().absolute(9.0, 6.0)
+        column(if marked {
+            col().child(inner).child(
+                el().absolute(-13.0, 6.0)
                     .w(3.0)
                     .h(18.0)
                     .radius(1.5)
                     .fill(t.accent),
             )
         } else {
-            row
-        }
+            inner
+        })
     })
 }
 
@@ -393,10 +410,13 @@ fn message(t: &Theme, s: &Transcript, item: &Item, m: &Message, current: bool) -
         c = c.child(row().child(link(t, s, item, "all", label, state::toggle)));
     }
     if m.user {
-        col()
-            .w_full()
-            .py(8.0)
-            .child(c.radius(12.0).fill(t.raised).padding(13.0))
+        col().w_full().py(8.0).child(
+            c.radius(12.0)
+                .fill(t.raised)
+                .border(1.0, t.border)
+                .px(16.0)
+                .py(13.0),
+        )
     } else {
         c.py(12.0)
     }
@@ -434,15 +454,9 @@ fn note(t: &Theme, s: &Transcript, item: &Item, n: &Note, current: bool) -> El {
             .full(&item.key, Side::Input, &n.body)
             .filter(|_| n.thinking)
             .unwrap_or(&n.text);
-        c = c.child(
-            col()
-                .w_full()
-                .pl(24.0)
-                .pt(4.0)
-                .child(prose(t, s, source, t.text_2, current)),
-        );
+        let mut body = opened(t).child(prose(t, s, source, t.text_2, current));
         if n.thinking && s.is_partial(&item.key, Side::Input, &n.body) {
-            c = c.child(row().pl(24.0).pt(4.0).child(link(
+            body = body.child(row().pt(4.0).child(link(
                 t,
                 s,
                 item,
@@ -451,8 +465,37 @@ fn note(t: &Theme, s: &Transcript, item: &Item, n: &Note, current: bool) -> El {
                 |app, id, key, _| state::load_full(app, id, key, Side::Input),
             )));
         }
+        c = c.child(col().w_full().pl(10.0).pt(4.0).child(body));
     }
     c
+}
+
+/// What a call does, in the colour of its kind.
+fn badge(t: &Theme, c: &Call, kind: &str) -> El {
+    let ink = match c.kind {
+        _ if c.failed => t.bad,
+        "Read" | "Search" | "List" | "Fetch" => t.accent,
+        "Edit" | "Write" => t.warn,
+        "Run" => t.good,
+        "Agent" | "Plan" if t.dark => t.chart[2],
+        // The chart colour is too pale for small words on a light page.
+        "Agent" | "Plan" => t.chart[2].mix(t.text, 0.45),
+        _ => t.text_2,
+    };
+    row()
+        .min_w(54.0)
+        .max_w(180.0)
+        .h(20.0)
+        .px(7.0)
+        .center()
+        .radius(6.0)
+        .fill(ink.alpha(if t.dark { 0.13 } else { 0.09 }))
+        .child(
+            text(kind)
+                .font(TextStyle::new(11.5, 600.0))
+                .color(ink)
+                .truncate(),
+        )
 }
 
 fn call(t: &Rc<Theme>, s: &Transcript, item: &Item, c: &Call, current: bool) -> El {
@@ -476,12 +519,7 @@ fn call(t: &Rc<Theme>, s: &Transcript, item: &Item, c: &Call, current: bool) -> 
         .hover(t.text.alpha(0.06))
         .on_press(move |app: &mut App, tx: &mut Tx| state::toggle(app, &id, &key, tx))
         .child(chevron(t, panes.is_some()))
-        .child(
-            text(kind)
-                .font(TextStyle::new(12.5, 550.0))
-                .color(t.text_2)
-                .min_w(44.0),
-        )
+        .child(badge(t, c, kind))
         .child(
             text(words.as_str())
                 .font(LINE)
@@ -524,7 +562,7 @@ fn call(t: &Rc<Theme>, s: &Transcript, item: &Item, c: &Call, current: bool) -> 
         )));
     }
     let Some(panes) = panes else { return out };
-    let mut body = col().w_full().pl(24.0).pt(2.0).pb(10.0).gap(4.0);
+    let mut body = opened(t).gap(4.0);
     let label = |words: &str, mono: bool| {
         text(words)
             .font(if mono { LINE } else { size::CAPTION })
@@ -565,7 +603,7 @@ fn call(t: &Rc<Theme>, s: &Transcript, item: &Item, c: &Call, current: bool) -> 
         }
         _ => body = body.child(label("No result in the log.", false)),
     }
-    out.child(body)
+    out.child(col().w_full().pl(10.0).pt(4.0).pb(10.0).child(body))
 }
 
 fn paint(t: &Theme, mark: Mark) -> (Option<Color>, Option<Color>) {

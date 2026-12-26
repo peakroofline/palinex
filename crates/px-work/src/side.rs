@@ -176,25 +176,20 @@ pub fn view(
     } else {
         search.clear_button()
     };
-    let mut head = col()
-        .w_full()
-        .px(14.0)
-        .pb(12.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(widgets::heading(t, "Projects").grow(1.0))
-                .child(
-                    text(fmt::count(projects.len() as i64, "project"))
-                        .font(digits(size::SMALL))
-                        .color(t.muted),
-                ),
-        )
-        .child(search.build(&t.kit).key("search"));
+    let mut head = col().w_full().px(14.0).pb(12.0).gap(8.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .child(widgets::heading(t, "Projects").grow(1.0))
+            .child(
+                text(fmt::count(projects.len() as i64, "project"))
+                    .font(digits(size::SMALL))
+                    .color(t.muted),
+            ),
+    );
+    let mut fields = col().w_full().gap(8.0);
     if only_search {
-        head = head
+        fields = fields
             .child(
                 row()
                     .w_full()
@@ -205,25 +200,22 @@ pub fn view(
             )
             .child(dates);
     } else {
-        head = head
+        fields = fields
             .child(row().w_full().gap(8.0).child(agents).child(models))
             .child(row().w_full().child(in_project))
             .child(dates);
     }
     let bad = |e: &TextEdit| !e.text.trim().is_empty() && state::date(&e.text).is_none();
     if bad(&w.from) || bad(&w.to) {
-        head = head.child(
+        fields = fields.child(
             text("Write dates as 2026-01-31.")
                 .font(size::CAPTION)
                 .color(t.warn),
         );
     }
-    if (WorkFilter {
-        q: String::new(),
-        ..filter.clone()
-    }) != WorkFilter::default()
-    {
-        head = head.child(row().child(widgets::button(
+    let chips = chips(t, &status, &projects, filter);
+    if !chips.is_empty() {
+        fields = fields.child(row().child(widgets::button(
             t,
             "clear filters",
             "Clear filters",
@@ -231,6 +223,25 @@ pub fn view(
             |app, _| state::clear(app, true),
         )));
     }
+    let open = w.filters_open;
+    let toggle = widgets::filters_button(t, open, chips.len(), |app, _| {
+        let w = work(app);
+        w.filters_open = !w.filters_open;
+        w.menu = None;
+    });
+    head = head.child(
+        col()
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(half(search.build(&t.kit).key("search")))
+                    .child(toggle),
+            )
+            .child(widgets::filters(open, fields, chips)),
+    );
     let pane = col().key("projects").pt(68.0);
     if only_search {
         return pane.child(head);
@@ -346,6 +357,46 @@ pub fn view(
         .child(head)
         .child(names)
         .child(col().w_full().grow(1.0).min_h(0.0).child(list))
+}
+
+/// One chip for each filter that is on, besides the words.
+fn chips(t: &Theme, status: &state::Status, projects: &[Project], f: &WorkFilter) -> Vec<El> {
+    let mut on = Vec::new();
+    let mut chip = |key: &str, label: String, clear: fn(&mut App)| {
+        on.push(widgets::filter_chip(t, key, &label, move |app, _| {
+            clear(app)
+        }))
+    };
+    if let Some(agent) = &f.agent {
+        chip("agent", status.label(agent).to_string(), |app| {
+            state::pick(app, |f| f.agent = None)
+        });
+    }
+    if let Some(model) = &f.model {
+        chip("model", model.clone(), |app| {
+            state::pick(app, |f| f.model = None)
+        });
+    }
+    if let Some(id) = f.project {
+        let project = projects.iter().find(|p| p.id == id);
+        let name = project.map_or("One project".into(), |p| heading(&p.name));
+        chip("project", name, |app| {
+            state::pick(app, |f| f.project = None)
+        });
+    }
+    if let Some(from) = &f.from {
+        chip("from", format!("From {from}"), |app| {
+            work(app).from = TextEdit::default();
+            state::search_now(app)
+        });
+    }
+    if let Some(to) = &f.to {
+        chip("to", format!("To {to}"), |app| {
+            work(app).to = TextEdit::default();
+            state::search_now(app)
+        });
+    }
+    on
 }
 
 fn line(t: &Theme, p: &Project, on: bool) -> El {
