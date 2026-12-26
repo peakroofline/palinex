@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rune::{Align, Color, El, LineCap, Live, LiveShape, LiveText, TextStyle, col, el, row, text};
 
-use super::{Style, cover, pose, scale};
+use super::{Style, cover, label_font, pose, scale};
 use crate::motion;
 use crate::theme::{Theme, digits, size};
 
@@ -31,8 +31,10 @@ pub struct Shown {
     pub heads: Vec<String>,
     pub series: Vec<(Rc<str>, Color, Rc<[f32]>)>,
     pub format: Formatted,
-    /// Words and their width. Empty: no labels.
-    pub labels: Vec<(Rc<str>, f32)>,
+    /// Empty: no labels.
+    pub labels: Vec<Rc<str>>,
+    /// The width of the longest label.
+    pub widest: f32,
     pub ink: Color,
     pub ring: Color,
 }
@@ -123,10 +125,12 @@ impl Hover {
         let values = [highest, highest * 0.7, highest * 0.11]
             .map(|v| wide(&(data.format)(v), digits(size::STRONG)));
         let values = (values.into_iter().fold(34.0, f32::max) + 6.0).ceil();
-        let heads = data
-            .heads
-            .iter()
-            .take(400)
+        // A year has 365 heads, almost all as long as these.
+        let longest = data.heads.iter().max_by_key(|h| h.chars().count());
+        let heads = longest
+            .into_iter()
+            .chain(data.heads.first())
+            .chain(data.heads.last())
             .map(|h| wide(h, size::STRONG))
             .fold(0.0, f32::max);
         let inner = (15.0 + names + 12.0 + values + 42.0).max(heads + 14.0 + values);
@@ -305,22 +309,19 @@ impl Hover {
         let Some(d) = &*data else { return };
         let width = self.width.get();
         let count = d.labels.len();
-        let widest = d.labels.iter().map(|l| l.1).fold(0.0, f32::max);
-        let stride = scale::label_stride(count, widest, width, LABELS);
+        let stride = scale::label_stride(count, d.widest, width, LABELS);
         let mut shown = d.labels.iter().enumerate().step_by(stride);
         let mut before = f32::MIN;
         for (words, at) in &self.labels {
-            let next = shown
-                .next()
-                .filter(|_| width > 0.0)
-                .and_then(|(i, (label, wide))| {
-                    let x = pose::middle(d.style, i, d.count, width) - wide / 2.0;
-                    let x = x.clamp(6.0 - d.gutter, (width - wide).max(6.0 - d.gutter));
-                    (x >= before + 8.0 || before == f32::MIN).then(|| {
-                        before = x + wide;
-                        (label, x)
-                    })
-                });
+            let next = shown.next().filter(|_| width > 0.0).and_then(|(i, label)| {
+                let wide = rune::text::measure(label, &[], label_font(), None).0;
+                let x = pose::middle(d.style, i, d.count, width) - wide / 2.0;
+                let x = x.clamp(6.0 - d.gutter, (width - wide).max(6.0 - d.gutter));
+                (x >= before + 8.0 || before == f32::MIN).then(|| {
+                    before = x + wide;
+                    (label, x)
+                })
+            });
             words.set(next.map_or("", |(label, _)| &**label));
             if let Some((_, x)) = next {
                 at.snap([x.round(), 0.0]);
@@ -437,6 +438,15 @@ impl Hover {
 
 #[cfg(test)]
 impl Hover {
+    /// The labels below the chart, and where each one starts.
+    pub fn labels(&self) -> Vec<(String, f32)> {
+        self.labels
+            .iter()
+            .map(|(words, at)| (words.get().to_string(), at.get()[0]))
+            .filter(|l| !l.0.is_empty())
+            .collect()
+    }
+
     /// What the read-out says, or nothing while it is hidden.
     pub fn shown(&self) -> Option<String> {
         self.column.get()?;

@@ -4,6 +4,7 @@
 pub mod api;
 pub mod app;
 pub mod chart;
+pub mod data;
 pub mod doctor;
 pub mod float;
 pub mod fmt;

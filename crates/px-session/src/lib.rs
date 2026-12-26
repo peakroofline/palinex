@@ -15,30 +15,12 @@ use std::rc::Rc;
 use px_ui::route::SessionJump;
 use px_ui::{App, Route, Screen, Theme, widgets};
 use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row};
-use serde::Deserialize;
 
-/// The part of `/api/status` that this page reads.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct Status {
-    pub sources: Vec<Source>,
-    pub openrouter_configured: bool,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct Source {
-    pub name: String,
-    pub display_name: String,
-}
-
-impl Status {
-    pub fn label(&self, source: &str) -> String {
-        self.sources
-            .iter()
-            .find(|s| s.name == source && !s.display_name.is_empty())
-            .map_or_else(|| source.to_string(), |s| s.display_name.clone())
-    }
+/// The title of a session. It comes with the small query that this page makes.
+pub fn title(app: &App, id: &str) -> Option<String> {
+    let head = app.query::<events::Part>(&state::head_path(id)).data?;
+    let title = head.facts.session.title.clone()?;
+    (!title.trim().is_empty()).then_some(title)
 }
 
 /// Keys of this page. The shell calls it when nothing has the focus.

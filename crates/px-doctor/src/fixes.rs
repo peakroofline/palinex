@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use px_ui::data::Project;
 use px_ui::doctor::{self, Action, Evidence, Problem};
 use px_ui::route::CompareTab;
 use px_ui::widgets::{self, Look};
@@ -10,7 +11,7 @@ use rune::{El, Tx, col, el, row, text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Project, caption, go_context, go_session, link, projects, scanning};
+use crate::{caption, go_context, go_session, link, projects, scanning};
 
 #[derive(Default)]
 pub struct FixesState {

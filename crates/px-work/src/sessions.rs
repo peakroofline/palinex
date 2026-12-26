@@ -195,7 +195,7 @@ pub fn view(app: &App, t: &Rc<Theme>, w: &Work, id: i64, layer: &mut Vec<El>) ->
                                                 .fill(models::color(t.dark, model)),
                                         )
                                         .child(quiet(model.into()).grow(1.0).w(0.0)),
-                                    quiet(agent.clone()),
+                                    quiet(agent.into()),
                                     quiet(cost),
                                 )
                                 .role("button")

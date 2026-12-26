@@ -1,5 +1,6 @@
 //! What Home reads from the API. Only the fields that it shows.
 
+pub use px_ui::data::{Project, Status};
 use serde::Deserialize;
 
 #[derive(Deserialize, Default)]
@@ -85,18 +86,6 @@ impl Model {
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
-pub struct Project {
-    pub id: i64,
-    pub name: String,
-    pub root_path: String,
-    pub sessions: i64,
-    pub total_tokens: f64,
-    pub estimated_cost_usd: f64,
-    pub last_active: Option<String>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-#[serde(default)]
 pub struct Tool {
     pub tool_name: String,
     pub calls: f64,
@@ -121,87 +110,6 @@ pub struct Hourly {
     pub untimed_tokens: f64,
     pub window_from: Option<String>,
     pub window_to: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct Status {
-    pub sources: Vec<Source>,
-    pub background_scan: Option<Scan>,
-    pub wsl: Vec<Distro>,
-    pub agent_commands: Vec<AgentCommand>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct Source {
-    pub name: String,
-    pub display_name: String,
-    pub detected: bool,
-    pub enabled: bool,
-    pub sessions: i64,
-    pub root_path: String,
-    pub last_scanned_at: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct Scan {
-    pub scanning: bool,
-    pub first_scan: bool,
-    pub last_error: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct Distro {
-    pub name: String,
-    pub running: bool,
-}
-
-#[derive(Deserialize, Default, Clone)]
-#[serde(default)]
-pub struct AgentCommand {
-    pub agent: String,
-    pub command: String,
-    pub source: String,
-}
-
-impl Status {
-    pub fn scanning(&self) -> bool {
-        self.background_scan.as_ref().is_some_and(|s| s.scanning)
-    }
-
-    pub fn first_scan_running(&self) -> bool {
-        self.background_scan
-            .as_ref()
-            .is_some_and(|s| s.scanning && s.first_scan)
-    }
-
-    /// Why the last scan failed, unless one runs now.
-    pub fn scan_error(&self) -> Option<&str> {
-        let scan = self.background_scan.as_ref().filter(|s| !s.scanning)?;
-        scan.last_error.as_deref().filter(|e| !e.is_empty())
-    }
-
-    pub fn label<'a>(&'a self, source: &'a str) -> &'a str {
-        match self.sources.iter().find(|s| s.name == source) {
-            Some(s) if !s.display_name.is_empty() => &s.display_name,
-            _ => source,
-        }
-    }
-
-    /// WSL systems that do not run and that no scan read yet.
-    pub fn unread_wsl(&self) -> impl Iterator<Item = &Distro> {
-        self.wsl.iter().filter(|d| {
-            !d.running
-                && !self.sources.iter().any(|s| {
-                    s.root_path
-                        .lines()
-                        .any(|folder| folder.replace('\\', "/").contains(&format!("/{}/", d.name)))
-                })
-        })
-    }
 }
 
 #[derive(Deserialize, Default, Clone)]

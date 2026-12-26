@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{Datelike, Days, NaiveDate, Utc};
+use px_ui::data::Status;
 use px_ui::route::{CompareTab, NewTask, ReplayProject};
 use px_ui::{ApiError, App, Route, fmt};
 use rune::{FileDialogOptions, TextEdit, Tx};
@@ -399,7 +400,7 @@ impl Facts {
         let scanning = app
             .query::<Status>("/api/status")
             .data
-            .is_some_and(|s| s.background_scan.scanning);
+            .is_some_and(|s| s.scanning());
         Self {
             benches: app.query("/api/benchmarks").data,
             harnesses,

@@ -3,12 +3,12 @@
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use px_ui::data::Status;
 use px_ui::glass::Level;
 use px_ui::route::{CompareTab, Section};
 use px_ui::{App, Route, Screen, Theme, api, glass, motion, widgets};
 use rune::{Cx, El, Tx, WindowPlacement, el, memo};
 
-use crate::scan::Status;
 use crate::{bench, notices, palette, scan, sidebar, topbar, updates};
 
 /// Up to this width the sidebar is a drawer.
@@ -61,9 +61,7 @@ impl Shell {
     }
 
     pub fn is_indexing(&self) -> bool {
-        self.status
-            .as_ref()
-            .is_some_and(|s| s.background_scan.scanning)
+        self.status.as_ref().is_some_and(|s| s.scanning())
     }
 }
 
@@ -151,13 +149,17 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() / 60);
     cx.wake_at_unix((minute as i64 + 1) * 60_000);
+    let shows_times = matches!(
+        app.route.section(),
+        Section::Home | Section::Work | Section::Settings
+    );
 
     let version = (
         app.revision(),
         &app.route,
         &shell.engine,
         app.api.is_connected(),
-        minute,
+        shows_times.then_some(minute),
         t.dark,
         t.glass,
     );

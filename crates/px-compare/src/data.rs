@@ -37,8 +37,6 @@ impl<'de> Deserialize<'de> for Inner {
 }
 
 answers! {
-    Status { background_scan: Scan }
-    Scan { scanning: bool }
     Semantic { fireworks_configured: bool, model: String }
     KeyTest { ok: bool, models: i64, error: String }
 

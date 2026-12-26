@@ -163,6 +163,8 @@ pub struct Event {
     pub is_cut: bool,
     pub full_len: Option<i64>,
     pub tool_call_id: Option<String>,
+    /// The file of a call, when `content` ends before its name.
+    pub target_path: Option<String>,
 }
 
 /// The text of an event: all of it, or its start.
@@ -226,8 +228,6 @@ pub struct Call {
     /// The first and the last row of calls in a row.
     pub first: bool,
     pub last: bool,
-    /// The name of the file comes after the cut.
-    pub no_file: bool,
     pub call: Option<Body>,
     pub result: Option<Body>,
     pub result_seq: i64,
@@ -556,7 +556,8 @@ fn build(facts: &Facts, events: &[Event], later: &[Event]) -> (Vec<Arc<Item>>, H
             if let Some(r) = &result {
                 claimed_here.insert(r.id);
             }
-            let s = calls::summarize(e.tool_name.as_deref().unwrap_or(""), text, cwd);
+            let file = e.target_path.as_deref();
+            let s = calls::summarize(e.tool_name.as_deref().unwrap_or(""), text, cwd, file);
             let (start, end) = (
                 ms(e.timestamp.as_deref()),
                 ms(result.as_ref().and_then(|r| r.timestamp.as_deref())),
@@ -571,7 +572,6 @@ fn build(facts: &Facts, events: &[Event], later: &[Event]) -> (Vec<Arc<Item>>, H
                     name: e.tool_name.clone().unwrap_or_else(|| "tool".into()),
                     kind: s.kind,
                     text: s.text,
-                    no_file: s.no_file,
                     failed: e.is_error || result.as_ref().is_some_and(|r| r.is_error),
                     took: duration(end.zip(start).map(|(end, start)| end - start)),
                     time: e.timestamp.as_deref().map(fmt::time).unwrap_or_default(),
@@ -597,7 +597,6 @@ fn build(facts: &Facts, events: &[Event], later: &[Event]) -> (Vec<Arc<Item>>, H
                         name: e.tool_name.clone().unwrap_or_else(|| "Result".into()),
                         kind: "",
                         text: calls::one_line(text),
-                        no_file: false,
                         failed: e.is_error,
                         took: String::new(),
                         time: e.timestamp.as_deref().map(fmt::time).unwrap_or_default(),
@@ -782,6 +781,20 @@ mod tests {
         );
         assert_eq!((&*a.result.as_ref().unwrap().text, b.last), ("src", true));
         assert!(p.items[1].covers(5) && !p.waits);
+    }
+
+    #[test]
+    fn a_cut_call_shows_the_file_that_the_answer_names() {
+        let mut edit = call(1, "a", "tool_use", r#"{"old_string":"long and cu"#);
+        edit["tool_name"] = "Edit".into();
+        edit["is_cut"] = true.into();
+        let shown = |edit: &Value| {
+            let p = part(vec![edit.clone()], vec![]);
+            p.items[0].call().unwrap().text.clone()
+        };
+        assert_eq!(shown(&edit), "");
+        edit["target_path"] = "/w/src/main.rs".into();
+        assert_eq!(shown(&edit), "src/main.rs");
     }
 
     #[test]

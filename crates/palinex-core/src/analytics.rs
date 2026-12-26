@@ -245,6 +245,9 @@ pub struct EventItem {
     pub full_len: Option<i64>,
     /// The same id is on a tool call and on its result.
     pub tool_call_id: Option<String>,
+    /// The file that a call changes, when `content` ends before its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1225,7 +1228,53 @@ fn read_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventItem> {
         is_cut: r.get(11)?,
         full_len: r.get(12)?,
         tool_call_id: r.get(13)?,
+        target_path: None,
     })
+}
+
+/// The arguments that name the file of a call.
+const FILE_KEYS: [&str; 10] = [
+    "file_path",
+    "filePath",
+    "TargetFile",
+    "targetFile",
+    "target_file",
+    "AbsolutePath",
+    "relativeWorkspacePath",
+    "path",
+    "Path",
+    "notebook_path",
+];
+/// Arguments longer than this are not read only for the name of the file.
+const LONGEST_ARGUMENTS: i64 = 400_000;
+
+/// The file that a call changes. Agents can write a long new text before the
+/// name, and then the stored start of the arguments does not have it.
+fn target_path(conn: &Connection, event: &EventItem) -> Result<Option<String>> {
+    let tool = event.tool_name.as_deref().unwrap_or("").to_lowercase();
+    let changes = ["edit", "replace", "write", "create_file"];
+    let start = event.content.as_deref().unwrap_or("");
+    if !event.is_cut
+        || event.event_type != "tool_use"
+        || event.full_len.unwrap_or(0) >= LONGEST_ARGUMENTS
+        || !changes.iter().any(|word| tool.contains(word))
+        || FILE_KEYS
+            .iter()
+            .any(|key| start.contains(&format!("\"{key}\"")))
+    {
+        return Ok(None);
+    }
+    let Some(text) = crate::adapters::store::full_text(conn, event.id)? else {
+        return Ok(None);
+    };
+    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    Ok(FILE_KEYS
+        .iter()
+        .filter_map(|key| arguments.get(key)?.as_str())
+        .find(|path| !path.trim().is_empty())
+        .map(String::from))
 }
 
 /// Results of the calls on a page that come after the page. Agents run calls
@@ -1342,6 +1391,9 @@ pub fn get_session_detail_paginated(
     detail.events = stmt
         .query_map(params![session_id, limit, offset], read_event)?
         .collect::<Result<Vec<_>, _>>()?;
+    for event in &mut detail.events {
+        event.target_path = target_path(conn, event)?;
+    }
     detail.has_more_events = offset.saturating_add(detail.events.len() as i64) < detail.event_total;
     if detail.has_more_events {
         detail.later_results = later_results(conn, session_id, &detail.events)?;

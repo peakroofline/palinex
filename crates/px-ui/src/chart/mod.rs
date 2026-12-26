@@ -202,6 +202,7 @@ impl<'a> Usage<'a> {
 
         let summary = self.summary(&totals);
         let hover = Hover::of(key, data.series.len());
+        let labels: &[String] = if self.below { &data.labels } else { &[] };
         hover.show(hover::Shown {
             style,
             count,
@@ -218,14 +219,11 @@ impl<'a> Usage<'a> {
                 .map(|((s, name), values)| (name.clone(), s.color, values.clone()))
                 .collect(),
             format: data.format.clone(),
-            labels: if self.below {
-                data.labels
-                    .iter()
-                    .map(|l| (l.as_str().into(), wide(l)))
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            labels: labels.iter().map(|l| l.as_str().into()).collect(),
+            widest: labels
+                .iter()
+                .max_by_key(|l| l.chars().count())
+                .map_or(0.0, |l| wide(l)),
             ink: t.muted,
             ring: t.surface,
         });
@@ -548,6 +546,50 @@ mod tests {
             Some("Wed 6 tokens, Pi 4 tokens, Codex 2 tokens".into())
         );
         assert_eq!(rt.state.0.get(), built);
+    }
+
+    #[test]
+    fn a_year_of_days_has_labels_that_do_not_touch_and_a_read_out_for_each_day() {
+        fn year(built: &Built, _: &mut Cx<Built>) -> El {
+            let month = |d: usize| ["Jan", "September", "May"][d / 31 % 3];
+            let days = |head: &'static str| {
+                (0..365).map(move |d| format!("{head}{} {}", month(d), d % 31 + 1))
+            };
+            let data = Data {
+                labels: days("").collect(),
+                series: vec![Series {
+                    name: "Codex".into(),
+                    color: Color::WHITE,
+                    values: (0..365).map(|d| d as f32).collect(),
+                }],
+                format: Rc::new(|v| format!("{v} tokens")),
+            };
+            let heads: Vec<String> = days("Day of ").collect();
+            *built.1.borrow_mut() = Some(Hover::of("year", 1));
+            el().size(900.0, 300.0).child(
+                Usage::new("year", &data)
+                    .heads(&heads)
+                    .height(300.0)
+                    .build(&Theme::build(true, false)),
+            )
+        }
+        let mut rt = Runtime::new(Built::default(), year, (900.0, 300.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let hover = rt.state.1.borrow().clone().unwrap();
+        let labels = hover.labels();
+        assert!((4..=hover::LABELS).contains(&labels.len()), "{labels:?}");
+        for pair in labels.windows(2) {
+            let wide = rune::text::measure(&pair[0].0, &[], label_font(), None).0;
+            assert!(pair[0].1 + wide < pair[1].1, "{pair:?}");
+        }
+        rt.pointer_move(898.0, 100.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            hover.shown(),
+            Some("Day of May 24 364 tokens, Codex 364 tokens".into())
+        );
     }
 
     #[test]

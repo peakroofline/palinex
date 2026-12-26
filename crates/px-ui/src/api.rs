@@ -54,6 +54,12 @@ impl Mailbox {
 
     pub fn set_waker(&self, waker: Waker) {
         let _ = self.0.waker.set(waker);
+        // An answer can arrive before the window is there.
+        if let Some(waker) = self.0.waker.get()
+            && !self.0.waiting.lock().unwrap().is_empty()
+        {
+            waker();
+        }
     }
 
     pub(crate) fn take(&self) -> Vec<Update> {

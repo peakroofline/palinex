@@ -143,7 +143,22 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
         _ => "Loading hourly usage…".into(),
     });
     let lines = app.prefs.chart_style == "lines";
-    page.push(usage_card(t, &o, &u, s, lines, note).key("usage"));
+    let sorted = |names: &HashSet<String>| {
+        let mut names: Vec<String> = names.iter().cloned().collect();
+        names.sort();
+        names
+    };
+    let version = (
+        u.version,
+        o.total_sessions,
+        lines,
+        (s.group as usize, s.metric as usize),
+        (sorted(&s.open), sorted(&s.hidden)),
+        &note,
+    );
+    page.push(kept(t, "home usage card", version, || {
+        usage_card(t, &o, &u, s, lines, note.clone()).key("usage")
+    }));
     page.push(kept(t, "home totals", Rc::as_ptr(&o) as usize, || {
         totals(t, &o)
     }));

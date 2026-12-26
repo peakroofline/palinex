@@ -1,24 +1,16 @@
 //! What a session is: title, facts, linked sessions and what to do with it.
 
+use px_ui::data::{Project, Status};
 use px_ui::route::{CompareTab, NewTask, ReplayProject, WorkTab};
 use px_ui::theme::size;
 use px_ui::widgets::{self, Look};
 use px_ui::{App, Route, Theme, fmt, models};
 use rune::{El, TextStyle, col, el, row, text};
-use serde::Deserialize;
 
-use crate::Status;
 use crate::events::{Session, heading};
 use crate::raven;
 use crate::state::{Transcript, get_mut};
 use crate::transcript::text_link;
-
-#[derive(Deserialize)]
-struct Project {
-    id: i64,
-    name: String,
-    root_path: Option<String>,
-}
 
 /// Sessions of one thread have one title, so the agent tells them apart.
 fn linked_title(status: &Status, source: &str, title: &str, kind: Option<&str>) -> String {

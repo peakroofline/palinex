@@ -236,16 +236,13 @@ fn item_row(t: &Rc<Theme>, s: &Transcript, item: &Arc<Item>) -> El {
     let current = s.find.current() == Some(key);
     let marked = s.marked.as_deref() == Some(key);
     let mut h = DefaultHasher::new();
-    let busy = [Side::Input, Side::Result]
-        .map(|side| !s.busy.is_empty() && s.busy.contains(&(key.to_string(), side)));
     (
         item.hash,
         t.dark,
         &s.find.query,
         current,
         marked,
-        busy,
-        s.names.get(key),
+        s.busy(key),
     )
         .hash(&mut h);
     if let Some(p) = panes {
@@ -256,8 +253,9 @@ fn item_row(t: &Rc<Theme>, s: &Transcript, item: &Arc<Item>) -> El {
             s.raw.contains(key),
         )
             .hash(&mut h);
-        [Side::Input, Side::Result]
-            .map(|side| s.full.contains_key(&(key.to_string(), side)))
+        s.full
+            .get(key)
+            .map(|full| full.each_ref().map(Option::is_some))
             .hash(&mut h);
     }
     (&s.id, panes.is_some()).hash(&mut h);
@@ -306,7 +304,7 @@ pub fn text_link(
 }
 
 fn show_all(s: &Transcript, item: &Item, side: Side, body: &Body) -> String {
-    if s.busy.contains(&(item.key.clone(), side)) {
+    if s.busy(&item.key)[side as usize] {
         return "Loading…".into();
     }
     match body.full_len {
@@ -460,7 +458,7 @@ fn note(t: &Theme, s: &Transcript, item: &Item, n: &Note, current: bool) -> El {
 fn call(t: &Rc<Theme>, s: &Transcript, item: &Item, c: &Call, current: bool) -> El {
     let panes = s.opened.get(&item.key);
     let (id, key) = (s.id.clone(), item.key.clone());
-    let words = s.names.get(&item.key).unwrap_or(&c.text);
+    let words = &c.text;
     let kind = if c.kind.is_empty() { &c.name } else { c.kind };
     let mut line = row()
         .key("toggle")

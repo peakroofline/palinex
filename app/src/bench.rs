@@ -242,14 +242,20 @@ fn page_name(route: &Route) -> &'static str {
 pub fn built(app: &App) {
     if is_on() {
         let ready = app.api.is_connected() && !app.api.is_loading();
-        RUN.with_borrow_mut(|run| {
+        let first = RUN.with_borrow_mut(|run| {
+            let first = ready && !run.data && run.complete.is_none();
             run.page = Some((page_name(&app.route), ready));
             run.complete = if ready {
                 run.complete.or(Some(Instant::now()))
             } else {
                 None
             };
+            first
         });
+        // `poll` watches that this page is drawn.
+        if first {
+            wake();
+        }
     }
 }
 
@@ -271,6 +277,16 @@ fn wake() {
 fn frame(frame: &FrameEncoded) {
     if frame.outcome() == FrameOutcome::Skipped {
         RUN.with_borrow_mut(|run| run.covered = frame.skipped() == Some(FrameSkip::Covered));
+    }
+    // An unchanged frame has nothing new to draw: the page is already on the
+    // screen. Without glass, the last answer of a page often changes nothing.
+    let unchanged = frame.outcome() == FrameOutcome::Unchanged;
+    if unchanged {
+        RUN.with_borrow_mut(|run| {
+            if run.first_frame {
+                page_shown(run, frame.at());
+            }
+        });
     }
     if frame.outcome() != FrameOutcome::Drawn {
         return;
@@ -295,16 +311,30 @@ fn frame(frame: &FrameEncoded) {
             write(line, id_of(step.as_ref()));
         }
         run.drawn = Some(at);
-        if let Some((page, true)) = run.page && let Some(since) = run.waits.take() {
-            if page == "home" && !run.data { mark("first_data", at, json!({})) }
-            run.data = true;
-            let mut extra = json!({ "page": page });
-            if let Some(since) = since { extra["since_go_ms"] = json!(round(at.saturating_duration_since(since))) }
-            if let (Some(all), Value::Object(id)) = (extra.as_object_mut(), id_of(step.as_ref())) { all.extend(id) }
-            mark("page_ready", at, extra);
-            wake();
-        }
+        page_shown(run, at);
     });
+}
+
+/// The page is on the screen. Says so once, when all its data is there.
+fn page_shown(run: &mut Run, at: Instant) {
+    let Some((page, true)) = run.page else { return };
+    let Some(since) = run.waits.take() else {
+        return;
+    };
+    if page == "home" && !run.data {
+        mark("first_data", at, json!({}));
+    }
+    run.data = true;
+    let mut extra = json!({ "page": page });
+    if let Some(since) = since {
+        extra["since_go_ms"] = json!(round(at.saturating_duration_since(since)));
+    }
+    let step = run.now.as_ref().map(|now| &now.step);
+    if let (Some(all), Value::Object(id)) = (extra.as_object_mut(), id_of(step)) {
+        all.extend(id);
+    }
+    mark("page_ready", at, extra);
+    wake();
 }
 
 fn id_of(step: Option<&Step>) -> Value {
@@ -317,6 +347,22 @@ fn id_of(step: Option<&Step>) -> Value {
 /// Runs the steps. True when the view must build again.
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let start = RUN.with_borrow_mut(|run| {
+        // The first page is complete, but Windows does not draw it.
+        if !run.data
+            && run.waits.is_some()
+            && let Some(at) = run.complete
+        {
+            let left = UNDRAWN.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                run.waits = None;
+                run.data = true;
+                let extra = json!({ "drawn": false, "covered": run.covered });
+                mark("first_data", at, extra.clone());
+                mark("page_ready", at, extra);
+            } else {
+                tx.wake_after(left);
+            }
+        }
         // A click changes the page too.
         if run.route.as_ref() != Some(&app.route) {
             let first = run.route.replace(app.route.clone()).is_none();

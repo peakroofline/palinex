@@ -9,12 +9,12 @@ mod updates;
 
 use std::collections::HashSet;
 
+use px_ui::data::Status;
 use px_ui::theme::size;
 use px_ui::widgets;
 use px_ui::{App, Screen, Theme};
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::Switch;
-use serde::Deserialize;
 
 pub use keys::forget_keys;
 pub use updates::{UpdateInfo, UpdateState, updates_by_itself};
@@ -40,15 +40,6 @@ pub struct SettingsState {
 
 fn state(app: &mut App) -> &mut SettingsState {
     app.slot_mut()
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Status {
-    version: String,
-    db_path: String,
-    sources: Vec<sources::Source>,
-    wsl: Vec<sources::Distro>,
 }
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {

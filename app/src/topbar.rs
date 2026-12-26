@@ -6,9 +6,8 @@ use px_ui::glass::{self, Level};
 use px_ui::route::Section;
 use px_ui::theme::size;
 use px_ui::widgets::{self, Look};
-use px_ui::{App, Route, Theme, api, icons, motion};
+use px_ui::{App, Route, Theme, icons, motion};
 use rune::{El, Tx, el, memo, row, text};
-use serde::Deserialize;
 
 use crate::shell::{EDGE, Engine, Shell};
 use crate::{scan, sidebar, updates};
@@ -25,32 +24,9 @@ fn title(route: &Route) -> (&'static str, &'static str) {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Session {
-    session: Name,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Name {
-    title: Option<String>,
-}
-
 pub fn view(app: &App, shell: &Shell, t: &Rc<Theme>, left: f32, narrow: bool, minute: u64) -> El {
     let session = match &app.route {
-        Route::Session(id) => {
-            let name = app.query::<Session>(&format!(
-                "/api/sessions/{}?limit=1&offset=0",
-                api::encode(id)
-            ));
-            Some(
-                name.data
-                    .and_then(|d| d.session.title.clone())
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| id.clone()),
-            )
-        }
+        Route::Session(id) => Some(px_session::title(app, id).unwrap_or_else(|| id.clone())),
         _ => None,
     };
     let state = if shell.rescanning {

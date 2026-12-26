@@ -6,6 +6,7 @@ mod opportunities;
 mod patterns;
 
 use px_ui::api::params;
+use px_ui::data::{Project, Status};
 use px_ui::route::{DoctorTab, SessionJump, WorkFilter, WorkTab};
 use px_ui::theme::size;
 use px_ui::widgets;
@@ -56,34 +57,6 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> Screen {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(crate) struct Project {
-    pub id: i64,
-    pub name: String,
-    pub last_active: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Source {
-    name: String,
-    display_name: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Scan {
-    scanning: bool,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Status {
-    sources: Vec<Source>,
-    background_scan: Option<Scan>,
-}
-
 pub(crate) fn projects(app: &App) -> Vec<(String, String)> {
     let known = app.query::<Vec<Project>>("/api/projects").data;
     std::iter::once((String::new(), "All projects".into()))
@@ -123,7 +96,7 @@ pub(crate) fn source_label(app: &App, name: &str) -> String {
 pub(crate) fn scanning(app: &App) -> bool {
     app.query::<Status>("/api/status")
         .data
-        .is_some_and(|s| s.background_scan.as_ref().is_some_and(|s| s.scanning))
+        .is_some_and(|s| s.scanning())
 }
 
 /// The filters of Patterns and Opportunities.

@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
+use px_ui::data::Status;
 use px_ui::theme::{digits, size};
 use px_ui::widgets::{self, Look};
 use px_ui::{App, Route, Theme, api, float, fmt, icons, models};
 use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
 use rune_kit::{ScrollBar, TextInput};
 
-use crate::Status;
 use crate::events::Session;
 use crate::state::State;
 
@@ -132,7 +132,7 @@ pub fn view(app: &App, t: &Rc<Theme>, picked: &str, layer: &mut Vec<El>) -> El {
         status
             .sources
             .iter()
-            .map(|s| (s.name.clone(), status.label(&s.name))),
+            .map(|s| (s.name.clone(), status.label(&s.name).to_string())),
     );
     let sorts: Vec<_> = SORTS
         .iter()
@@ -262,7 +262,7 @@ pub fn view(app: &App, t: &Rc<Theme>, picked: &str, layer: &mut Vec<El>) -> El {
             let labels: HashMap<String, String> = status
                 .sources
                 .iter()
-                .map(|s| (s.name.clone(), status.label(&s.name)))
+                .map(|s| (s.name.clone(), status.label(&s.name).to_string()))
                 .collect();
             let open = l.open.clone();
             let current = rows.iter().position(|r| r.s.id == picked);

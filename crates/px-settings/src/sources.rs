@@ -1,57 +1,22 @@
 //! The agents: which ones Palinex reads, and how to remove what it read.
 
 use px_ui::api::encode;
+use px_ui::data::{Distro, Source, Status};
 use px_ui::widgets::{self, Look};
 use px_ui::{App, Theme, float, fmt};
 use rune::{El, col, el, row};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{SettingsState, Status, link, mono, note, small, state, switch};
+use crate::{SettingsState, link, mono, note, small, state, switch};
 
-#[derive(Deserialize, Default, Clone)]
-#[serde(default)]
-pub struct Source {
-    name: String,
-    display_name: String,
-    root_path: String,
-    detected: bool,
-    enabled: bool,
-    sessions: i64,
-    last_scanned_at: Option<String>,
-}
-
-impl Source {
-    fn label(&self) -> &str {
-        if self.display_name.is_empty() {
-            &self.name
-        } else {
-            &self.display_name
-        }
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct Distro {
-    name: String,
-    running: bool,
-}
-
-impl Distro {
-    fn state(&self, sources: &[Source]) -> &'static str {
-        let folder = format!("/{}/", self.name);
-        if self.running {
-            "Running. Each scan reads it."
-        } else if sources.iter().any(|s| {
-            s.root_path
-                .lines()
-                .any(|p| p.replace('\\', "/").contains(&folder))
-        }) {
-            "Stopped. Its earlier sessions stay in Palinex."
-        } else {
-            "Stopped. Not read yet."
-        }
+fn wsl_state(distro: &Distro, status: &Status) -> &'static str {
+    if distro.running {
+        "Running. Each scan reads it."
+    } else if status.has_read(distro) {
+        "Stopped. Its earlier sessions stay in Palinex."
+    } else {
+        "Stopped. Not read yet."
     }
 }
 
@@ -76,7 +41,7 @@ pub fn view(t: &Theme, st: &Status, s: &SettingsState, page: &mut Vec<El>, layer
                 .gap(12.0)
                 .center_y()
                 .child(widgets::body(t, d.name.clone()))
-                .child(small(t, d.state(&st.sources)).grow(1.0).w(0.0));
+                .child(small(t, wsl_state(d, st)).grow(1.0).w(0.0));
             if !d.running {
                 line = line.child(
                     widgets::button(
@@ -292,19 +257,24 @@ mod tests {
 
     #[test]
     fn a_stopped_system_that_was_read_keeps_its_sessions() {
-        let read = [Source {
-            root_path: "C:\\x\nT:\\wsl\\Ubuntu\\home".into(),
+        let status = |root_path: &str| Status {
+            sources: vec![Source {
+                root_path: root_path.into(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
+        let read = status("C:\\x\nT:\\wsl\\Ubuntu\\home");
         let d = |running| Distro {
             name: "Ubuntu".into(),
             running,
         };
         assert_eq!(
-            d(false).state(&read),
+            wsl_state(&d(false), &read),
             "Stopped. Its earlier sessions stay in Palinex."
         );
-        assert_eq!(d(false).state(&[]), "Stopped. Not read yet.");
-        assert_eq!(d(true).state(&[]), "Running. Each scan reads it.");
+        let new = status("");
+        assert_eq!(wsl_state(&d(false), &new), "Stopped. Not read yet.");
+        assert_eq!(wsl_state(&d(true), &new), "Running. Each scan reads it.");
     }
 }

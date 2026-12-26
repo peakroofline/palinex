@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+pub use px_ui::data::{Project, Status};
 use px_ui::{App, Route, WorkFilter};
 use rune::{TextEdit, Tx};
 use serde::Deserialize;
@@ -32,41 +33,6 @@ pub struct Remove {
     pub project: Project,
     pub busy: bool,
     pub error: Option<String>,
-}
-
-#[derive(Clone, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct Project {
-    pub id: i64,
-    pub name: String,
-    pub root_path: Option<String>,
-    pub sessions: i64,
-    pub total_tokens: f64,
-    pub last_active: Option<String>,
-    pub primary_language: Option<String>,
-}
-
-/// The parts of `/api/status` that this page reads.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub struct Status {
-    sources: Vec<Source>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Source {
-    name: String,
-    display_name: String,
-}
-
-impl Status {
-    pub fn label(&self, source: &str) -> String {
-        self.sources
-            .iter()
-            .find(|s| s.name == source && !s.display_name.is_empty())
-            .map_or_else(|| source.to_string(), |s| s.display_name.clone())
-    }
 }
 
 pub fn work(app: &mut App) -> &mut Work {

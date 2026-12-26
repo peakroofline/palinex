@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::api::{ApiError, Query};
 use crate::app::App;
+use crate::data::Project;
 use crate::fmt;
 use crate::route::Route;
 
@@ -109,13 +110,6 @@ struct Diagnostic {
     summary: String,
     recommendation: String,
     evidence_refs: Vec<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Project {
-    id: i64,
-    name: String,
 }
 
 const FIXES: &str = "/api/remediation?limit=100";
@@ -526,10 +520,12 @@ mod tests {
             Project {
                 id: 1,
                 name: "acme-api".into(),
+                ..Project::default()
             },
             Project {
                 id: 2,
                 name: "py-billing".into(),
+                ..Project::default()
             },
         ];
         let fixes: Fixes =
@@ -621,6 +617,7 @@ mod tests {
         let projects = [Project {
             id: 1,
             name: "acme-api".into(),
+            ..Project::default()
         }];
         let of = |text: &str| plain(text, &projects);
         assert_eq!(

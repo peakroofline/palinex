@@ -292,12 +292,11 @@ fn patch_files(patch: &str) -> Vec<&str> {
 pub struct Summary {
     pub kind: &'static str,
     pub text: String,
-    /// The cut arguments end before the name of the file.
-    pub no_file: bool,
 }
 
-/// One line that says what a call did.
-pub fn summarize(name: &str, content: &str, cwd: &str) -> Summary {
+/// One line that says what a call did. `file` is its file when the cut
+/// arguments end before the name.
+pub fn summarize(name: &str, content: &str, cwd: &str, file: Option<&str>) -> Summary {
     let kind = kind_of(name);
     let args = parse(content);
     let pick = |keys: &[&str]| args.as_ref().map_or_else(String::new, |a| a.pick(keys));
@@ -306,7 +305,6 @@ pub fn summarize(name: &str, content: &str, cwd: &str) -> Summary {
     let done = |text: &str| Summary {
         kind,
         text: one_line(text),
-        no_file: false,
     };
     if kind == "Edit" {
         let patch = or(pick(PATCH), plain);
@@ -320,7 +318,6 @@ pub fn summarize(name: &str, content: &str, cwd: &str) -> Summary {
             return Summary {
                 kind,
                 text: short_path(first, cwd) + &more,
-                no_file: false,
             };
         }
     }
@@ -349,8 +346,7 @@ pub fn summarize(name: &str, content: &str, cwd: &str) -> Summary {
     if matches!(kind, "Edit" | "Write") && args.is_some() {
         return Summary {
             kind,
-            text: String::new(),
-            no_file: true,
+            text: file.map_or_else(String::new, |f| short_path(f, cwd)),
         };
     }
     let any = [COMMAND, QUERY, &["url"], TASK]
@@ -557,7 +553,7 @@ mod tests {
     use super::*;
 
     fn line(name: &str, content: &str) -> (String, String) {
-        let s = summarize(name, content, "/work/app");
+        let s = summarize(name, content, "/work/app", None);
         (s.kind.to_string(), s.text)
     }
 
@@ -596,7 +592,8 @@ mod tests {
             line("Read", r#"{"file_path":"file:///C:/x/y.rs"}"#),
             own("Read", "C:/x/y.rs")
         );
-        assert!(summarize("Edit", r#"{"old_string":"abc"#, "").no_file);
+        let cut = summarize("Edit", r#"{"old_string":"abc"#, "/w", Some("/w/a.rs"));
+        assert_eq!(cut.text, "a.rs");
     }
 
     #[test]

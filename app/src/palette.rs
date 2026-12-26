@@ -3,6 +3,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use px_ui::data::Project;
 use px_ui::glass::{self, Level};
 use px_ui::route::SessionJump;
 use px_ui::theme::size;
@@ -17,16 +18,6 @@ use crate::sidebar::keycap;
 
 const HINT: &str = "Search projects, sessions and fixes…";
 const WIDTH: f32 = 640.0;
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct Project {
-    id: i64,
-    name: Option<String>,
-    root_path: Option<String>,
-    primary_language: Option<String>,
-    sessions: i64,
-}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -126,9 +117,8 @@ fn matching(all: &[Project], query: &str) -> Vec<Project> {
         return Vec::new();
     }
     let fits = |p: &&Project| {
-        let place = [&p.name, &p.root_path, &p.primary_language]
-            .map(|s| s.as_deref().unwrap_or("").to_lowercase())
-            .join(" ");
+        let more = [&p.root_path, &p.primary_language].map(|s| s.as_deref().unwrap_or(""));
+        let place = [&p.name, more[0], more[1]].join(" ").to_lowercase();
         words.iter().all(|word| place.contains(word))
     };
     all.iter().filter(fits).take(6).cloned().collect()
@@ -353,17 +343,12 @@ fn results(t: &Theme, palette: &Palette, agent: impl Fn(&str) -> String) -> El {
             p.root_path.as_deref().unwrap_or(""),
             fmt::count(p.sessions, "session")
         );
-        entry(
-            t,
-            format!("project {i}"),
-            p.name.as_deref().unwrap_or("Project"),
-            meta,
-            false,
+        entry(t, format!("project {i}"), &p.name, meta, false).on_press(
+            move |app: &mut App, tx: &mut Tx| {
+                close(app, tx);
+                app.go(Route::project(id))
+            },
         )
-        .on_press(move |app: &mut App, tx: &mut Tx| {
-            close(app, tx);
-            app.go(Route::project(id))
-        })
     }));
     let state = match &palette.state {
         State::Initial => note("Type to search projects, sessions and fixes.".into()),
@@ -557,7 +542,7 @@ mod tests {
     #[test]
     fn every_word_must_match_a_project() {
         let project = |name: &str, path: &str| Project {
-            name: Some(name.into()),
+            name: name.into(),
             root_path: Some(path.into()),
             ..Default::default()
         };
@@ -565,7 +550,7 @@ mod tests {
         let names = |q: &str| {
             matching(&all, q)
                 .into_iter()
-                .filter_map(|p| p.name)
+                .map(|p| p.name)
                 .collect::<Vec<_>>()
         };
         assert_eq!(names("WORK sho"), ["Shop"]);

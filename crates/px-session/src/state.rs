@@ -53,6 +53,9 @@ pub enum Side {
     Result,
 }
 
+/// A complete text, with the length that it was loaded for.
+pub type Full = Option<(Option<i64>, Arc<str>)>;
+
 /// A text of an opened call, ready to draw.
 pub struct Pane {
     pub text: String,
@@ -187,11 +190,10 @@ pub struct Transcript {
     head: Option<Rc<Part>>,
     pub opened: HashMap<String, Panes>,
     pub raw: HashSet<String>,
-    /// Complete texts, with the length they were loaded for.
-    pub full: HashMap<(String, Side), (Option<i64>, Arc<str>)>,
-    pub busy: HashSet<(String, Side)>,
-    /// Files of edits whose arguments are cut before the name.
-    pub names: HashMap<String, String>,
+    /// Complete texts, by row and `Side`.
+    pub full: HashMap<String, [Full; 2]>,
+    /// By row and `Side`: a complete text is on its way.
+    pub busy: HashMap<String, [bool; 2]>,
     pub find: Find,
     /// The row that a link leads to.
     pub marked: Option<String>,
@@ -228,8 +230,7 @@ impl Transcript {
             opened: HashMap::new(),
             raw: HashSet::new(),
             full: HashMap::new(),
-            busy: HashSet::new(),
-            names: HashMap::new(),
+            busy: HashMap::new(),
             find: Find::default(),
             marked: None,
             jump: None,
@@ -252,10 +253,13 @@ impl Transcript {
     }
 
     pub fn full(&self, key: &str, side: Side, body: &Body) -> Option<&Arc<str>> {
-        self.full
-            .get(&(key.to_string(), side))
-            .filter(|(len, _)| *len == body.full_len)
-            .map(|(_, text)| text)
+        let (len, text) = self.full.get(key)?[side as usize].as_ref()?;
+        (*len == body.full_len).then_some(text)
+    }
+
+    /// For each `Side`: its complete text is on its way.
+    pub fn busy(&self, key: &str) -> [bool; 2] {
+        self.busy.get(key).copied().unwrap_or_default()
     }
 
     /// The text of an event: the start of it, or all of it after a load.
@@ -500,7 +504,6 @@ fn landed(app: &mut App, id: &str, answer: Result<Part, ApiError>, tx: &mut Tx) 
     }
     if first || done {
         go_to_jump(app, id, tx);
-        name_files(app, id);
     }
     if done {
         grow(app, id);
@@ -670,20 +673,20 @@ pub fn load_full(app: &mut App, id: &str, key: &str, side: Side) {
     let Some(b) = t.item(key).and_then(|i| body(i, side).cloned()) else {
         return;
     };
-    let place = (key.to_string(), side);
-    if !t.is_partial(key, side, &b) || !t.busy.insert(place.clone()) {
+    if !t.is_partial(key, side, &b) || t.busy(key)[side as usize] {
         return;
     }
-    let own = id.to_string();
+    let (own, key) = (id.to_string(), key.to_string());
+    t.busy.entry(key.clone()).or_default()[side as usize] = true;
     app.api.get::<FullText>(
         format!("/api/events/{}/body", b.event),
         move |app, tx, answer| {
             let Some(t) = get_mut(app, &own) else { return };
-            t.busy.remove(&place);
+            t.busy.entry(key.clone()).or_default()[side as usize] = false;
             match answer {
                 Ok(answer) => {
-                    let key = place.0.clone();
-                    t.full.insert(place, (b.full_len, answer.text.into()));
+                    let full = t.full.entry(key.clone()).or_default();
+                    full[side as usize] = Some((b.full_len, answer.text.into()));
                     if t.opened.contains_key(&key) {
                         t.open_panes(&key);
                     }
@@ -696,40 +699,6 @@ pub fn load_full(app: &mut App, id: &str, key: &str, side: Side) {
             }
         },
     );
-}
-
-/// The start of a long edit does not always hold the name of the file.
-fn name_files(app: &mut App, id: &str) {
-    let Some(t) = get(app, id) else { return };
-    let cwd = t.facts.cwd.clone().unwrap_or_default();
-    let wanted: Vec<_> = t
-        .items
-        .iter()
-        .filter_map(|i| {
-            let call = i
-                .call()
-                .filter(|c| c.no_file && !t.names.contains_key(&i.key))?;
-            let body = call
-                .call
-                .as_ref()
-                .filter(|b| b.cut && b.full_len.unwrap_or(0) < 400_000)?;
-            Some((i.key.clone(), call.name.clone(), body.event))
-        })
-        .take(200)
-        .collect();
-    for (key, name, event) in wanted {
-        let (own, cwd) = (id.to_string(), cwd.clone());
-        app.api.get::<FullText>(
-            format!("/api/events/{event}/body"),
-            move |app, _, answer| {
-                let (Ok(answer), Some(t)) = (answer, get_mut(app, &own)) else {
-                    return;
-                };
-                t.names
-                    .insert(key, calls::summarize(&name, &answer.text, &cwd).text);
-            },
-        );
-    }
 }
 
 #[cfg(test)]

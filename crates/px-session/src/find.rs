@@ -11,7 +11,7 @@ use px_ui::App;
 use rune::{TextEdit, Tx};
 
 use crate::events::{Item, Kind};
-use crate::state::{self, get, get_mut};
+use crate::state::{self, Full, get, get_mut};
 
 #[derive(Default)]
 pub struct Find {
@@ -89,10 +89,11 @@ pub fn changed(app: &mut App, id: &str) {
             return;
         };
         let (query, items) = (t.find.edit.text.trim().to_lowercase(), t.items.clone());
-        let mut full: HashMap<String, Vec<Arc<str>>> = HashMap::new();
-        for ((key, _), (_, text)) in &t.full {
-            full.entry(key.clone()).or_default().push(text.clone());
-        }
+        let texts = |(key, full): (&String, &[Full; 2])| -> (String, Vec<Arc<str>>) {
+            let known = full.iter().flatten().map(|(_, text)| Arc::clone(text));
+            (key.clone(), known.collect())
+        };
+        let full: HashMap<String, Vec<Arc<str>>> = t.full.iter().map(texts).collect();
         app.api.spawn(
             move || {
                 let hits = hits(&items, &full, &query);

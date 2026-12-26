@@ -199,7 +199,7 @@ fn project(t: &Theme, p: &Project) -> El {
 
 fn hit(t: &Theme, h: &Hit, status: &Status) -> El {
     let title = heading(h.session_title.as_deref().unwrap_or(&h.session_id));
-    let mut facts = vec![status.label(&h.source_name)];
+    let mut facts = vec![status.label(&h.source_name).to_string()];
     facts.extend(h.project_name.clone());
     facts.extend(h.primary_model.clone());
     facts.extend(h.started_at.as_deref().map(fmt::short_date));

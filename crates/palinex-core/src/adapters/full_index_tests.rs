@@ -955,6 +955,51 @@ fn only_a_changed_event_gets_a_new_row() {
 }
 
 #[test]
+fn a_cut_edit_names_its_file_in_the_session() {
+    let conn = &mut memory_db();
+    let mut session = ParsedSession::new("s1", "pi");
+    session.cwd = Some("/work/demo".into());
+    let call = |seq, tool: &str, arguments: String| {
+        let mut event = ParsedEvent::new(seq, "assistant", "tool_use", arguments);
+        event.tool_name = Some(tool.into());
+        event
+    };
+    let text = "x".repeat(9_000);
+    session.events = vec![
+        call(
+            0,
+            "edit",
+            format!(r#"{{"old":"{text}","path":"src/a.rs"}}"#),
+        ),
+        call(
+            1,
+            "write",
+            format!(r#"{{"path":"b.rs","content":"{text}"}}"#),
+        ),
+        call(
+            2,
+            "bash",
+            format!(r#"{{"command":"{text}","path":"c.rs"}}"#),
+        ),
+        call(3, "edit", r#"{"old":"x","path":"d.rs"}"#.into()),
+        call(4, "edit", format!(r#"{{"old":"{text}"}}"#)),
+    ];
+    save(conn, &session);
+    let id: String = conn
+        .query_row("SELECT id FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    let detail = crate::analytics::get_session_detail(conn, &id)
+        .unwrap()
+        .unwrap();
+    let files: Vec<_> = detail
+        .events
+        .iter()
+        .map(|e| e.target_path.as_deref())
+        .collect();
+    assert_eq!(files, [Some("src/a.rs"), None, None, None, None]);
+}
+
+#[test]
 fn an_index_of_an_older_version_gets_the_full_text_in_the_same_row() {
     let conn = &mut memory_db();
     let mut session = ParsedSession::new("s1", "pi");

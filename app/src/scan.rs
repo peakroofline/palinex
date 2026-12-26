@@ -2,53 +2,12 @@
 
 use std::time::Duration;
 
+use px_ui::data::Status;
 use px_ui::{ApiError, App, fmt};
 use rune::Tx;
 use serde::Deserialize;
 
 use crate::shell::Shell;
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Status {
-    pub background_scan: Background,
-    pub sources: Vec<Source>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Background {
-    pub scanning: bool,
-    pub first_scan: bool,
-    pub last_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Source {
-    pub name: String,
-    pub display_name: String,
-    pub sessions: u64,
-    pub last_scanned_at: Option<String>,
-}
-
-impl Status {
-    fn sessions(&self) -> u64 {
-        self.sources.iter().map(|s| s.sessions).sum()
-    }
-
-    pub fn last_scan(&self) -> String {
-        match self
-            .sources
-            .iter()
-            .filter_map(|s| s.last_scanned_at.as_deref())
-            .max()
-        {
-            Some(time) => format!("Last scanned {}", fmt::ago(time)),
-            None => "Not scanned yet".into(),
-        }
-    }
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
