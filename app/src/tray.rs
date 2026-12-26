@@ -66,7 +66,12 @@ pub fn refresh() {
     });
 }
 
-fn menu(state: &State, paused: bool, at_sign_in: bool, update: updates::Update) -> Vec<TrayItem> {
+pub fn menu(
+    state: &State,
+    paused: bool,
+    at_sign_in: bool,
+    update: updates::Update,
+) -> Vec<TrayItem> {
     let runs = matches!(state, State::Running(_));
     let mut menu = match state {
         State::Failed(error) => {
@@ -112,7 +117,7 @@ fn menu(state: &State, paused: bool, at_sign_in: bool, update: updates::Update) 
     menu
 }
 
-fn on_event(desktop: &'static Desktop, event: TrayEvent) {
+pub fn on_event(desktop: &'static Desktop, event: TrayEvent) {
     match event {
         TrayEvent::Activate { token: Some(token) } => desktop.window.activate(token),
         TrayEvent::Activate { token: None } => desktop.window.open(),

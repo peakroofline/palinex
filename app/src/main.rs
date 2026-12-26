@@ -15,6 +15,8 @@ mod topbar;
 mod tray;
 mod updates;
 mod window;
+#[cfg(test)]
+mod window_tests;
 
 use anyhow::Result;
 

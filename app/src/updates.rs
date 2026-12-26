@@ -5,14 +5,15 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use px_settings::{UpdateInfo, UpdateState};
 use px_ui::App;
+use px_ui::api::Mailbox;
 use rune::Tx;
 use velopack::sources::{AutoSource, NoneSource};
-use velopack::{UpdateCheck, UpdateManager, VelopackApp, VelopackAsset};
+use velopack::{UpdateCheck, UpdateManager, VelopackApp};
 
 use crate::desktop::{self, Desktop};
 use crate::shell::Shell;
@@ -32,10 +33,13 @@ pub struct Update {
     pub ready: Option<String>,
 }
 
+/// Starts the installer. It waits until this process ends.
+pub type Install = Box<dyn Fn() -> Result<(), velopack::Error> + Send>;
+
 struct Now {
     shown: Update,
     ask: Option<Sender<()>>,
-    ready: Option<(UpdateManager, VelopackAsset)>,
+    ready: Option<Install>,
 }
 
 static NOW: Mutex<Now> = Mutex::new(Now {
@@ -91,54 +95,66 @@ pub fn start(desktop: &'static Desktop, by_itself: bool) {
     desktop.mailbox.send(|app, _| {
         app.slot_mut::<UpdateInfo>();
     });
+    // The first picture comes before the first question.
+    let first = Duration::from_secs(3);
     let work = move || {
-        // The first picture comes before the first question.
-        let mut wait = Duration::from_secs(3);
-        loop {
-            let by_user = match asked.recv_timeout(wait) {
-                Ok(()) => true,
-                Err(RecvTimeoutError::Timeout) => false,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            wait = EVERY;
-            if state().ready.is_some() || !by_user && !BY_ITSELF.load(Ordering::Relaxed) {
-                continue;
-            }
-            show(desktop, UpdateState::Checking);
-            let answer = look(desktop, &feed);
-            show(
-                desktop,
-                match &answer {
-                    Ok(Some(_)) => UpdateState::Ready,
-                    Ok(None) => UpdateState::Current,
-                    Err(error) => UpdateState::Failed(error.to_string()),
-                },
-            );
-            match answer {
-                Ok(Some(_)) => desktop.mailbox.send(|app, _| self::ask(app)),
-                Ok(None) if by_user => desktop
-                    .mailbox
-                    .send(|app, tx| app.toast("Palinex is up to date.", false, tx)),
-                Err(error) if by_user => {
-                    desktop.mailbox.send(move |app, tx| {
-                        app.toast(
-                            format!("Palinex could not look for updates: {error}"),
-                            true,
-                            tx,
-                        )
-                    });
-                }
-                Err(error) => eprintln!("Palinex could not look for updates: {error}"),
-                Ok(None) => {}
-            }
-        }
+        keep_looking(&asked, first, &desktop.mailbox, || {
+            look(&desktop.mailbox, &feed)
+        })
     };
     let _ = std::thread::Builder::new()
         .name("palinex-updates".into())
         .spawn(work);
 }
 
-fn show(desktop: &Desktop, state: UpdateState) {
+/// Look after `wait`, then at each interval, and when the user asks.
+pub fn keep_looking(
+    asked: &Receiver<()>,
+    mut wait: Duration,
+    mailbox: &Mailbox,
+    look: impl Fn() -> Result<Option<String>, velopack::Error>,
+) {
+    loop {
+        let by_user = match asked.recv_timeout(wait) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        wait = EVERY;
+        if state().ready.is_some() || !by_user && !BY_ITSELF.load(Ordering::Relaxed) {
+            continue;
+        }
+        show(mailbox, UpdateState::Checking);
+        let answer = look();
+        show(
+            mailbox,
+            match &answer {
+                Ok(Some(_)) => UpdateState::Ready,
+                Ok(None) => UpdateState::Current,
+                Err(error) => UpdateState::Failed(error.to_string()),
+            },
+        );
+        match answer {
+            Ok(Some(_)) => mailbox.send(|app, _| self::ask(app)),
+            Ok(None) if by_user => {
+                mailbox.send(|app, tx| app.toast("Palinex is up to date.", false, tx))
+            }
+            Err(error) if by_user => {
+                mailbox.send(move |app, tx| {
+                    app.toast(
+                        format!("Palinex could not look for updates: {error}"),
+                        true,
+                        tx,
+                    )
+                });
+            }
+            Err(error) => eprintln!("Palinex could not look for updates: {error}"),
+            Ok(None) => {}
+        }
+    }
+}
+
+fn show(mailbox: &Mailbox, state: UpdateState) {
     let shown = {
         let mut now = NOW.lock().unwrap();
         now.shown.busy = matches!(state, UpdateState::Checking | UpdateState::Loading(_));
@@ -147,7 +163,7 @@ fn show(desktop: &Desktop, state: UpdateState) {
     if !matches!(state, UpdateState::Loading(_)) {
         tray::refresh();
     }
-    desktop.mailbox.send(move |app, _| {
+    mailbox.send(move |app, _| {
         app.shell_mut::<Shell>().update = shown;
         app.slot_mut::<UpdateInfo>().state = state;
     });
@@ -185,14 +201,15 @@ pub fn act(app: &mut App) -> bool {
 }
 
 /// Download a newer version. Its name, when there is one.
-fn look(desktop: &'static Desktop, feed: &str) -> Result<Option<String>, velopack::Error> {
+fn look(mailbox: &Mailbox, feed: &str) -> Result<Option<String>, velopack::Error> {
     let manager = UpdateManager::new(AutoSource::new(feed), None, None)?;
     let asset = match manager.check_for_updates()? {
         UpdateCheck::UpdateAvailable(update) => {
             let (progress, parts) = mpsc::channel::<i16>();
+            let mailbox = mailbox.clone();
             let shows = std::thread::spawn(move || {
                 for part in parts {
-                    show(desktop, UpdateState::Loading(f32::from(part) / 100.0))
+                    show(&mailbox, UpdateState::Loading(f32::from(part) / 100.0))
                 }
             });
             let loaded = manager.download_updates(&update, Some(progress));
@@ -208,10 +225,31 @@ fn look(desktop: &'static Desktop, feed: &str) -> Result<Option<String>, velopac
         },
     };
     let version = asset.Version.clone();
-    let mut now = NOW.lock().unwrap();
-    now.shown.ready = Some(version.clone());
-    now.ready = Some((manager, asset));
+    downloaded(
+        &version,
+        Box::new(move || {
+            manager.wait_exit_then_apply_updates(&asset, false, true, Vec::<String>::new())
+        }),
+    );
     Ok(Some(version))
+}
+
+pub fn downloaded(version: &str, install: Install) {
+    let mut now = NOW.lock().unwrap();
+    now.shown.ready = Some(version.into());
+    now.ready = Some(install);
+}
+
+/// As at the start of the program. `ask` is `None` in a copy that cannot
+/// update itself.
+#[cfg(test)]
+pub fn start_again(ask: Option<Sender<()>>) {
+    *NOW.lock().unwrap() = Now {
+        shown: Update::default(),
+        ask,
+        ready: None,
+    };
+    BY_ITSELF.store(true, Ordering::Relaxed);
 }
 
 /// The user asks now.
@@ -231,10 +269,10 @@ pub fn check() {
 /// start it.
 pub fn restart(tx: &mut Tx) {
     let now = NOW.lock().unwrap();
-    let Some((manager, asset)) = &now.ready else {
+    let Some(install) = &now.ready else {
         return;
     };
-    match manager.wait_exit_then_apply_updates(asset, false, true, Vec::<String>::new()) {
+    match install() {
         Ok(()) => tx.quit(),
         Err(error) => {
             let text = format!("The update did not start: {error}");
@@ -261,6 +299,7 @@ mod tests {
 
     #[test]
     fn settings_only_open_the_question() {
+        let _one = crate::window_tests::one_at_a_time();
         let mut app = App::new(px_ui::Api::waiting(), Default::default(), None);
         assert!(!act(&mut app));
         app.slot_mut::<UpdateInfo>().install = true;

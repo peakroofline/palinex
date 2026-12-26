@@ -49,10 +49,37 @@ static DESKTOP: OnceLock<Desktop> = OnceLock::new();
 
 /// `None` only in tests and pictures of the window.
 pub fn get() -> Option<&'static Desktop> {
+    #[cfg(test)]
+    if let Some(desktop) = FOR_TEST.get() {
+        return Some(desktop);
+    }
     DESKTOP.get()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What `get` answers on the thread of one test.
+    pub static FOR_TEST: std::cell::Cell<Option<&'static Desktop>> = const { std::cell::Cell::new(None) };
+}
+
 impl Desktop {
+    /// Without a tray, and without a scan at the start.
+    #[cfg(test)]
+    pub fn for_test(window: AppHandle<App>, mailbox: Mailbox, memory: Memory) -> &'static Self {
+        Box::leak(Box::new(Self {
+            window,
+            mailbox,
+            memory,
+            start: Start {
+                hidden: false,
+                check_first: false,
+            },
+            state: Mutex::new(State::Starting),
+            restart: Notify::new(),
+            visible: watch::Sender::new(true),
+        }))
+    }
+
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
     }
@@ -153,13 +180,13 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn load_prefs(file: PathBuf) -> Prefs {
+pub fn load_prefs(file: PathBuf) -> Prefs {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     serde_json::from_str(&text).unwrap_or_default()
 }
 
 /// Start the engine, and start it again when the user asks after an error.
-fn keep_running(desktop: &'static Desktop) {
+pub fn keep_running(desktop: &'static Desktop) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("palinex")
         .enable_all()

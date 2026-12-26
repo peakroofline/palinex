@@ -1018,6 +1018,7 @@ name = "palinex"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "axum",
  "palinex-core",
  "px-compare",
  "px-doctor",

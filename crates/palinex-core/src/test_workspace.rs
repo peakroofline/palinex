@@ -2182,7 +2182,12 @@ pub fn run() -> Result<()> {
         .ok()
         .filter(|path| !path.trim().is_empty())
         .context("seed-test-data needs PALINEX_DB_PATH")?;
-    let db = crate::database::Database::open(std::path::Path::new(&path))?;
+    seed(std::path::Path::new(&path))
+}
+
+/// Fill the database at `path`, for the tests of the app.
+pub fn seed(path: &std::path::Path) -> Result<()> {
+    let db = crate::database::Database::open(path)?;
     let mut conn = db.conn.lock().unwrap();
     seed_test_workspace(&mut conn)
 }
