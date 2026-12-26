@@ -1,5 +1,5 @@
 //! Draws one screen without a window, for pictures and tests:
-//! `PALINEX_DB_PATH=seed.db cargo run -p px-home --example preview -- --snap out.png --size 1280x820 --scale 1`
+//! `PALINEX_DB_PATH=seed.db cargo run -p px-home --example preview_home -- --snap out.png --size 1280x820 --scale 1`
 
 use std::path::Path;
 use std::sync::OnceLock;
