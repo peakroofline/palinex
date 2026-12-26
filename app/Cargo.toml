@@ -23,6 +23,12 @@ serde_json.workspace = true
 tokio.workspace = true
 velopack = "=1.2.161"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { workspace = true, features = ["macos-standard-menus", "metal-backend", "metal-wgsl-compiler"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+
 [dev-dependencies]
 axum = { version = "0.8", default-features = false }
 rune = { workspace = true, features = ["headless", "devtools"] }

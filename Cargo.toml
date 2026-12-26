@@ -10,17 +10,15 @@ publish = false
 
 [workspace.dependencies]
 # Without what Palinex never uses: developer tools, spell checking, video, PDF and most picture formats. Tests and previews
-# add "headless" by themselves.
+# add "headless" by themselves. `app/Cargo.toml` adds what only macOS or only Linux needs.
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
-  "a11y-tree", "aat", "accessibility", "animated-icons", "app-drag", "autohint", "cpu-boot", "css-grid", "dbus", "embedded-fonts", "full-runtime",
-  "icons", "json", "layer-effects", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler", "partial-damage", "png", "retained-paint",
-  "svg", "svg-raster", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame",
-  "wayland-csd-title", "wgsl-compiler", "x11",
+  "a11y-tree", "aat", "accessibility", "app-drag", "autohint", "cpu-boot", "css-grid", "embedded-fonts", "full-runtime", "icons", "json",
+  "layer-effects", "partial-damage", "png", "retained-paint", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "tt-hinting",
+  "uber-shaders", "virtual-list", "wgsl-compiler",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["syntax", "markdown", "chart", "menu", "table"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["syntax", "markdown"] }
 rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 palinex-core = { path = "crates/palinex-core" }
 px-ui = { path = "crates/px-ui" }
 px-home = { path = "crates/px-home" }
