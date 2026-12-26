@@ -35,6 +35,14 @@ impl Home {
         self.path("palinex/test.db")
     }
 
+    /// The temporary folder of this home. The tests run at the same time, so
+    /// they must not share one.
+    fn temporary(&self) -> PathBuf {
+        let folder = self.0.join("tmp");
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
     /// Palinex with nothing of the real user visible to it.
     fn palinex(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_palinex"));
@@ -60,6 +68,9 @@ impl Home {
             .env("USERPROFILE", &self.0)
             .env("APPDATA", self.0.join("AppData/Roaming"))
             .env("LOCALAPPDATA", self.0.join("AppData/Local"))
+            .env("TMPDIR", self.temporary())
+            .env("TMP", self.temporary())
+            .env("TEMP", self.temporary())
             .env("PALINEX_DB_PATH", self.database())
             .env("PALINEX_CONFIG_PATH", self.0.join("palinex/config.toml"))
             .env("PALINEX_WSL_ROOT", self.0.join("wsl"))
@@ -607,8 +618,8 @@ fn wsl_history(home: &Home, distro: &str, extra: usize) -> Connection {
     db
 }
 
-fn temporary_copies() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
+fn temporary_copies(home: &Home) -> usize {
+    std::fs::read_dir(home.temporary())
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("palinex-wsl-"))
@@ -620,11 +631,10 @@ fn the_history_in_wsl_adds_to_the_history_of_this_system() {
     let home = Home::new("wsl");
     claude_code(&home);
     let opencode = wsl_history(&home, "Ubuntu", 0);
-    let before = temporary_copies();
 
     let first = home.scan();
     assert!(first.contains(" 4 session(s)"), "{first}");
-    assert_eq!(temporary_copies(), before, "a copy of a database stayed");
+    assert_eq!(temporary_copies(&home), 0, "a copy of a database stayed");
     let second = home.scan();
     assert!(second.contains(" 0 file(s) indexed"), "{second}");
 
