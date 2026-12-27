@@ -42,19 +42,23 @@ Do not repeat the human sections in it. Do not paste logs or long diffs.
 
 ## Project layout
 
+- `app/`: the desktop app. The window, the tray, the start at sign-in and the updates.
+- `crates/px-*/`: the pages of the app, made with [Rune](https://github.com/anomalyco/rune). `px-ui` has the theme, the glass and the charts.
+- `crates/palinex-core/`: the engine. The paths below that start with `src/` or `migrations/` are in it.
 - `src/adapters/`: one reader for each coding agent. `mod.rs` has the shared types and `PARSER_VERSION`.
 - `src/database.rs` and `migrations/`: the SQLite schema. Migrations are numbered and run in order.
-- `src/server.rs`: the HTTP API for the dashboard.
+- `src/server.rs`: the routes that the pages call inside the process. `src/engine/mod.rs` opens the local port for other `palinex` commands. It accepts only a scan and a request to show the window.
 - `src/cli/`: `resume`, `recall`, `doctor`, `init` and `mcp`.
-- `ui/`: the dashboard. Plain HTML, CSS and Alpine.js, embedded in the binary. There is no build step.
-- `tests/end_to_end.rs`: scans synthetic logs from several agents and checks tokens, cost and the API.
-- `tests/ui/`: dashboard tests with Node's built-in test runner.
+- `app/tests/end_to_end.rs`: scans synthetic logs from several agents and checks tokens, cost and the API.
+- `packaging/`: the installers and update packages, made with Velopack.
 
 ## Rules
 
-- Keep Palinex one Rust binary. Do not add Node build tools, a frontend framework, Electron or an external database.
+- Keep Palinex one Rust binary. Rune is the only UI framework. Do not add Node build tools, a web framework, a webview, Electron or an external database.
+- Never name the installer package `palinex`. On Windows the installer empties `%LocalAppData%\<package>`, and `%LocalAppData%\palinex` has the database of the user.
+- Never install an update without a yes from the user.
 - Open agent databases read-only. Never write to an agent's files.
-- Bind servers to `127.0.0.1` only.
+- Bind servers to `127.0.0.1` only. Do not serve session data on a port.
 - Remove secrets before any data goes to a cloud API. Use the existing redactor.
 - Do not guess prices. A model with no known price stays unpriced.
 - When an adapter changes how it reads data, increase `PARSER_VERSION` so existing users scan again.
@@ -71,11 +75,9 @@ Do not repeat the human sections in it. Do not paste logs or long diffs.
 Run all of these before you say the work is done:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets
-cargo test
-node --test tests/ui/app.test.mjs
-node --test tests/ui/browser.test.mjs   # after cargo build
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
 ```
 
 On Windows, Rust needs the MSVC toolchain. If the linker `link.exe` is not found, run the build from a Visual Studio x64 developer prompt.

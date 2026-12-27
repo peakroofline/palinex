@@ -1,4 +1,4 @@
-"""Writes ui/hard-python-tests.json, the "Hard Python tests" task set.
+"""Writes crates/palinex-core/assets/hard-python-tests.json, the "Hard Python tests" task set.
 
 Run: python examples/hard-python/make.py
 It first checks that every reference solution passes its tests, and that every
@@ -1221,7 +1221,7 @@ def main():
         tasks=tasks,
         hidden_tests=hidden,
     )
-    target = pathlib.Path(__file__).resolve().parents[2] / "ui" / "hard-python-tests.json"
+    target = pathlib.Path(__file__).resolve().parents[2] / "crates/palinex-core/assets" / "hard-python-tests.json"
     target.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print("wrote", target)
 

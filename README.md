@@ -4,21 +4,21 @@
 
 <p align="center">
   <a href="#install"><strong>Install</strong></a> ·
-  <a href="#the-dashboard">Dashboard</a> ·
+  <a href="#the-app">App</a> ·
   <a href="#command-line">CLI</a> ·
   <a href="#connect-an-agent">MCP</a> ·
   <a href="./docs/README.md">Docs</a>
 </p>
 
-<!-- Add a dashboard screenshot here:
+<!-- Add a screenshot of the app here:
 <p align="center">
-  <img src="./.github/readme/hero.png" width="100%" alt="Palinex dashboard with usage by model and a project handoff" />
+  <img src="./.github/readme/hero.png" width="100%" alt="Palinex with usage by model and a project handoff" />
 </p>
 -->
 
 Your coding agents write a log of each session to your disk. The log has the model, the tokens, the commands that worked, and the errors. Palinex reads these logs into one local database. It shows you where your tokens and time go. It gives the next agent what earlier sessions learned. It tests models on tasks from your own work.
 
-Palinex is one Rust binary with a web dashboard inside it. It runs on your computer and needs no account.
+Palinex is one Rust binary. It has a native app and terminal commands. It runs on your computer and needs no account.
 
 ## What you get
 
@@ -32,9 +32,23 @@ Palinex is one Rust binary with a web dashboard inside it. It runs on your compu
 
 ## Install
 
-Download a binary for Windows, macOS or Linux from [Releases](https://github.com/peakroofline/palinex/releases). The Windows file is an app with its own window and a tray icon.
+Download the installer for your system from [Releases](https://github.com/peakroofline/palinex/releases):
 
-To build from source, install [Rust](https://rustup.rs) 1.85 or later, then run:
+| System | File |
+| --- | --- |
+| Windows | `PalinexApp-win-Setup.exe` |
+| macOS (Apple silicon) | `PalinexApp-osx-Setup.pkg` |
+| Linux (x64) | `PalinexApp.AppImage` |
+
+The installers are not signed yet. Windows and macOS show a warning when you open them.
+
+The `palinex-*.zip` and `palinex-*.tar.gz` files have only the program. They do not update themselves.
+
+**Updates.** An installed Palinex looks at its GitHub releases every 6 hours and downloads a new version. It asks before it installs it. During an update, Palinex closes, and agents that use Palinex lose the connection until you restart them. To stop this, turn off **Automatic updates** in **Settings**.
+
+**From 0.3.1 or earlier.** Quit the earlier Palinex, run the installer, and delete the earlier file. Your history stays. Then connect your agents again, because the path of the program is different. The guide on Home shows the commands.
+
+To build from source, install [Rust](https://rustup.rs), then run:
 
 ```bash
 git clone https://github.com/peakroofline/palinex.git
@@ -50,18 +64,13 @@ Start Palinex:
 
 On Windows, use `.\target\release\palinex.exe`. Palinex also reads the agents that you use in WSL. See [WSL](./docs/configuration.md#wsl).
 
-On Windows, build the app with:
+The app continues to read new messages when you close its window. Right-click the tray icon to pause it or to quit. If scrolling is slow, turn off **Glass** in **Settings**.
 
-```powershell
-cargo build --release --features desktop
-.\target\release\palinex.exe
-```
+The app needs a screen. On a computer without one, use the [terminal commands](#command-line). Palinex has no browser version since 0.3.2.
 
-The app continues to read new messages when you close its window. Right-click the tray icon to pause it or to quit. `palinex serve` starts the browser version.
+Palinex scans your agent logs when it starts. The first scan can take some minutes for a long history. Home shows its progress, and a short guide that you can hide. After that, Palinex reads new messages while your agents write them.
 
-Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`. The first scan can take some minutes for a long history. Home shows its progress, and a short guide that you can hide. After that, Palinex reads new messages while your agents write them. If another program uses port 8472, Palinex uses one from 8473 to 8480.
-
-## The dashboard
+## The app
 
 - **Home.** The latest handoff for your project, the problems that Doctor found, and charts of usage and cost.
 - **Work.** Projects on the left. The selected project on the right, with its overview, handoff, context files and sessions. Open a session to read the full transcript with its tool calls.
@@ -73,8 +82,8 @@ Palinex scans your agent logs and opens the dashboard at `http://127.0.0.1:8472`
 ## Command line
 
 ```bash
-palinex                      # scan, then open the dashboard
-palinex --no-scan            # open the dashboard without the full scan at the start
+palinex                      # open the app and scan
+palinex --no-scan            # open the app without the full scan at the start
 palinex scan                 # scan, then stop
 palinex scan --wsl           # on Windows: also start and read stopped WSL systems
 palinex status               # show what Palinex knows about this project
@@ -166,4 +175,4 @@ Palinex was built with help from coding agents. Contributions from people and th
 
 MIT. See [LICENSE](./LICENSE).
 
-The usage page design, pricing rules and usage readers for Antigravity, Codex and OpenCode are adapted from [T3 Code](https://github.com/pingdotgg/t3code) (MIT). Prices come from [LiteLLM](https://github.com/BerriAI/litellm) (MIT). Logos come from [@lobehub/icons-static-svg](https://github.com/lobehub/lobe-icons) (MIT). Open-weight flags come from [models.dev](https://github.com/sst/models.dev) (MIT). See [NOTICE](./NOTICE).
+The usage page design, pricing rules and usage readers for Antigravity, Codex and OpenCode are adapted from [T3 Code](https://github.com/pingdotgg/t3code) (MIT). Prices come from [LiteLLM](https://github.com/BerriAI/litellm) (MIT). Logos come from [@lobehub/icons-static-svg](https://github.com/lobehub/lobe-icons) (MIT). Open-weight flags come from [models.dev](https://github.com/sst/models.dev) (MIT). The app uses [Rune](https://github.com/anomalyco/rune) (MIT) and [Velopack](https://github.com/velopack/velopack) (MIT). See [NOTICE](./NOTICE).

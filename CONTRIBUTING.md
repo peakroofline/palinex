@@ -71,11 +71,9 @@ A pull request that is clearly unread agent output is closed.
 All checks must pass before a merge. Run them first:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets
-cargo test
-node --test tests/ui/app.test.mjs
-node --test tests/ui/browser.test.mjs   # after cargo build
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
 ```
 
 ### Do not flood the repo

@@ -11,80 +11,85 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: palinex.exe
-            asset_name: palinex-windows-x86_64.exe
-            archive_name: palinex-windows-x86_64.zip
-            build_args: --features desktop
+            name: windows-x86_64
+            channel: win
           - os: macos-latest
-            target: aarch64-apple-darwin
-            bin_name: palinex
-            asset_name: palinex-macos-aarch64
-            archive_name: palinex-macos-aarch64.tar.gz
+            name: macos-aarch64
+            channel: osx
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin_name: palinex
-            asset_name: palinex-linux-x86_64
-            archive_name: palinex-linux-x86_64.tar.gz
+            name: linux-x86_64
+            channel: linux
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # Installed copies compare this version with their own.
+      - name: Check that the tag names the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "The tag is $GITHUB_REF_NAME, but Cargo.toml has $version."; exit 1; }
+
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Setup .NET for the installer tool
+        uses: actions/setup-dotnet@v6
         with:
-          targets: ${{ matrix.target }}
+          dotnet-version: 8.0.x
 
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: release-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
+            release-${{ matrix.name }}-
+
+      - name: Install packaging tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y squashfs-tools zstd mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
 
       - name: Run tests
-        run: cargo test --locked --target ${{ matrix.target }} ${{ matrix.build_args }}
+        run: cargo test --workspace --locked
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.build_args }}
-
-      - name: Package artifacts (Windows)
+      - name: Build the installer and the update package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $src = "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          Copy-Item $src "dist/${{ matrix.asset_name }}"
-          Compress-Archive -Path "dist/${{ matrix.asset_name }}" -DestinationPath "dist/${{ matrix.archive_name }}" -Force
+        run: packaging/pack.ps1 -Out dist
 
-      - name: Package artifacts (Unix)
+      - name: Build the installer and the update package (macOS, Linux)
         if: runner.os != 'Windows'
+        run: bash packaging/pack.sh --out dist
+
+      # For servers and for people who want no installer. It does not update itself.
+      - name: Pack the plain program
         shell: bash
         run: |
-          mkdir -p dist
-          src="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          cp "$src" "dist/${{ matrix.asset_name }}"
-          chmod +x "dist/${{ matrix.asset_name }}"
-          tar -czf "dist/${{ matrix.archive_name }}" -C dist "${{ matrix.asset_name }}"
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -Command "Compress-Archive target/release-lean/palinex.exe dist/palinex-${{ matrix.name }}.zip"
+          else
+            tar -czf "dist/palinex-${{ matrix.name }}.tar.gz" -C target/release-lean palinex
+          fi
+          test -s "dist/releases.${{ matrix.channel }}.json"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.asset_name }}
+          name: palinex-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
@@ -104,13 +109,14 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256 checksums
-        shell: bash
-        run: |
-          cd dist
-          sha256sum * > SHA256SUMS.txt
+        run: cd dist && sha256sum * > SHA256SUMS.txt
 
+      # The release stays a draft until every file is there, because installed
+      # copies look at it at any time.
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          gh release edit "$GITHUB_REF_NAME" --draft=false
