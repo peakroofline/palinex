@@ -40,7 +40,7 @@ jobs:
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "The tag is $GITHUB_REF_NAME, but Cargo.toml has $version."; exit 1; }
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Setup .NET for the installer tool
         uses: actions/setup-dotnet@v6
